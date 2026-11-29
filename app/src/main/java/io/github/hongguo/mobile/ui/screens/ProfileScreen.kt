@@ -96,7 +96,7 @@ fun ProfileScreen(container: AppContainer) {
     var showWebLogin by remember { mutableStateOf(false) }
     var syncToast by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(warmFeedCount) {
         cacheBytes = withContext(Dispatchers.IO) { container.mediaCache.getCacheSizeBytes() }
     }
 
@@ -548,6 +548,7 @@ fun ProfileScreen(container: AppContainer) {
                             onClick = {
                                 container.localStore.clearDislikes()
                                 container.apiClient.clearDislikedRecFilters()
+                                container.feedSessionStore.invalidateAll()
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated)
                         ) {
@@ -571,6 +572,7 @@ fun ProfileScreen(container: AppContainer) {
                             onClick = {
                                 container.localStore.clearSeenFeed()
                                 container.apiClient.clearSeenRecFilters()
+                                container.feedSessionStore.invalidateAll()
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated)
                         ) {

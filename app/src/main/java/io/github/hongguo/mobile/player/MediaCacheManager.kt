@@ -237,6 +237,8 @@ class MediaCacheManager(
     private var foregroundWaitSinceMs: Long = 0L
     @Volatile
     private var activeForegroundSeriesId: String? = null
+    @Volatile
+    private var seriesPlayerActive: Boolean = false
     private val rollingPlanGeneration = AtomicLong(0L)
     @Volatile
     private var latestRollingPlan: RollingPrecachePlan? = null
@@ -266,6 +268,15 @@ class MediaCacheManager(
 
     fun setActiveForegroundSeries(seriesId: String?) {
         activeForegroundSeriesId = seriesId?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun setSeriesPlayerActive(active: Boolean) {
+        seriesPlayerActive = active
+        if (active) {
+            rollingPlanGeneration.incrementAndGet()
+        } else if (isPlanEnabled(latestRollingPlan)) {
+            launchRollingPrecacheWorker()
+        }
     }
 
     fun clearFailedCooldown(seriesId: String) {
@@ -416,7 +427,8 @@ class MediaCacheManager(
         seriesId: String? = null,
         bypassCooldown: Boolean = false,
         isBackground: Boolean = false,
-        allowEncryptedDownload: Boolean = true
+        allowEncryptedDownload: Boolean = true,
+        encryptedShouldAbort: () -> Boolean = { false }
     ): ResolvedMediaSource {
         val cached = cacheFile(vid, quality)
         if (cached.exists() && cached.length() > 1024L) {
@@ -520,8 +532,10 @@ class MediaCacheManager(
                     sawEncryptedVariant = true
                     if (!allowEncryptedDownload) continue
                     try {
-                        result = prepareEncryptedVariant(vid, quality, variant)
+                        result = prepareEncryptedVariant(vid, quality, variant, encryptedShouldAbort)
                         break
+                    } catch (aborted: DownloadAbortedException) {
+                        throw aborted
                     } catch (e: Throwable) {
                         lastErr = e
                     }
@@ -655,8 +669,10 @@ class MediaCacheManager(
     private fun prepareEncryptedVariant(
         vid: String,
         quality: QualityPreference,
-        variant: PlayVariant
+        variant: PlayVariant,
+        shouldAbort: () -> Boolean = { false }
     ): ResolvedMediaSource {
+        if (shouldAbort()) throw DownloadAbortedException()
         val keyHex = variant.contentKeyHex ?: error("缺少解密密钥")
         val outFile = cacheFile(vid, quality)
         val tmpEncrypted = File(cacheDir, "${vid}_${quality.key}.enc.tmp")
@@ -668,6 +684,7 @@ class MediaCacheManager(
                 .build()
 
             fun executeDownload(refererToSend: String): Int {
+                if (shouldAbort()) throw DownloadAbortedException()
                 val req = Request.Builder()
                     .url(variant.url)
                     .apply {
@@ -676,8 +693,9 @@ class MediaCacheManager(
                     }
                     .get()
                     .build()
-                dlClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return resp.code
+                val call = dlClient.newCall(req)
+                return call.execute().use { resp ->
+                    if (!resp.isSuccessful) return@use resp.code
                     val body = resp.body ?: error("媒体响应为空")
                     val len = body.contentLength()
                     if (len > MAX_EPISODE_BYTES) error("单集文件过大")
@@ -686,6 +704,10 @@ class MediaCacheManager(
                             val buf = ByteArray(16 * 1024)
                             var total = 0L
                             while (true) {
+                                if (shouldAbort()) {
+                                    call.cancel()
+                                    throw DownloadAbortedException()
+                                }
                                 val n = input.read(buf)
                                 if (n <= 0) break
                                 total += n
@@ -694,7 +716,7 @@ class MediaCacheManager(
                             }
                         }
                     }
-                    return resp.code
+                    resp.code
                 }
             }
 
@@ -703,6 +725,7 @@ class MediaCacheManager(
                 val altReferer = if (variant.referer.isEmpty()) "https://novelquickapp.com/" else ""
                 code = executeDownload(altReferer)
             }
+            if (shouldAbort()) throw DownloadAbortedException()
             if (code !in 200..299) error("媒体下载失败 (HTTP $code)")
             val keyBytes = ByteHelpers.hexToBytes(keyHex)
             Mp4CencDecryptor.decryptFile(tmpEncrypted, tmpDecrypted, keyBytes)
@@ -841,11 +864,61 @@ class MediaCacheManager(
         }
     }
 
-    private fun isPlanActive(plan: RollingPrecachePlan?, requiredGeneration: Long? = null): Boolean {
-        if (plan == null || !plan.enabled || !plan.settings.preloadNextEpisode) return false
+    private fun isPlanEnabled(plan: RollingPrecachePlan?): Boolean {
+        if (plan == null || !plan.enabled || seriesPlayerActive || !plan.settings.preloadNextEpisode) return false
         if (plan.settings.wifiOnlyPreload && !isOnWifi()) return false
-        if (requiredGeneration != null && plan.generation != requiredGeneration) return false
         return true
+    }
+
+    private fun isPlanActive(plan: RollingPrecachePlan?, requiredGeneration: Long? = null): Boolean {
+        if (!isPlanEnabled(plan)) return false
+        if (requiredGeneration != null && plan!!.generation != requiredGeneration) return false
+        return true
+    }
+
+    private fun isSeriesWantedInLatestPlan(seriesId: String, targetCount: Int): Boolean {
+        val plan = latestRollingPlan ?: return false
+        if (!isPlanEnabled(plan)) return false
+        return plan.candidates.take(targetCount + 4).any { it.seriesId == seriesId }
+    }
+
+    private suspend fun maybePersistWarmEntry(
+        plan: RollingPrecachePlan,
+        cand: DramaSummary,
+        vid: String,
+        quality: QualityPreference,
+        existingDetail: DramaDetail? = null
+    ): DramaDetail? {
+        if (!plan.persistWarmStore || vid.isBlank() || !hasLocalFile(vid, quality.key)) {
+            return existingDetail
+        }
+        val sid = cand.seriesId
+        val prefs = plan.localStore.feedPreferences.value
+        val blockedTags = prefs.dislikedTags.toHashSet()
+        val allTags = cand.tags + cand.categoryNames
+        if (sid in plan.localStore.recentSeenSeriesIdsSnapshot(80) ||
+            sid in prefs.dislikedSeriesIds ||
+            (blockedTags.isNotEmpty() && allTags.any { it in blockedTags }) ||
+            plan.localStore.history.value.any { it.seriesId == sid } ||
+            plan.localStore.favorites.value.any { it.seriesId == sid }
+        ) {
+            return existingDetail
+        }
+        val detail = existingDetail
+            ?: api.peekSeriesDetail(sid)
+            ?: runCatching { api.fetchSeriesDetail(sid) }.getOrNull()
+        val epIdx = detail?.episodes?.firstOrNull { it.vid == vid }?.index
+            ?: cand.initialEpisodeIndex
+        plan.localStore.upsertWarmFeedEntry(
+            WarmFeedEntry(
+                summary = cand,
+                detail = detail,
+                vid = vid,
+                episodeIndex = epIdx,
+                qualityKey = quality.key
+            )
+        )
+        return detail
     }
 
     fun scheduleRollingFeedPrecache(
@@ -870,7 +943,9 @@ class MediaCacheManager(
             enabled = enabled,
             onImmediateNextReady = onImmediateNextReady
         )
-        if (!enabled || !settings.preloadNextEpisode || (settings.wifiOnlyPreload && !isOnWifi())) return
+        if (!enabled || seriesPlayerActive || !settings.preloadNextEpisode || (settings.wifiOnlyPreload && !isOnWifi())) {
+            return
+        }
         launchRollingPrecacheWorker()
     }
 
@@ -883,7 +958,7 @@ class MediaCacheManager(
                 runRollingPrecacheLoop()
             } finally {
                 rollingWorkerRunning.set(false)
-                if (rollingWorkerRescanRequested.getAndSet(false) && isPlanActive(latestRollingPlan)) {
+                if (rollingWorkerRescanRequested.getAndSet(false) && isPlanEnabled(latestRollingPlan)) {
                     launchRollingPrecacheWorker()
                 }
             }
@@ -891,213 +966,205 @@ class MediaCacheManager(
     }
 
     private suspend fun runRollingPrecacheLoop() {
-        var prunedGeneration = -1L
-        val notifiedImmediateNextKeys = HashSet<String>()
+        var lastPruneAtMs = 0L
+        val notifiedImmediateNextKeys = ConcurrentHashMap.newKeySet<String>()
 
         while (true) {
             rollingWorkerRescanRequested.set(false)
-            val plan = latestRollingPlan
-            if (!isPlanActive(plan)) {
-                if (rollingWorkerRescanRequested.get() && isPlanActive(latestRollingPlan)) continue
+            val initialPlan = latestRollingPlan
+            if (!isPlanEnabled(initialPlan)) {
+                if (rollingWorkerRescanRequested.get() && isPlanEnabled(latestRollingPlan)) continue
                 break
             }
-            val startGen = plan!!.generation
 
             while (shouldYieldBackgroundToForeground()) {
                 delay(180L)
-                if (!isPlanActive(latestRollingPlan, startGen)) break
+                if (!isPlanEnabled(latestRollingPlan)) break
             }
-            if (!isPlanActive(latestRollingPlan, startGen)) continue
+            val activePlan = latestRollingPlan
+            if (!isPlanEnabled(activePlan) || activePlan == null) break
 
             val isWifi = isOnWifi()
             val targetCount = computeRollingPrecacheTargetCount(
                 isWifi = isWifi,
-                wifiOnlyPreload = plan.settings.wifiOnlyPreload,
-                preloadEnabled = plan.settings.preloadNextEpisode
+                wifiOnlyPreload = activePlan.settings.wifiOnlyPreload,
+                preloadEnabled = activePlan.settings.preloadNextEpisode
             )
             if (targetCount <= 0) break
 
             val fullLocalCount = computeFullLocalAheadCount(
                 isWifi = isWifi,
-                wifiOnlyPreload = plan.settings.wifiOnlyPreload,
-                preloadEnabled = plan.settings.preloadNextEpisode
+                wifiOnlyPreload = activePlan.settings.wifiOnlyPreload,
+                preloadEnabled = activePlan.settings.preloadNextEpisode
             )
-            val quality = effectiveQuality(plan.settings, isWifi)
-            val combinedExcluded = buildSet {
-                addAll(plan.excludedIds)
-                addAll(plan.localStore.seenSeriesIdsSnapshot())
-                addAll(plan.localStore.feedPreferences.value.dislikedSeriesIds)
-                for (h in plan.localStore.history.value) add(h.seriesId)
-                for (f in plan.localStore.favorites.value) add(f.seriesId)
-            }
-            if (plan.persistWarmStore && prunedGeneration != startGen) {
-                prunedGeneration = startGen
-                plan.localStore.pruneWarmFeedEntries(combinedExcluded) { entry ->
+            val quality = effectiveQuality(activePlan.settings, isWifi)
+
+            if (activePlan.persistWarmStore && System.currentTimeMillis() - lastPruneAtMs > 5_000L) {
+                lastPruneAtMs = System.currentTimeMillis()
+                val pruneExcluded = buildSet {
+                    addAll(activePlan.localStore.recentSeenSeriesIdsSnapshot(80))
+                    addAll(activePlan.localStore.feedPreferences.value.dislikedSeriesIds)
+                    for (h in activePlan.localStore.history.value) add(h.seriesId)
+                    for (f in activePlan.localStore.favorites.value) add(f.seriesId)
+                }
+                activePlan.localStore.pruneWarmFeedEntries(pruneExcluded) { entry ->
                     hasLocalFile(entry.vid, entry.qualityKey)
                 }
             }
 
-            val stage1Targets = selectRollingPrecacheTargets(
-                upcomingCandidates = plan.candidates,
-                excludedSeriesIds = combinedExcluded,
-                failedSeriesIds = warmFailedCooldown.activeFailedIds(),
-                targetCount = targetCount,
-                fullLocalAheadCount = fullLocalCount
-            )
-            if (stage1Targets.isEmpty()) {
-                if (rollingWorkerRescanRequested.get() || latestRollingPlan?.generation != startGen) continue
+            fun computeTargetsForPlan(plan: RollingPrecachePlan): List<RollingPrecacheTarget> {
+                val blockedIds = plan.localStore.feedPreferences.value.dislikedSeriesIds.toHashSet()
+                return selectRollingPrecacheTargets(
+                    upcomingCandidates = plan.candidates,
+                    excludedSeriesIds = blockedIds,
+                    failedSeriesIds = warmFailedCooldown.activeFailedIds(),
+                    targetCount = targetCount,
+                    fullLocalAheadCount = fullLocalCount
+                )
+            }
+
+            if (computeTargetsForPlan(activePlan).isEmpty()) {
+                if (rollingWorkerRescanRequested.get() && isPlanEnabled(latestRollingPlan)) continue
                 break
             }
 
-            val deferredEncryptedIds = ConcurrentHashMap.newKeySet<String>()
-
-            // Stage 1A: Immediate next item gets first-byte stream head cached and promoted to UI ASAP
-            val immediateTarget = stage1Targets.firstOrNull { it.aheadIndex == 0 }
-            if (immediateTarget != null && isPlanActive(latestRollingPlan, startGen)) {
-                val cand = immediateTarget.summary
-                val sid = cand.seriesId
-                var detail = api.peekSeriesDetail(sid)
-                val vid = cand.initialVid.ifBlank {
-                    if (detail == null) {
-                        detail = runCatching { api.fetchSeriesDetail(sid) }.getOrNull()
+            fun notifyIfImmediateNext(
+                plan: RollingPrecachePlan,
+                sid: String,
+                media: ResolvedMediaSource,
+                detail: DramaDetail?,
+                vid: String,
+                fallbackEpIdx: Int
+            ) {
+                if (plan.candidates.firstOrNull()?.seriesId == sid) {
+                    val notifyKey = "${plan.generation}:$sid:${quality.key}:${media.isLocalFile}"
+                    if (notifiedImmediateNextKeys.add(notifyKey)) {
+                        val epIdx = detail?.episodes?.firstOrNull { it.vid == vid }?.index ?: fallbackEpIdx
+                        plan.onImmediateNextReady?.invoke(sid, media, detail, epIdx)
                     }
-                    detail?.episodes?.getOrNull((cand.initialEpisodeIndex - 1).coerceAtLeast(0))?.vid
-                        ?: detail?.episodes?.firstOrNull()?.vid
-                        ?: ""
                 }
-                if (vid.isBlank()) {
-                    warmFailedCooldown.markFailed(sid)
-                } else {
-                    val localImmediate = peekLocalFileSource(vid, quality.key)
-                    if (localImmediate != null) {
-                        val notifyKey = "$startGen:$sid:${quality.key}"
-                        if (notifiedImmediateNextKeys.add(notifyKey)) {
-                            val epIdx = detail?.episodes?.firstOrNull { it.vid == vid }?.index
-                                ?: cand.initialEpisodeIndex
-                            plan.onImmediateNextReady?.invoke(sid, localImmediate, detail, epIdx)
-                        }
-                    } else {
-                        val mem = peekResolvedSource(vid, quality)
-                        val resolvedImmediate = if (mem != null && !mem.isLocalFile && isStreamHeadCached(mem)) {
-                            mem
-                        } else {
-                            runCatching {
+            }
+
+            // Stage 1: Dynamic-priority 2-way concurrent playable & encrypted-MP4 precache
+            val attemptedStage1 = ConcurrentHashMap.newKeySet<String>()
+            val pickLock1 = Any()
+            fun pollStage1Target(): Pair<RollingPrecachePlan, RollingPrecacheTarget>? = synchronized(pickLock1) {
+                val planNow = latestRollingPlan ?: return@synchronized null
+                if (!isPlanEnabled(planNow)) return@synchronized null
+                val nextTarget = computeTargetsForPlan(planNow).firstOrNull { target ->
+                    target.summary.seriesId != activeForegroundSeriesId &&
+                        attemptedStage1.add(target.summary.seriesId)
+                } ?: return@synchronized null
+                planNow to nextTarget
+            }
+
+            coroutineScope {
+                (0 until 2).map {
+                    async {
+                        while (isPlanEnabled(latestRollingPlan)) {
+                            while (shouldYieldBackgroundToForeground()) {
+                                delay(180L)
+                                if (!isPlanEnabled(latestRollingPlan)) return@async
+                            }
+                            val picked = pollStage1Target() ?: break
+                            val planNow = picked.first
+                            val target = picked.second
+                            val cand = target.summary
+                            val sid = cand.seriesId
+
+                            var detail = api.peekSeriesDetail(sid)
+                            val vid = cand.initialVid.ifBlank {
+                                if (detail == null) {
+                                    detail = runCatching { api.fetchSeriesDetail(sid) }.getOrNull()
+                                }
+                                detail?.episodes?.getOrNull((cand.initialEpisodeIndex - 1).coerceAtLeast(0))?.vid
+                                    ?: detail?.episodes?.firstOrNull()?.vid
+                                    ?: ""
+                            }
+                            if (vid.isBlank()) {
+                                warmFailedCooldown.markFailed(sid)
+                                continue
+                            }
+
+                            val localMedia = peekLocalFileSource(vid, quality.key)
+                            if (localMedia != null) {
+                                val latest = latestRollingPlan ?: planNow
+                                detail = maybePersistWarmEntry(latest, cand, vid, quality, detail)
+                                notifyIfImmediateNext(latest, sid, localMedia, detail, vid, cand.initialEpisodeIndex)
+                                continue
+                            }
+
+                            val mem = peekResolvedSource(vid, quality)
+                            if (mem != null && !mem.isLocalFile && isStreamHeadCached(mem)) {
+                                val latest = latestRollingPlan ?: planNow
+                                notifyIfImmediateNext(latest, sid, mem, detail, vid, cand.initialEpisodeIndex)
+                                continue
+                            }
+
+                            val resolved = try {
                                 resolvePlayableSource(
                                     vid = vid,
                                     quality = quality,
                                     seriesId = sid,
                                     isBackground = true,
-                                    allowEncryptedDownload = true
+                                    allowEncryptedDownload = true,
+                                    encryptedShouldAbort = {
+                                        !isPlanEnabled(latestRollingPlan) ||
+                                            (activeForegroundSeriesId != sid && !isSeriesWantedInLatestPlan(sid, targetCount))
+                                    }
                                 )
-                            }.getOrNull()
-                        }
-                        if (resolvedImmediate == null) {
-                            warmFailedCooldown.markFailed(sid)
-                        } else {
-                            val readyMedia = if (resolvedImmediate.isLocalFile) {
-                                resolvedImmediate
-                            } else {
-                                cacheStreamHeadWithFallback(resolvedImmediate, "${vid}_${quality.key}")
+                            } catch (_: DownloadAbortedException) {
+                                continue
+                            } catch (_: Throwable) {
+                                null
                             }
-                            if (readyMedia == null) {
-                                warmFailedCooldown.markFailed(sid)
+
+                            if (resolved == null) {
+                                if (activeForegroundSeriesId != sid) {
+                                    warmFailedCooldown.markFailed(sid)
+                                }
+                                continue
+                            }
+
+                            val latest = latestRollingPlan ?: planNow
+                            if (resolved.isLocalFile) {
+                                detail = maybePersistWarmEntry(latest, cand, vid, quality, detail)
+                                notifyIfImmediateNext(latest, sid, resolved, detail, vid, cand.initialEpisodeIndex)
                             } else {
-                                val notifyKey = "$startGen:$sid:${quality.key}"
-                                if (notifiedImmediateNextKeys.add(notifyKey)) {
-                                    val epIdx = detail?.episodes?.firstOrNull { it.vid == vid }?.index
-                                        ?: cand.initialEpisodeIndex
-                                    plan.onImmediateNextReady?.invoke(sid, readyMedia, detail, epIdx)
+                                val cachedHead = cacheStreamHeadWithFallback(resolved, "${vid}_${quality.key}")
+                                if (cachedHead == null) {
+                                    warmFailedCooldown.markFailed(sid)
+                                } else {
+                                    notifyIfImmediateNext(latest, sid, cachedHead, detail, vid, cand.initialEpisodeIndex)
                                 }
                             }
                         }
                     }
-                }
+                }.awaitAll()
             }
 
-            if (!isPlanActive(latestRollingPlan, startGen)) continue
+            if (!isPlanEnabled(latestRollingPlan)) break
 
-            // Stage 1B: 2-way concurrent lightweight stream-head precache across remaining window (up to 15 items)
-            val restTargets = stage1Targets.drop(1)
-            if (restTargets.isNotEmpty()) {
-                val stage1Sem = Semaphore(2)
-                coroutineScope {
-                    restTargets.map { target ->
-                        async {
-                            stage1Sem.withPermit {
-                                if (!isPlanActive(latestRollingPlan, startGen)) return@withPermit
-                                while (shouldYieldBackgroundToForeground()) {
-                                    delay(180L)
-                                    if (!isPlanActive(latestRollingPlan, startGen)) return@withPermit
-                                }
-                                val cand = target.summary
-                                val sid = cand.seriesId
-                                if (sid == activeForegroundSeriesId) return@withPermit
-                                var detail = api.peekSeriesDetail(sid)
-                                val vid = cand.initialVid.ifBlank {
-                                    if (detail == null) {
-                                        detail = runCatching { api.fetchSeriesDetail(sid) }.getOrNull()
-                                    }
-                                    detail?.episodes?.getOrNull((cand.initialEpisodeIndex - 1).coerceAtLeast(0))?.vid
-                                        ?: detail?.episodes?.firstOrNull()?.vid
-                                        ?: ""
-                                }
-                                if (vid.isBlank()) {
-                                    warmFailedCooldown.markFailed(sid)
-                                    return@withPermit
-                                }
-                                if (hasLocalFile(vid, quality.key)) return@withPermit
-                                val mem = peekResolvedSource(vid, quality)
-                                if (mem != null && !mem.isLocalFile && isStreamHeadCached(mem)) return@withPermit
-
-                                val allowEncrypted = target.aheadIndex <= 1
-                                val resolved = try {
-                                    resolvePlayableSource(
-                                        vid = vid,
-                                        quality = quality,
-                                        seriesId = sid,
-                                        isBackground = true,
-                                        allowEncryptedDownload = allowEncrypted
-                                    )
-                                } catch (_: EncryptedOnlyDeferredException) {
-                                    deferredEncryptedIds.add(sid)
-                                    return@withPermit
-                                } catch (_: Throwable) {
-                                    null
-                                }
-                                if (resolved == null) {
-                                    warmFailedCooldown.markFailed(sid)
-                                    return@withPermit
-                                }
-                                if (!resolved.isLocalFile) {
-                                    val cachedHead = cacheStreamHeadWithFallback(resolved, "${vid}_${quality.key}")
-                                    if (cachedHead == null) {
-                                        warmFailedCooldown.markFailed(sid)
-                                    }
-                                }
-                            }
-                        }
-                    }.awaitAll()
-                }
-            }
-
-            if (!isPlanActive(latestRollingPlan, startGen)) continue
-
-            // Stage 2: Low-priority full local MP4 download for cold-start warm cache & offline resilience
-            val fullWindowTargets = stage1Targets.take(fullLocalCount)
-            val fullWindowIds = fullWindowTargets.mapTo(HashSet()) { it.summary.seriesId }
-            for (target in fullWindowTargets) {
-                if (!isPlanActive(latestRollingPlan, startGen)) break
+            // Stage 2: Full local MP4 warm cache for plain streams within fullLocalCount window
+            val attemptedStage2 = ConcurrentHashMap.newKeySet<String>()
+            while (isPlanEnabled(latestRollingPlan)) {
                 while (shouldYieldBackgroundToForeground()) {
                     delay(200L)
-                    if (!isPlanActive(latestRollingPlan, startGen)) break
+                    if (!isPlanEnabled(latestRollingPlan)) break
                 }
-                if (!isPlanActive(latestRollingPlan, startGen)) break
+                val planNow = latestRollingPlan ?: break
+                if (!isPlanEnabled(planNow)) break
+
+                val target = computeTargetsForPlan(planNow)
+                    .take(fullLocalCount)
+                    .firstOrNull { t ->
+                        t.summary.seriesId != activeForegroundSeriesId &&
+                            !fullDownloadFailedCooldown.isInCooldown(t.summary.seriesId) &&
+                            attemptedStage2.add(t.summary.seriesId)
+                    } ?: break
 
                 val cand = target.summary
                 val sid = cand.seriesId
-                if (sid == activeForegroundSeriesId) continue
-                if (fullDownloadFailedCooldown.isInCooldown(sid)) continue
-
                 var detail = api.peekSeriesDetail(sid)
                 val vid = cand.initialVid.ifBlank {
                     if (detail == null) {
@@ -1113,24 +1180,11 @@ class MediaCacheManager(
                 }
 
                 if (hasLocalFile(vid, quality.key)) {
-                    if (plan.persistWarmStore &&
-                        sid !in plan.localStore.seenSeriesIdsSnapshot() &&
-                        sid !in plan.localStore.feedPreferences.value.dislikedSeriesIds
-                    ) {
-                        if (detail == null) {
-                            detail = runCatching { api.fetchSeriesDetail(sid) }.getOrNull()
-                        }
-                        val epIdx = detail?.episodes?.firstOrNull { it.vid == vid }?.index
-                            ?: cand.initialEpisodeIndex
-                        plan.localStore.upsertWarmFeedEntry(
-                            WarmFeedEntry(
-                                summary = cand,
-                                detail = detail,
-                                vid = vid,
-                                episodeIndex = epIdx,
-                                qualityKey = quality.key
-                            )
-                        )
+                    val latest = latestRollingPlan ?: planNow
+                    val localMedia = peekLocalFileSource(vid, quality.key)
+                    detail = maybePersistWarmEntry(latest, cand, vid, quality, detail)
+                    if (localMedia != null) {
+                        notifyIfImmediateNext(latest, sid, localMedia, detail, vid, cand.initialEpisodeIndex)
                     }
                     continue
                 }
@@ -1145,9 +1199,8 @@ class MediaCacheManager(
                         isBackground = true,
                         preResolved = mem,
                         shouldAbort = {
-                            !isPlanActive(latestRollingPlan, startGen) ||
-                                activeForegroundSeriesId == sid ||
-                                sid !in fullWindowIds
+                            !isPlanEnabled(latestRollingPlan) ||
+                                (activeForegroundSeriesId != sid && !isSeriesWantedInLatestPlan(sid, fullLocalCount))
                         }
                     )
                 } catch (_: DownloadAbortedException) {
@@ -1156,42 +1209,26 @@ class MediaCacheManager(
                 } catch (_: Throwable) {
                     null
                 }
-                if (aborted || !isPlanActive(latestRollingPlan, startGen)) break
+
+                if (aborted) {
+                    if (!isPlanEnabled(latestRollingPlan)) break
+                    continue
+                }
                 if (localResult == null) {
                     if (activeForegroundSeriesId != sid) {
                         fullDownloadFailedCooldown.markFailed(sid)
                     }
                     continue
                 }
-                if (target.aheadIndex == 0 && localResult.isLocalFile) {
-                    val epIdx = detail?.episodes?.firstOrNull { it.vid == vid }?.index
-                        ?: cand.initialEpisodeIndex
-                    plan.onImmediateNextReady?.invoke(sid, localResult, detail, epIdx)
-                }
-                if (plan.persistWarmStore &&
-                    localResult.isLocalFile &&
-                    sid !in plan.localStore.seenSeriesIdsSnapshot() &&
-                    sid !in plan.localStore.feedPreferences.value.dislikedSeriesIds
-                ) {
-                    if (detail == null) {
-                        detail = runCatching { api.fetchSeriesDetail(sid) }.getOrNull()
-                    }
-                    val epIdx = detail?.episodes?.firstOrNull { it.vid == vid }?.index
-                        ?: cand.initialEpisodeIndex
-                    plan.localStore.upsertWarmFeedEntry(
-                        WarmFeedEntry(
-                            summary = cand,
-                            detail = detail,
-                            vid = vid,
-                            episodeIndex = epIdx,
-                            qualityKey = quality.key
-                        )
-                    )
+                val latest = latestRollingPlan ?: planNow
+                if (localResult.isLocalFile) {
+                    detail = maybePersistWarmEntry(latest, cand, vid, quality, detail)
+                    notifyIfImmediateNext(latest, sid, localResult, detail, vid, cand.initialEpisodeIndex)
                 }
                 delay(120L)
             }
 
-            if (rollingWorkerRescanRequested.get() || latestRollingPlan?.generation != startGen) {
+            if (rollingWorkerRescanRequested.get() && isPlanEnabled(latestRollingPlan)) {
                 continue
             }
             break

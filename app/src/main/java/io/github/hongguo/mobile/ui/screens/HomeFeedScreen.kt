@@ -10,6 +10,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -77,17 +78,23 @@ import io.github.hongguo.mobile.core.DramaDetail
 import io.github.hongguo.mobile.core.DramaQualityEvaluator.formatCompactCount
 import io.github.hongguo.mobile.core.DramaQualityReport
 import io.github.hongguo.mobile.core.DramaSummary
+import io.github.hongguo.mobile.core.FavoriteEntry
 import io.github.hongguo.mobile.core.HomeFeedEndedAction
 import io.github.hongguo.mobile.core.QualityPreference
 import io.github.hongguo.mobile.core.RelatedDramaBundle
 import io.github.hongguo.mobile.core.SeriesSeasonMatcher
+import io.github.hongguo.mobile.core.UserSettings
+import io.github.hongguo.mobile.core.WatchHistoryEntry
 import io.github.hongguo.mobile.core.friendlyErrorMessage
 import io.github.hongguo.mobile.core.resolveHomeFeedEndedAction
 import io.github.hongguo.mobile.player.ActivePlaybackMeta
+import io.github.hongguo.mobile.player.CachedEpisodeSlot
+import io.github.hongguo.mobile.player.ChannelFeedSession
 import io.github.hongguo.mobile.player.PlaybackRemoteCommand
 import io.github.hongguo.mobile.player.ResolvedMediaSource
 import io.github.hongguo.mobile.player.SleepTimerManager
 import io.github.hongguo.mobile.player.SleepTimerMode
+import io.github.hongguo.mobile.player.SleepTimerState
 import io.github.hongguo.mobile.player.computeFeedLowWaterMark
 import io.github.hongguo.mobile.ui.components.CategoryTagChips
 import io.github.hongguo.mobile.ui.components.DarkHorseBadge
@@ -101,6 +108,7 @@ import io.github.hongguo.mobile.ui.components.VerticalDramaPlayer
 import io.github.hongguo.mobile.ui.components.enterPipMode
 import io.github.hongguo.mobile.ui.theme.CoralRed
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -113,6 +121,76 @@ private data class FeedEpisodeState(
     val loading: Boolean = false,
     val error: String? = null
 )
+
+private data class InitialFeedBoot(
+    val excludedIds: Set<String>,
+    val rawItems: List<DramaSummary>,
+    val filteredItems: List<DramaSummary>,
+    val episodeStates: Map<String, FeedEpisodeState>,
+    val initialPage: Int,
+    val currentPageNum: Int,
+    val hasMore: Boolean,
+    val fromSession: Boolean,
+    val feedLoadedOnce: Boolean
+)
+
+internal data class SoftFallbackResult(
+    val filteredItems: List<DramaSummary>,
+    val updatedExcludedIds: Set<String>
+)
+
+internal fun applyFeedFilterAndSoftFallback(
+    accumulatedRaw: List<DramaSummary>,
+    prevFilteredSize: Int,
+    qualityFilter: String,
+    activeExcludedIds: Set<String>,
+    dislikedSeriesIds: Set<String>,
+    dislikedTags: Set<String>,
+    recentSeenIds: Set<String>,
+    historyAndFavIds: Set<String>
+): SoftFallbackResult {
+    fun filterWithExcluded(excluded: Set<String>): List<DramaSummary> {
+        return accumulatedRaw.filter { item ->
+            val allItemTags = item.tags + item.categoryNames
+            val notBlocked = item.seriesId !in dislikedSeriesIds &&
+                item.seriesId !in excluded &&
+                (dislikedTags.isEmpty() || allItemTags.none { it in dislikedTags })
+            val matchesQuality = when (qualityFilter) {
+                "no_c" -> item.quality == null || item.quality.isPending || item.quality.grade != "C"
+                "as_only" -> item.quality?.let { !it.isPending && (it.grade == "S" || it.grade == "A") } == true
+                else -> true
+            }
+            notBlocked && matchesQuality
+        }
+    }
+
+    val strictFiltered = filterWithExcluded(activeExcludedIds)
+    if ((strictFiltered.size - prevFilteredSize) >= 3 || accumulatedRaw.isEmpty()) {
+        return SoftFallbackResult(strictFiltered, activeExcludedIds)
+    }
+
+    val alreadyDisplayedIds = strictFiltered.mapTo(HashSet()) { it.seriesId }
+    val keepRecentExcluded = buildSet {
+        addAll(historyAndFavIds)
+        addAll(recentSeenIds)
+    }
+    var softExtra = filterWithExcluded(keepRecentExcluded)
+        .filter { it.seriesId !in alreadyDisplayedIds }
+    if ((strictFiltered.size - prevFilteredSize) + softExtra.size < 3) {
+        softExtra = filterWithExcluded(historyAndFavIds)
+            .filter { it.seriesId !in alreadyDisplayedIds }
+    }
+    if (softExtra.isEmpty()) {
+        return SoftFallbackResult(strictFiltered, activeExcludedIds)
+    }
+    val needed = (prevFilteredSize + 6 - strictFiltered.size).coerceAtLeast(3)
+    val admitted = softExtra.take(needed)
+    val admittedIds = admitted.mapTo(HashSet()) { it.seriesId }
+    return SoftFallbackResult(
+        filteredItems = strictFiltered + admitted,
+        updatedExcludedIds = activeExcludedIds - admittedIds
+    )
+}
 
 private data class HomeQualitySheetTarget(
     val title: String,
@@ -166,92 +244,37 @@ fun HomeFeedScreen(
         )
     }
 
-    var selectedChannelIdx by remember { mutableIntStateOf(0) }
+    val currentAuthUserId = authSession?.profile?.userId
+    var selectedChannelIdx by remember {
+        mutableIntStateOf(container.feedSessionStore.selectedChannelIdx.coerceIn(0, channels.lastIndex))
+    }
     val initialBootState = remember {
-        val prefs = container.localStore.feedPreferences.value
-        val curSettings = container.localStore.settings.value
-        val excluded = buildSet {
-            addAll(container.localStore.seenSeriesIdsSnapshot())
-            for (h in container.localStore.history.value) add(h.seriesId)
-            for (f in container.localStore.favorites.value) add(f.seriesId)
-        }
-        val blockedIds = prefs.dislikedSeriesIds.toHashSet()
-        val blockedTags = prefs.dislikedTags.toHashSet()
-        val warmEntries = container.localStore.pruneWarmFeedEntries(excluded + blockedIds) { entry ->
-            container.mediaCache.hasLocalFile(entry.vid, entry.qualityKey)
-        }.filter { entry ->
-            val summary = entry.summary
-            val allTags = summary.tags + summary.categoryNames
-            val tagOk = blockedTags.isEmpty() || allTags.none { it in blockedTags }
-            val qualityOk = when (curSettings.feedQualityFilter) {
-                "no_c" -> summary.quality == null || summary.quality.isPending || summary.quality.grade != "C"
-                "as_only" -> summary.quality?.let { !it.isPending && (it.grade == "S" || it.grade == "A") } == true
-                else -> true
-            }
-            tagOk && qualityOk
-        }
-        Triple(excluded, warmEntries.map { it.summary }, warmEntries)
+        buildInitialFeedBoot(
+            container = container,
+            selectedChannelIdx = selectedChannelIdx,
+            currentAuthUserId = currentAuthUserId
+        )
     }
 
-    var rawFeedItems by remember { mutableStateOf(initialBootState.second) }
-    var feedItems by remember { mutableStateOf(initialBootState.second) }
-    var currentPageNum by remember { mutableIntStateOf(1) }
-    var hasMore by remember { mutableStateOf(true) }
+    var rawFeedItems by remember { mutableStateOf(initialBootState.rawItems) }
+    var feedItems by remember { mutableStateOf(initialBootState.filteredItems) }
+    var currentPageNum by remember { mutableIntStateOf(initialBootState.currentPageNum) }
+    var hasMore by remember { mutableStateOf(initialBootState.hasMore) }
     var feedLoading by remember { mutableStateOf(false) }
     var feedError by remember { mutableStateOf<String?>(null) }
-    val pagerState = rememberPagerState(pageCount = { feedItems.size })
+    var feedLoadedOnce by remember { mutableStateOf(initialBootState.feedLoadedOnce) }
+    val pagerState = rememberPagerState(
+        initialPage = initialBootState.initialPage,
+        pageCount = { feedItems.size }
+    )
 
     val episodeStates = remember {
         mutableStateMapOf<String, FeedEpisodeState>().apply {
-            for (entry in initialBootState.third) {
-                entry.detail?.let { container.apiClient.warmDetailCache(it) }
-                val localMedia = container.mediaCache.peekLocalFileSource(entry.vid, entry.qualityKey)
-                if (localMedia != null) {
-                    put(
-                        entry.summary.seriesId,
-                        FeedEpisodeState(
-                            detail = entry.detail,
-                            episodeIndex = entry.episodeIndex,
-                            media = localMedia,
-                            loading = false,
-                            error = null
-                        )
-                    )
-                }
-            }
+            putAll(initialBootState.episodeStates)
         }
     }
     val livePositions = remember { mutableStateMapOf<String, Long>() }
-    var qualityResumeBySeries by remember { mutableStateOf<Pair<String, Long>?>(null) }
-    var curVideoW by remember { mutableIntStateOf(0) }
-    var curVideoH by remember { mutableIntStateOf(0) }
-    var cleanMode by remember { mutableStateOf(false) }
-    var isFullscreen by remember { mutableStateOf(false) }
-    var fullscreenControlsVisible by remember(isFullscreen) { mutableStateOf(true) }
-    var fullscreenHudVisible by remember(isFullscreen) { mutableStateOf(true) }
-    var isFullscreenLocked by remember(isFullscreen) { mutableStateOf(false) }
-    var longPressActive by remember { mutableStateOf(false) }
-    var showEpisodeSheetFor by remember { mutableStateOf<DramaDetail?>(null) }
-    var showDetailSheetFor by remember { mutableStateOf<DramaSummary?>(null) }
-    var detailSheetDetailLoading by remember { mutableStateOf(false) }
-    var detailSheetRelated by remember { mutableStateOf<RelatedDramaBundle?>(null) }
-    var detailSheetRelatedLoading by remember { mutableStateOf(false) }
-    var detailSheetRelatedLoadingMore by remember { mutableStateOf(false) }
-    var detailSheetRelatedError by remember { mutableStateOf<String?>(null) }
-    var detailSheetOpenSeq by remember { mutableIntStateOf(0) }
-
-    fun openHomeDetailSheet(drama: DramaSummary) {
-        detailSheetOpenSeq++
-        showDetailSheetFor = drama
-    }
-
-    fun openHomeEpisodeSheet(detail: DramaDetail) {
-        detailSheetOpenSeq++
-        showEpisodeSheetFor = detail
-    }
-    var topBarHeightPx by remember { mutableIntStateOf(0) }
-    var showQualitySheetFor by remember { mutableStateOf<HomeQualitySheetTarget?>(null) }
-    var showSpeedSheet by remember { mutableStateOf(false) }
+    val overlay = remember { HomeFeedOverlayState() }
     val seriesRetryTicks = remember { mutableStateMapOf<String, Int>() }
     val consumedRetryBypassTicks = remember { mutableMapOf<String, Int>() }
     var feedGeneration by remember { mutableIntStateOf(0) }
@@ -259,33 +282,65 @@ fun HomeFeedScreen(
     var feedNextRetryAtMs by remember { mutableLongStateOf(0L) }
     var feedSessionCycle by remember { mutableIntStateOf(0) }
     var feedExhausted by remember { mutableStateOf(false) }
-    var lastDisliked by remember { mutableStateOf<Pair<Int, DramaSummary>?>(null) }
-    var dislikeBannerSeq by remember { mutableIntStateOf(0) }
-    var sessionExcludedIds by remember { mutableStateOf(initialBootState.first) }
+    var sessionExcludedIds by remember { mutableStateOf(initialBootState.excludedIds) }
     var handledInitialBoot by remember { mutableStateOf(false) }
     val preloadedNextEpisodeSeries = remember { mutableSetOf<String>() }
     val autoRecoveredSeries = remember { mutableStateMapOf<String, Int>() }
     var feedLoadJob by remember { mutableStateOf<Job?>(null) }
     var feedLoadSeq by remember { mutableIntStateOf(0) }
     val busOwnerId = remember { "home_feed_${System.nanoTime()}" }
-    var isCurFeedPlaying by remember { mutableStateOf(false) }
-    var isCurFeedUserPaused by remember { mutableStateOf(false) }
     var remoteCmdSeq by remember { mutableIntStateOf(0) }
     var remoteCommandTrigger by remember { mutableStateOf<Pair<Int, PlaybackRemoteCommand>?>(null) }
     val initialSleepTrigger = remember { sleepState.triggerCount }
-    var showSleepEndedHint by remember { mutableStateOf(false) }
 
     LaunchedEffect(sleepState.triggerCount) {
         if (sleepState.triggerCount > initialSleepTrigger) {
-            showSleepEndedHint = true
+            overlay.showSleepEndedHint = true
             delay(3_000L)
-            showSleepEndedHint = false
+            overlay.showSleepEndedHint = false
         }
+    }
+
+    fun saveChannelSession(channelIdx: Int = selectedChannelIdx) {
+        container.feedSessionStore.selectedChannelIdx = channelIdx
+        if (rawFeedItems.isEmpty() && !feedLoadedOnce) return
+        val slots = HashMap<String, CachedEpisodeSlot>(episodeStates.size)
+        for ((sid, st) in episodeStates) {
+            if (st.media != null || st.detail != null) {
+                val resolvedVid = st.detail?.episodes?.getOrNull(st.episodeIndex - 1)?.vid
+                    ?: rawFeedItems.firstOrNull { it.seriesId == sid }?.initialVid?.takeIf { it.isNotBlank() }
+                slots[sid] = CachedEpisodeSlot(
+                    episodeIndex = st.episodeIndex,
+                    totalEpisodes = st.detail?.episodes?.size ?: 0,
+                    vid = resolvedVid,
+                    media = st.media,
+                    fallbackDetail = st.detail
+                )
+            }
+        }
+        container.feedSessionStore.updateChannel(
+            channelIdx,
+            ChannelFeedSession(
+                feedItems = rawFeedItems,
+                currentPage = pagerState.currentPage.coerceIn(0, (feedItems.size - 1).coerceAtLeast(0)),
+                currentFeedApiPage = currentPageNum,
+                hasMoreFeed = hasMore,
+                loadedWarmStart = !initialBootState.fromSession && initialBootState.rawItems.isNotEmpty(),
+                feedLoadedOnce = feedLoadedOnce,
+                sessionExcludedIds = sessionExcludedIds,
+                episodeSlots = slots,
+                playbackSpeed = settings.playbackSpeed
+            )
+        )
+    }
+
+    LaunchedEffect(selectedChannelIdx, feedItems, pagerState.currentPage, hasMore, feedLoadedOnce, episodeStates.size) {
+        saveChannelSession(selectedChannelIdx)
     }
 
     DisposableEffect(busOwnerId) {
         onDispose {
-            container.mediaCache.pauseRollingFeedPrecache()
+            saveChannelSession(selectedChannelIdx)
             container.mediaCache.setActiveForegroundSeries(null)
             container.mediaCache.setForegroundPlaybackReady(true)
             container.playbackControlBus.clearIfOwner(busOwnerId)
@@ -294,19 +349,19 @@ fun HomeFeedScreen(
         }
     }
 
-    LaunchedEffect(dislikeBannerSeq) {
-        if (dislikeBannerSeq > 0) {
+    LaunchedEffect(overlay.dislikeBannerSeq) {
+        if (overlay.dislikeBannerSeq > 0) {
             delay(5000L)
-            lastDisliked = null
+            overlay.lastDisliked = null
         }
     }
 
-    LandscapeFullscreenEffect(isFullscreen && isRouteVisible)
-    LaunchedEffect(isFullscreen, isRouteVisible) {
-        onFullscreenChange(isFullscreen && isRouteVisible)
+    LandscapeFullscreenEffect(overlay.isFullscreen && isRouteVisible)
+    LaunchedEffect(overlay.isFullscreen, isRouteVisible) {
+        onFullscreenChange(overlay.isFullscreen && isRouteVisible)
     }
-    BackHandler(enabled = isFullscreen) {
-        isFullscreen = false
+    BackHandler(enabled = overlay.isFullscreen) {
+        overlay.updateFullscreen(false)
     }
 
     val qualityPref = remember(settings.quality) {
@@ -356,7 +411,7 @@ fun HomeFeedScreen(
             feedLoading = true
             feedError = null
             try {
-                val activeExcluded = if (reset) {
+                var activeExcluded = if (reset) {
                     val snapshot = buildSet {
                         addAll(container.localStore.seenSeriesIdsSnapshot())
                         for (h in container.localStore.history.value) add(h.seriesId)
@@ -392,7 +447,31 @@ fun HomeFeedScreen(
                     accumulatedRaw = accumulatedRaw + res.items.filter { existingIds.add(it.seriesId) }
                     currentPageNum = res.page
                     localHasMore = res.hasMore
+                    val prevFilteredCount = filteredNow.size
                     filteredNow = filterFeed(accumulatedRaw, settings.feedQualityFilter, activeExcluded)
+                    if (reset && feedItems.isEmpty() && filteredNow.isNotEmpty() && mySeq == feedLoadSeq) {
+                        rawFeedItems = accumulatedRaw
+                        feedItems = filteredNow
+                        feedLoadedOnce = true
+                        feedError = null
+                    }
+                    val deltaFiltered = filteredNow.size - prevFilteredCount
+                    if (deltaFiltered <= 1 && filteredNow.size < targetSize) {
+                        val supRes = runCatching { container.apiClient.fetchSupplementRecommendFeed(cat.key) }.getOrNull()
+                        if (supRes != null && supRes.items.isNotEmpty()) {
+                            val supNew = supRes.items.filter { existingIds.add(it.seriesId) }
+                            if (supNew.isNotEmpty()) {
+                                accumulatedRaw = accumulatedRaw + supNew
+                                filteredNow = filterFeed(accumulatedRaw, settings.feedQualityFilter, activeExcluded)
+                                if (reset && feedItems.isEmpty() && filteredNow.isNotEmpty() && mySeq == feedLoadSeq) {
+                                    rawFeedItems = accumulatedRaw
+                                    feedItems = filteredNow
+                                    feedLoadedOnce = true
+                                    feedError = null
+                                }
+                            }
+                        }
+                    }
                     if (filteredNow.size >= targetSize) {
                         break
                     }
@@ -409,9 +488,24 @@ fun HomeFeedScreen(
                     targetPage = res.page + 1
                 }
                 if (mySeq != feedLoadSeq) return@launch
-                if (reset && filteredNow.isEmpty() && accumulatedRaw.isNotEmpty()) {
-                    sessionExcludedIds = emptySet()
-                    filteredNow = filterFeed(accumulatedRaw, settings.feedQualityFilter, emptySet())
+                if ((filteredNow.size - prevFilteredSize) < 3 && accumulatedRaw.isNotEmpty()) {
+                    val histAndFav = buildSet {
+                        for (h in container.localStore.history.value) add(h.seriesId)
+                        for (f in container.localStore.favorites.value) add(f.seriesId)
+                    }
+                    val softResult = applyFeedFilterAndSoftFallback(
+                        accumulatedRaw = accumulatedRaw,
+                        prevFilteredSize = prevFilteredSize,
+                        qualityFilter = settings.feedQualityFilter,
+                        activeExcludedIds = activeExcluded,
+                        dislikedSeriesIds = feedPrefs.dislikedSeriesIds.toHashSet(),
+                        dislikedTags = feedPrefs.dislikedTags.toHashSet(),
+                        recentSeenIds = container.localStore.recentSeenSeriesIdsSnapshot(30),
+                        historyAndFavIds = histAndFav
+                    )
+                    filteredNow = softResult.filteredItems
+                    activeExcluded = softResult.updatedExcludedIds
+                    sessionExcludedIds = softResult.updatedExcludedIds
                 }
                 feedSessionCycle = localCycle
                 val addedCount = filteredNow.size - prevFilteredSize
@@ -430,6 +524,9 @@ fun HomeFeedScreen(
                     feedError = null
                     feedExhausted = !localHasMore && localCycle >= 3
                     hasMore = localHasMore || localCycle < 3
+                }
+                if (filteredNow.isNotEmpty() || reset) {
+                    feedLoadedOnce = true
                 }
                 rawFeedItems = accumulatedRaw
                 feedItems = filteredNow
@@ -455,18 +552,103 @@ fun HomeFeedScreen(
     }
 
     LaunchedEffect(selectedChannelIdx, authSession?.profile?.userId) {
+        val prevAuthUserId = container.feedSessionStore.lastAuthUserId
         if (!handledInitialBoot) {
             handledInitialBoot = true
-            if (selectedChannelIdx == 0 && feedItems.isNotEmpty()) {
+            container.feedSessionStore.selectedChannelIdx = selectedChannelIdx
+            container.feedSessionStore.lastAuthUserId = currentAuthUserId
+            if (initialBootState.fromSession && feedItems.isNotEmpty()) {
+                if (!initialBootState.feedLoadedOnce) {
+                    loadFeed(reset = false, appendFreshFirstPage = true)
+                }
+            } else if (selectedChannelIdx == 0 && feedItems.isNotEmpty()) {
                 loadFeed(reset = false, appendFreshFirstPage = true)
             } else {
                 loadFeed(reset = true)
             }
-        } else {
+        } else if (prevAuthUserId != currentAuthUserId) {
+            container.feedSessionStore.invalidateAll()
+            container.feedSessionStore.lastAuthUserId = currentAuthUserId
             rawFeedItems = emptyList()
             feedItems = emptyList()
             episodeStates.clear()
+            feedLoadedOnce = false
             loadFeed(reset = true)
+        } else {
+            container.feedSessionStore.selectedChannelIdx = selectedChannelIdx
+            val cached = container.feedSessionStore.sessionFor(selectedChannelIdx)
+            val blockedIds = feedPrefs.dislikedSeriesIds.toHashSet()
+            val blockedTags = feedPrefs.dislikedTags.toHashSet()
+            val histAndFav = buildSet {
+                for (h in history) add(h.seriesId)
+                for (f in favorites) add(f.seriesId)
+            }
+            val restoredFiltered = cached?.feedItems?.filterIndexed { idx, item ->
+                val allowCurrentWatched = idx == cached.currentPage
+                val allTags = item.tags + item.categoryNames
+                val tagOk = blockedTags.isEmpty() || allTags.none { it in blockedTags }
+                val qualityOk = when (settings.feedQualityFilter) {
+                    "no_c" -> item.quality == null || item.quality.isPending || item.quality.grade != "C"
+                    "as_only" -> item.quality?.let { !it.isPending && (it.grade == "S" || it.grade == "A") } == true
+                    else -> true
+                }
+                item.seriesId !in blockedIds &&
+                    (allowCurrentWatched || item.seriesId !in histAndFav) &&
+                    tagOk &&
+                    qualityOk
+            }.orEmpty()
+            if (cached != null && restoredFiltered.isNotEmpty()) {
+                feedLoadJob?.cancel()
+                feedLoadSeq++
+                feedLoading = false
+                feedError = null
+                feedExhausted = false
+                feedGeneration++
+                episodeStates.clear()
+                for ((sid, slot) in cached.episodeSlots) {
+                    slot.fallbackDetail?.let { container.apiClient.warmDetailCache(it) }
+                    val validMedia = slot.media?.let { m ->
+                        if (m.isLocalFile) {
+                            val exists = m.uri.path?.let { java.io.File(it).exists() } ?: true
+                            if (exists) m else null
+                        } else m
+                    }
+                    if (validMedia != null || slot.fallbackDetail != null) {
+                        episodeStates[sid] = FeedEpisodeState(
+                            detail = slot.fallbackDetail,
+                            episodeIndex = slot.episodeIndex ?: 1,
+                            media = validMedia,
+                            loading = false,
+                            error = null
+                        )
+                    }
+                }
+                val restoredIds = restoredFiltered.mapTo(HashSet()) { it.seriesId }
+                val baseExcluded = if (cached.sessionExcludedIds.isNotEmpty()) {
+                    cached.sessionExcludedIds
+                } else {
+                    buildSet {
+                        addAll(container.localStore.seenSeriesIdsSnapshot())
+                        addAll(histAndFav)
+                    }
+                }
+                sessionExcludedIds = baseExcluded - restoredIds
+                rawFeedItems = cached.feedItems
+                feedItems = restoredFiltered
+                currentPageNum = cached.currentFeedApiPage
+                hasMore = cached.hasMoreFeed
+                feedLoadedOnce = cached.feedLoadedOnce
+                pagerState.scrollToPage(cached.currentPage.coerceIn(0, restoredFiltered.lastIndex))
+                if (!cached.feedLoadedOnce) {
+                    loadFeed(reset = false, appendFreshFirstPage = true)
+                }
+            } else {
+                rawFeedItems = emptyList()
+                feedItems = emptyList()
+                episodeStates.clear()
+                feedLoadedOnce = false
+                loadFeed(reset = true)
+            }
         }
     }
 
@@ -482,7 +664,9 @@ fun HomeFeedScreen(
 
     LaunchedEffect(refreshTrigger) {
         if (refreshTrigger > 0) {
+            container.feedSessionStore.invalidateChannel(selectedChannelIdx)
             episodeStates.clear()
+            feedLoadedOnce = false
             loadFeed(reset = true, scrollToTopAfter = true)
         }
     }
@@ -540,14 +724,14 @@ fun HomeFeedScreen(
         curFeedItem?.seriesId,
         curFeedState?.detail?.title,
         curFeedState?.episodeIndex,
-        isCurFeedPlaying,
+        overlay.isCurFeedPlaying,
         pagerState.currentPage,
         feedItems.size,
-        curVideoW,
-        curVideoH
+        overlay.curVideoW,
+        overlay.curVideoH
     ) {
         val shouldPublish = curFeedItem != null &&
-            (isRouteVisible || inPip || (settings.backgroundAudioPlay && isCurFeedPlaying))
+            (isRouteVisible || inPip || (settings.backgroundAudioPlay && overlay.isCurFeedPlaying))
         if (shouldPublish) {
             val totalEps = curFeedState?.detail?.episodes?.size ?: curFeedItem!!.episodeCount
             container.playbackControlBus.updateMeta(
@@ -557,10 +741,10 @@ fun HomeFeedScreen(
                     title = curFeedState?.detail?.title?.ifBlank { curFeedItem.title } ?: curFeedItem.title,
                     episodeIndex = curFeedState?.episodeIndex ?: curFeedItem.initialEpisodeIndex,
                     totalEpisodes = totalEps,
-                    isPlaying = isCurFeedPlaying,
+                    isPlaying = overlay.isCurFeedPlaying,
                     canSkipNext = pagerState.currentPage + 1 < feedItems.size,
-                    videoWidth = curVideoW,
-                    videoHeight = curVideoH,
+                    videoWidth = overlay.curVideoW,
+                    videoHeight = overlay.curVideoH,
                     active = true
                 )
             )
@@ -604,8 +788,8 @@ fun HomeFeedScreen(
     val nextPageSeriesId = feedItems.getOrNull(pagerState.currentPage + 1)?.seriesId
 
     LaunchedEffect(curPageSeriesId, isRouteVisible) {
-        isCurFeedUserPaused = false
-        isCurFeedPlaying = false
+        overlay.isCurFeedUserPaused = false
+        overlay.isCurFeedPlaying = false
         container.mediaCache.setActiveForegroundSeries(if (isRouteVisible) curPageSeriesId else null)
     }
 
@@ -613,15 +797,15 @@ fun HomeFeedScreen(
     LaunchedEffect(
         isRouteVisible,
         curPageSeriesId,
-        isCurFeedPlaying,
-        isCurFeedUserPaused,
+        overlay.isCurFeedPlaying,
+        overlay.isCurFeedUserPaused,
         curFeedState?.media?.isLocalFile,
         curFeedState?.error
     ) {
         val foregroundReady = !isRouteVisible ||
             curPageSeriesId == null ||
-            isCurFeedPlaying ||
-            isCurFeedUserPaused ||
+            overlay.isCurFeedPlaying ||
+            overlay.isCurFeedUserPaused ||
             curFeedState?.error != null ||
             curFeedState?.media?.isLocalFile == true
         container.mediaCache.setForegroundPlaybackReady(foregroundReady)
@@ -629,7 +813,6 @@ fun HomeFeedScreen(
 
     // Unified rolling precache across all channels (15 items on Wi-Fi / 4 on cellular, tiered full + head)
     LaunchedEffect(
-        isRouteVisible,
         selectedChannelIdx,
         pagerState.currentPage,
         feedItems,
@@ -639,7 +822,7 @@ fun HomeFeedScreen(
         settings.cellularAutoLowQuality,
         networkStatus.isWifi
     ) {
-        if (!isRouteVisible || feedItems.isEmpty()) {
+        if (feedItems.isEmpty()) {
             container.mediaCache.pauseRollingFeedPrecache()
         } else {
             val upcomingCandidates = feedItems.drop((pagerState.currentPage + 1).coerceAtMost(feedItems.size))
@@ -846,8 +1029,8 @@ fun HomeFeedScreen(
 
     val density = LocalDensity.current
 
-    LaunchedEffect(showDetailSheetFor?.seriesId, showEpisodeSheetFor?.seriesId, detailSheetOpenSeq) {
-        val target = showDetailSheetFor ?: showEpisodeSheetFor?.let { epDet ->
+    LaunchedEffect(overlay.showDetailSheetFor?.seriesId, overlay.showEpisodeSheetFor?.seriesId, overlay.detailSheetOpenSeq) {
+        val target = overlay.showDetailSheetFor ?: overlay.showEpisodeSheetFor?.let { epDet ->
             rawFeedItems.firstOrNull { it.seriesId == epDet.seriesId }
                 ?: DramaSummary(
                     seriesId = epDet.seriesId,
@@ -865,25 +1048,25 @@ fun HomeFeedScreen(
             )
         } else target
 
-        detailSheetRelated = null
-        detailSheetRelatedError = null
-        detailSheetRelatedLoading = true
+        overlay.detailSheetRelated = null
+        overlay.detailSheetRelatedError = null
+        overlay.detailSheetRelatedLoading = true
 
-        val detailDeferred = if (showDetailSheetFor != null && existingDetail == null) {
-            detailSheetDetailLoading = true
+        val detailDeferred = if (overlay.showDetailSheetFor != null && existingDetail == null) {
+            overlay.detailSheetDetailLoading = true
             async { runCatching { container.apiClient.fetchSeriesDetail(target.seriesId) }.getOrNull() }
         } else {
-            detailSheetDetailLoading = false
+            overlay.detailSheetDetailLoading = false
             null
         }
 
         val initialRes = runCatching { container.apiClient.fetchRelatedDramas(effectiveTarget) }
         initialRes.onSuccess {
-            detailSheetRelated = it
+            overlay.detailSheetRelated = it
         }.onFailure {
-            detailSheetRelatedError = it.message ?: "相关作品加载失败"
+            overlay.detailSheetRelatedError = it.message ?: "相关作品加载失败"
         }
-        detailSheetRelatedLoading = false
+        overlay.detailSheetRelatedLoading = false
 
         if (detailDeferred != null) {
             val fetched = detailDeferred.await()
@@ -905,21 +1088,23 @@ fun HomeFeedScreen(
                         title = fetched.title,
                         episodeCount = fetched.episodes.size.coerceAtLeast(effectiveTarget.episodeCount)
                     )
-                    detailSheetRelatedLoading = true
-                    detailSheetRelatedError = null
+                    overlay.detailSheetRelatedLoading = true
+                    overlay.detailSheetRelatedError = null
                     runCatching { container.apiClient.fetchRelatedDramas(refinedTarget) }
-                        .onSuccess { detailSheetRelated = it }
+                        .onSuccess { overlay.detailSheetRelated = it }
                         .onFailure { err ->
-                            if (detailSheetRelated == null) {
-                                detailSheetRelatedError = err.message ?: "相关作品加载失败"
+                            if (overlay.detailSheetRelated == null) {
+                                overlay.detailSheetRelatedError = err.message ?: "相关作品加载失败"
                             }
                         }
-                    detailSheetRelatedLoading = false
+                    overlay.detailSheetRelatedLoading = false
                 }
             }
-            detailSheetDetailLoading = false
+            overlay.detailSheetDetailLoading = false
         }
     }
+
+    val topBarVisible = !overlay.cleanMode && !overlay.longPressActive && !inPip && (!overlay.isFullscreen || overlay.fullscreenControlsVisible)
 
     Box(
         modifier = Modifier
@@ -951,7 +1136,7 @@ fun HomeFeedScreen(
             VerticalPager(
                 state = pagerState,
                 beyondViewportPageCount = 1,
-                userScrollEnabled = !isFullscreen && !inPip,
+                userScrollEnabled = !overlay.isFullscreen && !inPip,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
                 val drama = feedItems[page]
@@ -961,19 +1146,19 @@ fun HomeFeedScreen(
                 val totalEps = epState.detail?.episodes?.size ?: drama.episodeCount
                 val lastHist = history.firstOrNull { it.seriesId == drama.seriesId }
                 val resumePos = when {
-                    qualityResumeBySeries?.first == drama.seriesId -> qualityResumeBySeries!!.second
+                    overlay.qualityResumeBySeries?.first == drama.seriesId -> overlay.qualityResumeBySeries!!.second
                     lastHist != null && lastHist.lastEpisodeIndex == epState.episodeIndex -> lastHist.positionMs
                     else -> 0L
                 }
 
                 var descExpanded by remember(drama.seriesId) { mutableStateOf(false) }
                 var bottomOverlayHeightPx by remember(drama.seriesId) { mutableIntStateOf(0) }
-                val measuredTopClearanceDp = with(density) { topBarHeightPx.toDp() }
-                val effectiveTopClearanceDp = if (!cleanMode && measuredTopClearanceDp > 0.dp) {
+                val measuredTopClearanceDp = with(density) { overlay.topBarHeightPx.toDp() }
+                val effectiveTopClearanceDp = if (!overlay.cleanMode && measuredTopClearanceDp > 0.dp) {
                     measuredTopClearanceDp + 6.dp
                 } else 44.dp
                 val measuredBottomClearanceDp = with(density) { bottomOverlayHeightPx.toDp() }
-                val effectiveBottomClearanceDp = if (!cleanMode && measuredBottomClearanceDp > 0.dp) {
+                val effectiveBottomClearanceDp = if (!overlay.cleanMode && measuredBottomClearanceDp > 0.dp) {
                     measuredBottomClearanceDp + 8.dp
                 } else 44.dp
 
@@ -1039,8 +1224,8 @@ fun HomeFeedScreen(
                             }
                         },
                         onProgressUpdate = { pos, dur ->
-                            if (qualityResumeBySeries?.first == drama.seriesId) {
-                                qualityResumeBySeries = null
+                            if (overlay.qualityResumeBySeries?.first == drama.seriesId) {
+                                overlay.qualityResumeBySeries = null
                             }
                             livePositions[drama.seriesId] = pos
                             if (settings.preloadNextEpisode && dur > 0L && pos * 2L >= dur) {
@@ -1061,34 +1246,37 @@ fun HomeFeedScreen(
                                 }
                             }
                         },
-                        onLongPressSpeedChange = { longPressActive = it },
-                        isFullscreen = isFullscreen,
-                        onToggleFullscreen = { fs -> isFullscreen = fs },
+                        onLongPressSpeedChange = { overlay.longPressActive = it },
+                        isFullscreen = overlay.isFullscreen,
+                        onToggleFullscreen = { fs -> overlay.updateFullscreen(fs) },
                         onControlsVisibilityChange = { vis ->
-                            if (isPageActive) fullscreenControlsVisible = vis
+                            if (isPageActive) overlay.fullscreenControlsVisible = vis
                         },
-                        fullscreenHudVisible = fullscreenHudVisible,
-                        onFullscreenHudVisibleChange = { fullscreenHudVisible = it },
-                        isFullscreenLocked = isFullscreenLocked,
-                        onFullscreenLockedChange = { isFullscreenLocked = it },
+                        fullscreenHudVisible = overlay.fullscreenHudVisible,
+                        onFullscreenHudVisibleChange = { overlay.fullscreenHudVisible = it },
+                        isFullscreenLocked = overlay.isFullscreenLocked,
+                        onFullscreenLockedChange = { overlay.isFullscreenLocked = it },
                         onVideoAspectKnown = { w, h ->
                             if (isPageActive) {
-                                curVideoW = w
-                                curVideoH = h
+                                overlay.curVideoW = w
+                                overlay.curVideoH = h
                             }
                         },
                         onFlushProgress = { container.localStore.flushSeenFeed() },
+                        currentEpisodeIndex = epState.episodeIndex,
+                        totalEpisodes = totalEps,
+                        topControlsVisible = topBarVisible,
                         onPlaybackPlayingChange = { playing ->
-                            if (isPageActive) isCurFeedPlaying = playing
+                            if (isPageActive) overlay.isCurFeedPlaying = playing
                         },
                         remoteCommandTrigger = if (isPageActive) remoteCommandTrigger else null,
                         onUserPausedChange = { paused ->
-                            if (isPageActive) isCurFeedUserPaused = paused
+                            if (isPageActive) overlay.isCurFeedUserPaused = paused
                         },
                         canDowngradeQuality = effectiveQuality != QualityPreference.P480 && effectiveQuality != QualityPreference.P360,
                         onQuickDowngradeQuality = {
                             val pos = livePositions[drama.seriesId] ?: 0L
-                            qualityResumeBySeries = drama.seriesId to pos
+                            overlay.qualityResumeBySeries = drama.seriesId to pos
                             container.localStore.updateSettings { it.copy(quality = QualityPreference.P480.key) }
                             val keys = episodeStates.keys.toList()
                             for (k in keys) {
@@ -1097,12 +1285,12 @@ fun HomeFeedScreen(
                                 }
                             }
                         },
-                        showSeekBar = !cleanMode,
-                        showFullscreenHint = !cleanMode
+                        showSeekBar = !overlay.cleanMode,
+                        showFullscreenHint = !overlay.cleanMode
                     )
 
                     // Bottom gradient scrim for readable overlay text
-                    if (!cleanMode && !isFullscreen && !inPip) {
+                    if (!overlay.cleanMode && !overlay.isFullscreen && !inPip) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
@@ -1118,7 +1306,7 @@ fun HomeFeedScreen(
 
                     // Right-side action rail
                     AnimatedVisibility(
-                        visible = !cleanMode && !longPressActive && !isFullscreen && !inPip,
+                        visible = !overlay.cleanMode && !overlay.longPressActive && !overlay.isFullscreen && !inPip,
                         enter = fadeIn(),
                         exit = fadeOut(),
                         modifier = Modifier
@@ -1141,7 +1329,7 @@ fun HomeFeedScreen(
                                 onClick = {
                                     val d = epState.detail
                                     if (d != null) {
-                                        openHomeEpisodeSheet(d)
+                                        overlay.openEpisodeSheet(d)
                                     } else {
                                         onOpenSeriesPlayer(
                                             drama.seriesId,
@@ -1154,7 +1342,7 @@ fun HomeFeedScreen(
                             FeedActionIcon(
                                 icon = Icons.Default.Speed,
                                 label = "${settings.playbackSpeed}x",
-                                onClick = { showSpeedSheet = true }
+                                onClick = { overlay.showSpeedSheet = true }
                             )
                             FeedActionIcon(
                                 icon = Icons.Default.ThumbDownOffAlt,
@@ -1167,8 +1355,8 @@ fun HomeFeedScreen(
                                     rawFeedItems = rawFeedItems.filter { it.seriesId != drama.seriesId }
                                     val nextList = feedItems.filter { it.seriesId != drama.seriesId }
                                     feedItems = nextList
-                                    lastDisliked = removedIdx to drama
-                                    dislikeBannerSeq++
+                                    overlay.lastDisliked = removedIdx to drama
+                                    overlay.dislikeBannerSeq++
                                     if (nextList.size <= 2 && hasMore && !feedLoading) {
                                         loadFeed(reset = false)
                                     }
@@ -1177,15 +1365,15 @@ fun HomeFeedScreen(
                             FeedActionIcon(
                                 icon = Icons.Default.VisibilityOff,
                                 label = "清屏",
-                                onClick = { cleanMode = true }
+                                onClick = { overlay.cleanMode = true }
                             )
                         }
                     }
 
                     // Clean mode restore button
-                    if (cleanMode && !inPip) {
+                    if (overlay.cleanMode && !inPip) {
                         IconButton(
-                            onClick = { cleanMode = false },
+                            onClick = { overlay.cleanMode = false },
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
                                 .padding(end = 14.dp, bottom = 36.dp)
@@ -1198,7 +1386,7 @@ fun HomeFeedScreen(
 
                     // Bottom-left drama info + leading S/A/B/C badge + "Watch Full Series" pill
                     AnimatedVisibility(
-                        visible = !cleanMode && !longPressActive && !isFullscreen && !inPip,
+                        visible = !overlay.cleanMode && !overlay.longPressActive && !overlay.isFullscreen && !inPip,
                         enter = fadeIn(),
                         exit = fadeOut(),
                         modifier = Modifier
@@ -1218,7 +1406,7 @@ fun HomeFeedScreen(
                             ?: 0L
                         val openQualitySheet = {
                             if (qualityReport != null) {
-                                showQualitySheetFor = HomeQualitySheetTarget(
+                                overlay.showQualitySheetFor = HomeQualitySheetTarget(
                                     title = displayTitle,
                                     report = qualityReport,
                                     episodeIndex = epState.episodeIndex,
@@ -1286,7 +1474,7 @@ fun HomeFeedScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { openHomeDetailSheet(drama) }
+                                    .clickable { overlay.openDetailSheet(drama) }
                             ) {
                                 Text(
                                     text = displayTitle,
@@ -1358,505 +1546,117 @@ fun HomeFeedScreen(
         }
 
         // Top floating channel tabs & filter / search buttons (auto-hides in fullscreen unless paused/scrubbing)
-        AnimatedVisibility(
-            visible = !cleanMode && !longPressActive && !inPip && (!isFullscreen || fullscreenControlsVisible),
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .onSizeChanged { topBarHeightPx = it.height }
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 8.dp)
-        ) {
-            if (isFullscreen) {
-                val curDrama = feedItems.getOrNull(pagerState.currentPage)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    IconButton(
-                        onClick = { isFullscreen = false },
-                        modifier = Modifier
-                            .size(38.dp)
-                            .background(Color.Black.copy(alpha = 0.45f), CircleShape)
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "退出全屏", tint = Color.White)
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = curDrama?.title.orEmpty(),
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color.Black.copy(alpha = 0.48f))
-                                .clickable { showSpeedSheet = true }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text("${settings.playbackSpeed}x / 画质", color = Color.White, fontSize = 12.sp)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color.Black.copy(alpha = 0.48f))
-                                .clickable {
-                                    isFullscreen = false
-                                    context.enterPipMode(
-                                        videoWidth = curVideoW,
-                                        videoHeight = curVideoH,
-                                        isPlaying = isCurFeedPlaying,
-                                        canSkipNext = pagerState.currentPage + 1 < feedItems.size
-                                    )
-                                }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text("小窗", color = Color.White, fontSize = 12.sp)
-                        }
-                        if (curDrama != null) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(CoralRed.copy(alpha = 0.88f))
-                                    .clickable {
-                                        val d = episodeStates[curDrama.seriesId]?.detail
-                                        if (d != null) {
-                                            openHomeEpisodeSheet(d)
-                                        } else {
-                                            val epIdx = episodeStates[curDrama.seriesId]?.episodeIndex ?: 1
-                                            val pos = livePositions[curDrama.seriesId] ?: 0L
-                                            isFullscreen = false
-                                            onOpenSeriesPlayer(curDrama.seriesId, epIdx, pos)
-                                        }
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Text("看全集", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-                }
-            } else {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        channels.forEachIndexed { idx, (_, label) ->
-                            val active = idx == selectedChannelIdx
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.clickable { selectedChannelIdx = idx }
-                            ) {
-                                Text(
-                                    text = label,
-                                    color = if (active) Color.White else Color.White.copy(alpha = 0.6f),
-                                    fontSize = if (active) 16.sp else 14.sp,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
-                                )
-                                Spacer(Modifier.height(3.dp))
-                                if (active) {
-                                    Box(
-                                        modifier = Modifier
-                                            .width(16.dp)
-                                            .height(3.dp)
-                                            .clip(RoundedCornerShape(2.dp))
-                                            .background(CoralRed)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    val (filterLabel, filterBg, filterText) = when (settings.feedQualityFilter) {
-                        "no_c" -> Triple("去C级", Color(0xFF2F80ED).copy(alpha = 0.32f), Color(0xFF8EC5FF))
-                        "as_only" -> Triple("仅A/S", Color(0xFFFFB800).copy(alpha = 0.28f), Color(0xFFFFD54F))
-                        else -> Triple("全部", Color.Black.copy(alpha = 0.38f), Color.White.copy(alpha = 0.85f))
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(filterBg)
-                            .border(0.8.dp, filterText.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                            .clickable {
-                                val next = when (settings.feedQualityFilter) {
-                                    "all" -> "no_c"
-                                    "no_c" -> "as_only"
-                                    else -> "all"
-                                }
-                                container.localStore.updateSettings { it.copy(feedQualityFilter = next) }
-                            }
-                            .padding(horizontal = 9.dp, vertical = 5.dp)
-                    ) {
-                        Text(filterLabel, color = filterText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    if (sleepState.mode != SleepTimerMode.OFF) {
-                        Spacer(Modifier.width(6.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(CoralRed.copy(alpha = 0.28f))
-                                .clickable { showSpeedSheet = true }
-                                .padding(horizontal = 7.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = SleepTimerManager.formatRemaining(sleepState),
-                                color = Color(0xFFFFD0D8),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    IconButton(
-                        onClick = {
-                            episodeStates.clear()
-                            loadFeed(reset = true, scrollToTopAfter = true)
-                        },
-                        modifier = Modifier
-                            .size(34.dp)
-                            .background(Color.Black.copy(alpha = 0.35f), CircleShape)
-                    ) {
-                        Icon(Icons.Default.Refresh, contentDescription = "换一批", tint = Color.White, modifier = Modifier.size(19.dp))
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    IconButton(
-                        onClick = { onOpenSearch(null) },
-                        modifier = Modifier
-                            .size(34.dp)
-                            .background(Color.Black.copy(alpha = 0.35f), CircleShape)
-                    ) {
-                        Icon(Icons.Default.Search, contentDescription = "搜索", tint = Color.White, modifier = Modifier.size(19.dp))
-                    }
-                }
-            }
-        }
-
-        val dislikedPair = lastDisliked
-        AnimatedVisibility(
-            visible = dislikedPair != null && !isFullscreen && !cleanMode && !inPip,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 58.dp)
-        ) {
-            if (dislikedPair != null) {
-                val (origIdx, removed) = dislikedPair
-                val firstTag = removed.displayTags.firstOrNull() ?: removed.tags.firstOrNull()
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(Color.Black.copy(alpha = 0.78f))
-                        .padding(horizontal = 14.dp, vertical = 7.dp)
-                ) {
-                    Text("已屏蔽此剧", color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp)
-                    Text(
-                        text = "撤销",
-                        color = Color(0xFF7AD97A),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clickable {
-                            container.localStore.undislikeSeries(removed.seriesId, removed.recFilterInfo)
-                            container.apiClient.removeDislikedRecFilter(removed.recFilterInfo)
-                            if (rawFeedItems.none { it.seriesId == removed.seriesId }) {
-                                val rMutable = rawFeedItems.toMutableList()
-                                rMutable.add(origIdx.coerceIn(0, rMutable.size), removed)
-                                rawFeedItems = rMutable
-                            }
-                            if (feedItems.none { it.seriesId == removed.seriesId }) {
-                                val mutable = feedItems.toMutableList()
-                                val insertAt = origIdx.coerceIn(0, mutable.size)
-                                mutable.add(insertAt, removed)
-                                feedItems = mutable
-                                scope.launch { pagerState.scrollToPage(insertAt) }
-                            }
-                            lastDisliked = null
-                        }
-                    )
-                    if (!firstTag.isNullOrBlank()) {
-                        Text(
-                            text = "屏蔽「$firstTag」",
-                            color = CoralRed,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.clickable {
-                                container.localStore.dislikeTag(firstTag)
-                                feedItems = filterFeed(feedItems, settings.feedQualityFilter)
-                                lastDisliked = null
-                            }
-                        )
-                    }
-                }
-            }
-        }
-        val atFeedTail = feedItems.isNotEmpty() && pagerState.currentPage >= feedItems.lastIndex
-        val tailBannerVisible = atFeedTail &&
-            dislikedPair == null &&
-            !showSleepEndedHint &&
-            !isFullscreen &&
-            !cleanMode &&
-            !inPip &&
-            (feedLoading || feedError != null || feedExhausted)
-        AnimatedVisibility(
-            visible = tailBannerVisible,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 58.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color.Black.copy(alpha = 0.78f))
-                    .clickable(enabled = !feedLoading) {
-                        if (feedExhausted) {
-                            episodeStates.clear()
-                            loadFeed(reset = true, scrollToTopAfter = true)
-                        } else if (feedError != null) {
-                            feedConsecutiveFailures = 0
-                            feedNextRetryAtMs = 0L
-                            loadFeed(reset = false)
-                        }
-                    }
-                    .padding(horizontal = 14.dp, vertical = 7.dp)
-            ) {
-                if (feedLoading) {
-                    CircularProgressIndicator(
-                        color = CoralRed,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Text("正在加载更多推荐...", color = Color.White.copy(alpha = 0.9f), fontSize = 12.sp)
-                } else if (feedExhausted) {
-                    Text(
-                        text = "已刷完本轮推荐 · 点击换一批",
-                        color = CoralRed,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                } else {
-                    Text(
-                        text = "更多推荐加载失败 · 点击重试",
-                        color = Color(0xFFFFB4AB),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-        }
-        AnimatedVisibility(
-            visible = showSleepEndedHint && !inPip,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 58.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color.Black.copy(alpha = 0.78f))
-                    .padding(horizontal = 14.dp, vertical = 7.dp)
-            ) {
-                Text(
-                    text = "睡眠定时已到，已自动暂停播放",
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        }
-    }
-
-    showDetailSheetFor?.let { target ->
-        val targetState = episodeStates[target.seriesId]
-        val targetDetail = targetState?.detail
-        val targetQuality = targetDetail?.quality ?: target.quality
-        val targetTitle = targetDetail?.title ?: target.title
-        val targetEpIdx = targetState?.episodeIndex ?: target.initialEpisodeIndex
-        val historyMap = remember(history) { history.associateBy { it.seriesId } }
-        val activeBundle = detailSheetRelated
-        val effectiveTargetForRelated = if (targetDetail != null && targetDetail.title.isNotBlank()) {
-            target.copy(
-                title = targetDetail.title,
-                episodeCount = targetDetail.episodes.size.coerceAtLeast(target.episodeCount)
-            )
-        } else target
-        DramaDetailSheet(
-            summary = target,
-            detail = targetDetail,
-            detailLoading = detailSheetDetailLoading,
-            isFavorite = favorites.any { it.seriesId == target.seriesId },
-            seasons = activeBundle?.seasons.orEmpty(),
-            related = activeBundle?.related.orEmpty(),
-            relatedKeyword = activeBundle?.keyword ?: SeriesSeasonMatcher.extractSearchKeyword(targetTitle),
-            relatedLoading = detailSheetRelatedLoading,
-            relatedLoadingMore = detailSheetRelatedLoadingMore,
-            hasMoreRelated = activeBundle?.hasMore == true,
-            relatedError = detailSheetRelatedError,
-            historyBySeriesId = historyMap,
-            primaryActionLabel = "观看全集",
-            onToggleFavorite = { container.accountManager.toggleFavoriteAndSync(target) },
-            onPrimaryAction = {
-                showDetailSheetFor = null
-                onOpenSeriesPlayer(
-                    target.seriesId,
-                    targetEpIdx,
-                    livePositions[target.seriesId] ?: 0L
-                )
-            },
-            onOpenQualitySheet = targetQuality?.let { q ->
-                {
-                    showDetailSheetFor = null
-                    showQualitySheetFor = HomeQualitySheetTarget(
-                        title = targetTitle,
-                        report = q,
-                        episodeIndex = targetEpIdx,
-                        episodeDigg = targetDetail?.episodes?.getOrNull(targetEpIdx - 1)?.diggCount ?: q.ep1Digg,
-                        episodeDiggs = targetDetail?.episodes?.map { it.diggCount }.orEmpty(),
-                        tags = targetDetail?.categoryNames?.ifEmpty { null } ?: target.categoryNames.ifEmpty { target.tags },
-                        episodeComments = targetDetail?.episodes?.map { it.commentCount }.orEmpty()
-                    )
+        val curTopDrama = feedItems.getOrNull(pagerState.currentPage)
+        HomeFeedTopBar(
+            container = container,
+            overlay = overlay,
+            visible = topBarVisible,
+            curTopDrama = curTopDrama,
+            channels = channels.map { it.second },
+            selectedChannelIdx = selectedChannelIdx,
+            onSelectChannel = { idx ->
+                if (idx != selectedChannelIdx) {
+                    saveChannelSession(selectedChannelIdx)
+                    selectedChannelIdx = idx
                 }
             },
-            onSelectDrama = { targetSeriesId ->
-                showDetailSheetFor = null
-                val hist = container.localStore.getLastWatchEntry(targetSeriesId)
-                onOpenSeriesPlayer(
-                    targetSeriesId,
-                    hist?.lastEpisodeIndex ?: 1,
-                    hist?.positionMs ?: 0L
-                )
+            onRefreshFeed = {
+                container.feedSessionStore.invalidateChannel(selectedChannelIdx)
+                episodeStates.clear()
+                feedLoadedOnce = false
+                loadFeed(reset = true, scrollToTopAfter = true)
             },
-            onRetryRelated = { detailSheetOpenSeq++ },
-            onLoadMoreRelated = {
-                val curBundle = detailSheetRelated
-                if (curBundle != null && curBundle.hasMore && !detailSheetRelatedLoadingMore) {
-                    scope.launch {
-                        detailSheetRelatedLoadingMore = true
-                        runCatching {
-                            detailSheetRelated = container.apiClient.fetchMoreRelatedDramas(effectiveTargetForRelated, curBundle)
-                        }
-                        detailSheetRelatedLoadingMore = false
-                    }
-                }
-            },
-            onSearchAll = { kw ->
-                showDetailSheetFor = null
-                onOpenSearch(kw)
-            },
-            onDismiss = { showDetailSheetFor = null }
-        )
-    }
-
-    showEpisodeSheetFor?.let { detail ->
-        val epState = episodeStates[detail.seriesId]
-        val watchedEp = history.firstOrNull { it.seriesId == detail.seriesId }?.lastEpisodeIndex ?: 0
-        EpisodePickerSheet(
-            detail = detail,
-            currentEpisodeIndex = epState?.episodeIndex ?: 1,
-            watchedUpToEpisode = watchedEp,
-            seasons = detailSheetRelated?.seasons.orEmpty(),
-            onSwitchSeason = { targetSeriesId ->
-                showEpisodeSheetFor = null
-                val hist = container.localStore.getLastWatchEntry(targetSeriesId)
-                onOpenSeriesPlayer(
-                    targetSeriesId,
-                    hist?.lastEpisodeIndex ?: 1,
-                    hist?.positionMs ?: 0L
-                )
-            },
-            onSelectEpisode = { chosenIdx ->
-                onOpenSeriesPlayer(detail.seriesId, chosenIdx, 0L)
-            },
-            onDismiss = { showEpisodeSheetFor = null }
-        )
-    }
-
-    showQualitySheetFor?.let { target ->
-        DramaQualitySheet(
-            title = target.title,
-            report = target.report,
-            currentEpisodeIndex = target.episodeIndex,
-            currentEpisodeDigg = target.episodeDigg,
-            episodeDiggs = target.episodeDiggs,
-            tags = target.tags,
-            episodeComments = target.episodeComments,
-            onDismiss = { showQualitySheetFor = null }
-        )
-    }
-
-    if (showSpeedSheet) {
-        val curDramaForSheet = feedItems.getOrNull(pagerState.currentPage)
-        val curMediaForSheet = curDramaForSheet?.let { episodeStates[it.seriesId]?.media }
-        val activeQualityText = curMediaForSheet?.let { m ->
-            listOf(m.qualityLabel, m.codec.uppercase())
-                .filter { it.isNotBlank() && !it.equals("CACHED", ignoreCase = true) }
-                .joinToString(" · ")
-        }?.ifBlank { effectiveQuality.label.substringBefore(" ") }
-            ?: effectiveQuality.label.substringBefore(" ")
-        val isDowngraded = settings.cellularAutoLowQuality && !networkStatus.isWifi && qualityPref != effectiveQuality
-
-        SpeedQualitySheet(
-            currentSpeed = settings.playbackSpeed,
-            currentQuality = qualityPref,
-            activeQualityInfo = activeQualityText,
-            isCellularDowngraded = isDowngraded,
-            fitModeFill = settings.fitModeFill,
-            onSelectFitMode = { fill ->
-                container.localStore.updateSettings { it.copy(fitModeFill = fill, fitModeUserChosen = true) }
-            },
-            sleepTimerState = sleepState,
-            onSelectSleepTimer = { mode -> container.sleepTimer.setMode(mode) },
-            backgroundAudioPlay = settings.backgroundAudioPlay,
-            onToggleBackgroundAudio = { on -> container.localStore.updateSettings { it.copy(backgroundAudioPlay = on) } },
+            onOpenSearch = { onOpenSearch(null) },
             onEnterPip = {
+                overlay.updateFullscreen(false)
                 context.enterPipMode(
-                    videoWidth = curVideoW,
-                    videoHeight = curVideoH,
-                    isPlaying = isCurFeedPlaying,
+                    videoWidth = overlay.curVideoW,
+                    videoHeight = overlay.curVideoH,
+                    isPlaying = overlay.isCurFeedPlaying,
                     canSkipNext = pagerState.currentPage + 1 < feedItems.size
                 )
             },
-            onSelectSpeed = { spd -> container.localStore.updateSettings { it.copy(playbackSpeed = spd) } },
-            onSelectQuality = { q ->
-                if (q.key != settings.quality) {
-                    val curDrama = feedItems.getOrNull(pagerState.currentPage)
-                    if (curDrama != null) {
-                        val pos = livePositions[curDrama.seriesId] ?: 0L
-                        qualityResumeBySeries = curDrama.seriesId to pos
-                    }
-                    container.localStore.updateSettings { it.copy(quality = q.key) }
-                    val keys = episodeStates.keys.toList()
-                    for (k in keys) {
-                        episodeStates[k]?.let { st ->
-                            episodeStates[k] = st.copy(media = null, loading = false, error = null)
-                        }
+            onOpenSeriesFromFullscreen = {
+                if (curTopDrama != null) {
+                    val d = episodeStates[curTopDrama.seriesId]?.detail
+                    if (d != null) {
+                        overlay.openEpisodeSheet(d)
+                    } else {
+                        val epIdx = episodeStates[curTopDrama.seriesId]?.episodeIndex ?: 1
+                        val pos = livePositions[curTopDrama.seriesId] ?: 0L
+                        overlay.updateFullscreen(false)
+                        onOpenSeriesPlayer(curTopDrama.seriesId, epIdx, pos)
                     }
                 }
             },
-            onDismiss = { showSpeedSheet = false }
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .onSizeChanged { overlay.topBarHeightPx = it.height }
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 8.dp)
+        )
+
+        val atFeedTail = feedItems.isNotEmpty() && pagerState.currentPage >= feedItems.lastIndex
+        val tailBannerVisible = atFeedTail &&
+            overlay.lastDisliked == null &&
+            !overlay.showSleepEndedHint &&
+            !overlay.isFullscreen &&
+            !overlay.cleanMode &&
+            !inPip &&
+            !feedLoading &&
+            (feedError != null || feedExhausted)
+        HomeFeedStatusBanners(
+            overlay = overlay,
+            inPip = inPip,
+            tailBannerVisible = tailBannerVisible,
+            feedLoading = feedLoading,
+            feedExhausted = feedExhausted,
+            onUndoDislike = { origIdx, removed ->
+                container.localStore.undislikeSeries(removed.seriesId, removed.recFilterInfo)
+                container.apiClient.removeDislikedRecFilter(removed.recFilterInfo)
+                if (rawFeedItems.none { it.seriesId == removed.seriesId }) {
+                    val rMutable = rawFeedItems.toMutableList()
+                    rMutable.add(origIdx.coerceIn(0, rMutable.size), removed)
+                    rawFeedItems = rMutable
+                }
+                if (feedItems.none { it.seriesId == removed.seriesId }) {
+                    val mutable = feedItems.toMutableList()
+                    val insertAt = origIdx.coerceIn(0, mutable.size)
+                    mutable.add(insertAt, removed)
+                    feedItems = mutable
+                    scope.launch { pagerState.scrollToPage(insertAt) }
+                }
+                overlay.lastDisliked = null
+            },
+            onDislikeTag = { tag ->
+                container.localStore.dislikeTag(tag)
+                feedItems = filterFeed(feedItems, settings.feedQualityFilter)
+                overlay.lastDisliked = null
+            },
+            onTailBannerClick = {
+                if (feedExhausted) {
+                    episodeStates.clear()
+                    loadFeed(reset = true, scrollToTopAfter = true)
+                } else if (feedError != null) {
+                    feedConsecutiveFailures = 0
+                    feedNextRetryAtMs = 0L
+                    loadFeed(reset = false)
+                }
+            }
         )
     }
+
+    HomeFeedModalSheets(
+        container = container,
+        overlay = overlay,
+        episodeStates = episodeStates,
+        livePositions = livePositions,
+        curDramaForSheet = feedItems.getOrNull(pagerState.currentPage),
+        canSkipNextFeed = pagerState.currentPage + 1 < feedItems.size,
+        onOpenSeriesPlayer = onOpenSeriesPlayer,
+        onOpenSearch = onOpenSearch
+    )
 }
 
 @Composable
@@ -1885,6 +1685,665 @@ fun FeedActionIcon(
             color = Color.White,
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium
+        )
+    }
+}
+
+private fun buildInitialFeedBoot(
+    container: AppContainer,
+    selectedChannelIdx: Int,
+    currentAuthUserId: String?
+): InitialFeedBoot {
+    val prefs = container.localStore.feedPreferences.value
+    val curSettings = container.localStore.settings.value
+    val blockedIds = prefs.dislikedSeriesIds.toHashSet()
+    val blockedTags = prefs.dislikedTags.toHashSet()
+    val histAndFavIds = buildSet {
+        for (h in container.localStore.history.value) add(h.seriesId)
+        for (f in container.localStore.favorites.value) add(f.seriesId)
+    }
+    val excluded = buildSet {
+        addAll(container.localStore.seenSeriesIdsSnapshot())
+        addAll(histAndFavIds)
+    }
+    if (container.feedSessionStore.sessionFor(selectedChannelIdx) != null &&
+        container.feedSessionStore.lastAuthUserId != currentAuthUserId
+    ) {
+        container.feedSessionStore.invalidateAll()
+    }
+    container.feedSessionStore.lastAuthUserId = currentAuthUserId
+
+    fun passesUserFilters(summary: DramaSummary, checkHistFav: Boolean): Boolean {
+        if (summary.seriesId in blockedIds) return false
+        if (checkHistFav && summary.seriesId in histAndFavIds) return false
+        val allTags = summary.tags + summary.categoryNames
+        val tagOk = blockedTags.isEmpty() || allTags.none { it in blockedTags }
+        val qualityOk = when (curSettings.feedQualityFilter) {
+            "no_c" -> summary.quality == null || summary.quality.isPending || summary.quality.grade != "C"
+            "as_only" -> summary.quality?.let { !it.isPending && (it.grade == "S" || it.grade == "A") } == true
+            else -> true
+        }
+        return tagOk && qualityOk
+    }
+
+    val cachedSession = container.feedSessionStore.sessionFor(selectedChannelIdx)
+    val restoredFiltered = cachedSession?.feedItems
+        ?.filterIndexed { idx, item ->
+            val allowCurrentWatched = idx == cachedSession.currentPage
+            passesUserFilters(item, checkHistFav = !allowCurrentWatched)
+        }
+        .orEmpty()
+    if (cachedSession != null && restoredFiltered.isNotEmpty()) {
+        val restoredStates = LinkedHashMap<String, FeedEpisodeState>()
+        for ((sid, slot) in cachedSession.episodeSlots) {
+            slot.fallbackDetail?.let { container.apiClient.warmDetailCache(it) }
+            val validMedia = slot.media?.let { m ->
+                if (m.isLocalFile) {
+                    val exists = m.uri.path?.let { java.io.File(it).exists() } ?: true
+                    if (exists) m else null
+                } else m
+            }
+            if (validMedia != null || slot.fallbackDetail != null) {
+                restoredStates[sid] = FeedEpisodeState(
+                    detail = slot.fallbackDetail,
+                    episodeIndex = slot.episodeIndex ?: 1,
+                    media = validMedia,
+                    loading = false,
+                    error = null
+                )
+            }
+        }
+        val restoredIds = restoredFiltered.mapTo(HashSet()) { it.seriesId }
+        val restoredExcluded = (cachedSession.sessionExcludedIds.ifEmpty { excluded }) - restoredIds
+        return InitialFeedBoot(
+            excludedIds = restoredExcluded,
+            rawItems = cachedSession.feedItems,
+            filteredItems = restoredFiltered,
+            episodeStates = restoredStates,
+            initialPage = cachedSession.currentPage.coerceIn(0, restoredFiltered.lastIndex),
+            currentPageNum = cachedSession.currentFeedApiPage,
+            hasMore = cachedSession.hasMoreFeed,
+            fromSession = true,
+            feedLoadedOnce = cachedSession.feedLoadedOnce
+        )
+    }
+
+    val warmPruneExcluded = buildSet {
+        addAll(container.localStore.recentSeenSeriesIdsSnapshot(80))
+        addAll(histAndFavIds)
+        addAll(blockedIds)
+    }
+    val warmEntries = container.localStore.pruneWarmFeedEntries(warmPruneExcluded) { entry ->
+        container.mediaCache.hasLocalFile(entry.vid, entry.qualityKey)
+    }.filter { entry ->
+        passesUserFilters(entry.summary, checkHistFav = true)
+    }
+    val warmStates = LinkedHashMap<String, FeedEpisodeState>()
+    for (entry in warmEntries) {
+        entry.detail?.let { container.apiClient.warmDetailCache(it) }
+        val localMedia = container.mediaCache.peekLocalFileSource(entry.vid, entry.qualityKey)
+        if (localMedia != null) {
+            warmStates[entry.summary.seriesId] = FeedEpisodeState(
+                detail = entry.detail,
+                episodeIndex = entry.episodeIndex,
+                media = localMedia,
+                loading = false,
+                error = null
+            )
+        }
+    }
+    val warmSummaries = warmEntries.map { it.summary }
+    val warmIds = warmSummaries.mapTo(HashSet()) { it.seriesId }
+    return InitialFeedBoot(
+        excludedIds = excluded - warmIds,
+        rawItems = warmSummaries,
+        filteredItems = warmSummaries,
+        episodeStates = warmStates,
+        initialPage = 0,
+        currentPageNum = 1,
+        hasMore = true,
+        fromSession = false,
+        feedLoadedOnce = false
+    )
+}
+
+private class HomeFeedOverlayState {
+    var qualityResumeBySeries by mutableStateOf<Pair<String, Long>?>(null)
+    var curVideoW by mutableIntStateOf(0)
+    var curVideoH by mutableIntStateOf(0)
+    var cleanMode by mutableStateOf(false)
+    var isFullscreen by mutableStateOf(false)
+        private set
+    var fullscreenControlsVisible by mutableStateOf(true)
+    var fullscreenHudVisible by mutableStateOf(true)
+    var isFullscreenLocked by mutableStateOf(false)
+    var longPressActive by mutableStateOf(false)
+    var showEpisodeSheetFor by mutableStateOf<DramaDetail?>(null)
+    var showDetailSheetFor by mutableStateOf<DramaSummary?>(null)
+    var detailSheetDetailLoading by mutableStateOf(false)
+    var detailSheetRelated by mutableStateOf<RelatedDramaBundle?>(null)
+    var detailSheetRelatedLoading by mutableStateOf(false)
+    var detailSheetRelatedLoadingMore by mutableStateOf(false)
+    var detailSheetRelatedError by mutableStateOf<String?>(null)
+    var detailSheetOpenSeq by mutableIntStateOf(0)
+    var topBarHeightPx by mutableIntStateOf(0)
+    var showQualitySheetFor by mutableStateOf<HomeQualitySheetTarget?>(null)
+    var showSpeedSheet by mutableStateOf(false)
+    var lastDisliked by mutableStateOf<Pair<Int, DramaSummary>?>(null)
+    var dislikeBannerSeq by mutableIntStateOf(0)
+    var isCurFeedPlaying by mutableStateOf(false)
+    var isCurFeedUserPaused by mutableStateOf(false)
+    var showSleepEndedHint by mutableStateOf(false)
+
+    fun openDetailSheet(drama: DramaSummary) {
+        detailSheetOpenSeq++
+        showDetailSheetFor = drama
+    }
+
+    fun openEpisodeSheet(detail: DramaDetail) {
+        detailSheetOpenSeq++
+        showEpisodeSheetFor = detail
+    }
+
+    fun updateFullscreen(enabled: Boolean) {
+        if (isFullscreen != enabled) {
+            isFullscreen = enabled
+            fullscreenControlsVisible = true
+            fullscreenHudVisible = true
+            isFullscreenLocked = false
+        }
+    }
+}
+
+@Composable
+private fun HomeFeedTopBar(
+    container: AppContainer,
+    overlay: HomeFeedOverlayState,
+    visible: Boolean,
+    curTopDrama: DramaSummary?,
+    channels: List<String>,
+    selectedChannelIdx: Int,
+    onSelectChannel: (Int) -> Unit,
+    onRefreshFeed: () -> Unit,
+    onOpenSearch: () -> Unit,
+    onEnterPip: () -> Unit,
+    onOpenSeriesFromFullscreen: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val settings by container.localStore.settings.collectAsState()
+    val sleepState by container.sleepTimer.state.collectAsState()
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = modifier
+    ) {
+        if (overlay.isFullscreen) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                IconButton(
+                    onClick = { overlay.updateFullscreen(false) },
+                    modifier = Modifier
+                        .size(38.dp)
+                        .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "退出全屏", tint = Color.White)
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = curTopDrama?.title.orEmpty(),
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.Black.copy(alpha = 0.48f))
+                            .clickable { overlay.showSpeedSheet = true }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text("${settings.playbackSpeed}x / 画质", color = Color.White, fontSize = 12.sp)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.Black.copy(alpha = 0.48f))
+                            .clickable(onClick = onEnterPip)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text("小窗", color = Color.White, fontSize = 12.sp)
+                    }
+                    if (curTopDrama != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(CoralRed.copy(alpha = 0.88f))
+                                .clickable(onClick = onOpenSeriesFromFullscreen)
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("看全集", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        } else {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    channels.forEachIndexed { idx, label ->
+                        val active = idx == selectedChannelIdx
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.clickable { onSelectChannel(idx) }
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (active) Color.White else Color.White.copy(alpha = 0.6f),
+                                fontSize = if (active) 16.sp else 14.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            if (active) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(16.dp)
+                                        .height(3.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(CoralRed)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val (filterLabel, filterBg, filterText) = when (settings.feedQualityFilter) {
+                    "no_c" -> Triple("去C级", Color(0xFF2F80ED).copy(alpha = 0.32f), Color(0xFF8EC5FF))
+                    "as_only" -> Triple("仅A/S", Color(0xFFFFB800).copy(alpha = 0.28f), Color(0xFFFFD54F))
+                    else -> Triple("全部", Color.Black.copy(alpha = 0.38f), Color.White.copy(alpha = 0.85f))
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(filterBg)
+                        .border(0.8.dp, filterText.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .clickable {
+                            val next = when (settings.feedQualityFilter) {
+                                "all" -> "no_c"
+                                "no_c" -> "as_only"
+                                else -> "all"
+                            }
+                            container.localStore.updateSettings { it.copy(feedQualityFilter = next) }
+                        }
+                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                ) {
+                    Text(filterLabel, color = filterText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+                if (sleepState.mode != SleepTimerMode.OFF) {
+                    Spacer(Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(CoralRed.copy(alpha = 0.28f))
+                            .clickable { overlay.showSpeedSheet = true }
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = SleepTimerManager.formatRemaining(sleepState),
+                            color = Color(0xFFFFD0D8),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+                IconButton(
+                    onClick = onRefreshFeed,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .background(Color.Black.copy(alpha = 0.35f), CircleShape)
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = "换一批", tint = Color.White, modifier = Modifier.size(19.dp))
+                }
+                Spacer(Modifier.width(6.dp))
+                IconButton(
+                    onClick = onOpenSearch,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .background(Color.Black.copy(alpha = 0.35f), CircleShape)
+                ) {
+                    Icon(Icons.Default.Search, contentDescription = "搜索", tint = Color.White, modifier = Modifier.size(19.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.HomeFeedStatusBanners(
+    overlay: HomeFeedOverlayState,
+    inPip: Boolean,
+    tailBannerVisible: Boolean,
+    feedLoading: Boolean,
+    feedExhausted: Boolean,
+    onUndoDislike: (Int, DramaSummary) -> Unit,
+    onDislikeTag: (String) -> Unit,
+    onTailBannerClick: () -> Unit
+) {
+    val dislikedPair = overlay.lastDisliked
+    AnimatedVisibility(
+        visible = dislikedPair != null && !overlay.isFullscreen && !overlay.cleanMode && !inPip,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .statusBarsPadding()
+            .padding(top = 58.dp)
+    ) {
+        if (dislikedPair != null) {
+            val (origIdx, removed) = dislikedPair
+            val firstTag = removed.displayTags.firstOrNull() ?: removed.tags.firstOrNull()
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color.Black.copy(alpha = 0.78f))
+                    .padding(horizontal = 14.dp, vertical = 7.dp)
+            ) {
+                Text("已屏蔽此剧", color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp)
+                Text(
+                    text = "撤销",
+                    color = Color(0xFF7AD97A),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { onUndoDislike(origIdx, removed) }
+                )
+                if (!firstTag.isNullOrBlank()) {
+                    Text(
+                        text = "屏蔽「$firstTag」",
+                        color = CoralRed,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable { onDislikeTag(firstTag) }
+                    )
+                }
+            }
+        }
+    }
+
+    AnimatedVisibility(
+        visible = tailBannerVisible,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .statusBarsPadding()
+            .padding(top = 58.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color.Black.copy(alpha = 0.78f))
+                .clickable(enabled = !feedLoading, onClick = onTailBannerClick)
+                .padding(horizontal = 14.dp, vertical = 7.dp)
+        ) {
+            if (feedLoading) {
+                CircularProgressIndicator(
+                    color = CoralRed,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text("正在加载更多推荐...", color = Color.White.copy(alpha = 0.9f), fontSize = 12.sp)
+            } else if (feedExhausted) {
+                Text(
+                    text = "已刷完本轮推荐 · 点击换一批",
+                    color = CoralRed,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            } else {
+                Text(
+                    text = "更多推荐加载失败 · 点击重试",
+                    color = Color(0xFFFFB4AB),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+    }
+
+    AnimatedVisibility(
+        visible = overlay.showSleepEndedHint && !inPip,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .statusBarsPadding()
+            .padding(top = 58.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color.Black.copy(alpha = 0.78f))
+                .padding(horizontal = 14.dp, vertical = 7.dp)
+        ) {
+            Text(
+                text = "睡眠定时已到，已自动暂停播放",
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomeFeedModalSheets(
+    container: AppContainer,
+    overlay: HomeFeedOverlayState,
+    episodeStates: MutableMap<String, FeedEpisodeState>,
+    livePositions: Map<String, Long>,
+    curDramaForSheet: DramaSummary?,
+    canSkipNextFeed: Boolean,
+    onOpenSeriesPlayer: (seriesId: String, episodeIndex: Int, positionMs: Long) -> Unit,
+    onOpenSearch: (keyword: String?) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val settings by container.localStore.settings.collectAsState()
+    val favorites by container.localStore.favorites.collectAsState()
+    val history by container.localStore.history.collectAsState()
+    val networkStatus by container.networkMonitor.status.collectAsState()
+    val sleepState by container.sleepTimer.state.collectAsState()
+
+    val qualityPref = remember(settings.quality) {
+        QualityPreference.entries.firstOrNull { it.key == settings.quality } ?: QualityPreference.AUTO
+    }
+    val effectiveQuality = remember(settings.quality, settings.cellularAutoLowQuality, networkStatus.isWifi) {
+        container.mediaCache.effectiveQuality(settings, networkStatus.isWifi)
+    }
+
+    overlay.showDetailSheetFor?.let { target ->
+        val targetState = episodeStates[target.seriesId]
+        val targetDetail = targetState?.detail
+        val targetQuality = targetDetail?.quality ?: target.quality
+        val targetTitle = targetDetail?.title ?: target.title
+        val targetEpIdx = targetState?.episodeIndex ?: target.initialEpisodeIndex
+        val historyMap = remember(history) { history.associateBy { it.seriesId } }
+        val activeBundle = overlay.detailSheetRelated
+        val effectiveTargetForRelated = if (targetDetail != null && targetDetail.title.isNotBlank()) {
+            target.copy(
+                title = targetDetail.title,
+                episodeCount = targetDetail.episodes.size.coerceAtLeast(target.episodeCount)
+            )
+        } else target
+        DramaDetailSheet(
+            summary = target,
+            detail = targetDetail,
+            detailLoading = overlay.detailSheetDetailLoading,
+            isFavorite = favorites.any { it.seriesId == target.seriesId },
+            seasons = activeBundle?.seasons.orEmpty(),
+            related = activeBundle?.related.orEmpty(),
+            relatedKeyword = activeBundle?.keyword ?: SeriesSeasonMatcher.extractSearchKeyword(targetTitle),
+            relatedLoading = overlay.detailSheetRelatedLoading,
+            relatedLoadingMore = overlay.detailSheetRelatedLoadingMore,
+            hasMoreRelated = activeBundle?.hasMore == true,
+            relatedError = overlay.detailSheetRelatedError,
+            historyBySeriesId = historyMap,
+            primaryActionLabel = "观看全集",
+            onToggleFavorite = { container.accountManager.toggleFavoriteAndSync(target) },
+            onPrimaryAction = {
+                overlay.showDetailSheetFor = null
+                onOpenSeriesPlayer(
+                    target.seriesId,
+                    targetEpIdx,
+                    livePositions[target.seriesId] ?: 0L
+                )
+            },
+            onOpenQualitySheet = targetQuality?.let { q ->
+                {
+                    overlay.showDetailSheetFor = null
+                    overlay.showQualitySheetFor = HomeQualitySheetTarget(
+                        title = targetTitle,
+                        report = q,
+                        episodeIndex = targetEpIdx,
+                        episodeDigg = targetDetail?.episodes?.getOrNull(targetEpIdx - 1)?.diggCount ?: q.ep1Digg,
+                        episodeDiggs = targetDetail?.episodes?.map { it.diggCount }.orEmpty(),
+                        tags = targetDetail?.categoryNames?.ifEmpty { null } ?: target.categoryNames.ifEmpty { target.tags },
+                        episodeComments = targetDetail?.episodes?.map { it.commentCount }.orEmpty()
+                    )
+                }
+            },
+            onSelectDrama = { targetSeriesId ->
+                overlay.showDetailSheetFor = null
+                val hist = container.localStore.getLastWatchEntry(targetSeriesId)
+                onOpenSeriesPlayer(
+                    targetSeriesId,
+                    hist?.lastEpisodeIndex ?: 1,
+                    hist?.positionMs ?: 0L
+                )
+            },
+            onRetryRelated = { overlay.detailSheetOpenSeq++ },
+            onLoadMoreRelated = {
+                val curBundle = overlay.detailSheetRelated
+                if (curBundle != null && curBundle.hasMore && !overlay.detailSheetRelatedLoadingMore) {
+                    scope.launch {
+                        overlay.detailSheetRelatedLoadingMore = true
+                        runCatching {
+                            overlay.detailSheetRelated = container.apiClient.fetchMoreRelatedDramas(effectiveTargetForRelated, curBundle)
+                        }
+                        overlay.detailSheetRelatedLoadingMore = false
+                    }
+                }
+            },
+            onSearchAll = { kw ->
+                overlay.showDetailSheetFor = null
+                onOpenSearch(kw)
+            },
+            onDismiss = { overlay.showDetailSheetFor = null }
+        )
+    }
+
+    overlay.showEpisodeSheetFor?.let { detail ->
+        val epState = episodeStates[detail.seriesId]
+        val watchedEp = history.firstOrNull { it.seriesId == detail.seriesId }?.lastEpisodeIndex ?: 0
+        EpisodePickerSheet(
+            detail = detail,
+            currentEpisodeIndex = epState?.episodeIndex ?: 1,
+            watchedUpToEpisode = watchedEp,
+            seasons = overlay.detailSheetRelated?.seasons.orEmpty(),
+            onSwitchSeason = { targetSeriesId ->
+                overlay.showEpisodeSheetFor = null
+                val hist = container.localStore.getLastWatchEntry(targetSeriesId)
+                onOpenSeriesPlayer(
+                    targetSeriesId,
+                    hist?.lastEpisodeIndex ?: 1,
+                    hist?.positionMs ?: 0L
+                )
+            },
+            onSelectEpisode = { chosenIdx ->
+                onOpenSeriesPlayer(detail.seriesId, chosenIdx, 0L)
+            },
+            onDismiss = { overlay.showEpisodeSheetFor = null }
+        )
+    }
+
+    overlay.showQualitySheetFor?.let { target ->
+        DramaQualitySheet(
+            title = target.title,
+            report = target.report,
+            currentEpisodeIndex = target.episodeIndex,
+            currentEpisodeDigg = target.episodeDigg,
+            episodeDiggs = target.episodeDiggs,
+            tags = target.tags,
+            episodeComments = target.episodeComments,
+            onDismiss = { overlay.showQualitySheetFor = null }
+        )
+    }
+
+    if (overlay.showSpeedSheet) {
+        val curMediaForSheet = curDramaForSheet?.let { episodeStates[it.seriesId]?.media }
+        val activeQualityText = curMediaForSheet?.let { m ->
+            listOf(m.qualityLabel, m.codec.uppercase())
+                .filter { it.isNotBlank() && !it.equals("CACHED", ignoreCase = true) }
+                .joinToString(" · ")
+        }?.ifBlank { effectiveQuality.label.substringBefore(" ") }
+            ?: effectiveQuality.label.substringBefore(" ")
+        val isDowngraded = settings.cellularAutoLowQuality && !networkStatus.isWifi && qualityPref != effectiveQuality
+
+        SpeedQualitySheet(
+            currentSpeed = settings.playbackSpeed,
+            currentQuality = qualityPref,
+            activeQualityInfo = activeQualityText,
+            isCellularDowngraded = isDowngraded,
+            fitModeFill = settings.fitModeFill,
+            onSelectFitMode = { fill ->
+                container.localStore.updateSettings { it.copy(fitModeFill = fill, fitModeUserChosen = true) }
+            },
+            sleepTimerState = sleepState,
+            onSelectSleepTimer = { mode -> container.sleepTimer.setMode(mode) },
+            backgroundAudioPlay = settings.backgroundAudioPlay,
+            onToggleBackgroundAudio = { on -> container.localStore.updateSettings { it.copy(backgroundAudioPlay = on) } },
+            onEnterPip = {
+                context.enterPipMode(
+                    videoWidth = overlay.curVideoW,
+                    videoHeight = overlay.curVideoH,
+                    isPlaying = overlay.isCurFeedPlaying,
+                    canSkipNext = canSkipNextFeed
+                )
+            },
+            onSelectSpeed = { spd -> container.localStore.updateSettings { it.copy(playbackSpeed = spd) } },
+            onSelectQuality = { q ->
+                if (q.key != settings.quality) {
+                    if (curDramaForSheet != null) {
+                        val pos = livePositions[curDramaForSheet.seriesId] ?: 0L
+                        overlay.qualityResumeBySeries = curDramaForSheet.seriesId to pos
+                    }
+                    container.localStore.updateSettings { it.copy(quality = q.key) }
+                    val keys = episodeStates.keys.toList()
+                    for (k in keys) {
+                        episodeStates[k]?.let { st ->
+                            episodeStates[k] = st.copy(media = null, loading = false, error = null)
+                        }
+                    }
+                }
+            },
+            onDismiss = { overlay.showSpeedSheet = false }
         )
     }
 }

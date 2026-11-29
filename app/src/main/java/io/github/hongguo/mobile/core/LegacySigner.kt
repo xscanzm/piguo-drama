@@ -734,7 +734,6 @@ object LegacySigner {
         val headers = LinkedHashMap<String, String>()
         headers["User-Agent"] = VIDEO_UA.replace("71332", "73532")
         headers["Accept"] = "application/json"
-        headers["Accept-Encoding"] = "identity"
         headers["x-xs-from-web"] = "0"
         headers["sdk-version"] = "2"
         headers["x-ss-dp"] = "8662"
@@ -808,7 +807,6 @@ object LegacySigner {
         val headers = LinkedHashMap<String, String>()
         headers["User-Agent"] = VIDEO_UA.replace("71332", "73932")
         headers["Accept"] = "application/json"
-        headers["Accept-Encoding"] = "identity"
         headers["x-xs-from-web"] = "0"
         headers["sdk-version"] = "2"
         headers["passport-sdk-version"] = "5051452"

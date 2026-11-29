@@ -9,6 +9,7 @@ import io.github.hongguo.mobile.core.HongguoApiClient
 import io.github.hongguo.mobile.core.LocalStore
 import io.github.hongguo.mobile.core.NetworkMonitor
 import io.github.hongguo.mobile.player.ExoPlayerPool
+import io.github.hongguo.mobile.player.HomeFeedSessionStore
 import io.github.hongguo.mobile.player.MediaCacheManager
 import io.github.hongguo.mobile.player.PlaybackControlBus
 import io.github.hongguo.mobile.player.SleepTimerManager
@@ -46,6 +47,7 @@ class AppContainer(app: Application) {
         protectedCacheFilenamesProvider = { localStore.warmProtectedCacheFilenames() },
         networkMonitor = networkMonitor
     )
+    val feedSessionStore = HomeFeedSessionStore()
     val updateManager = AppUpdateManager(app, httpClient)
     val playerPool = ExoPlayerPool()
     val sleepTimer = SleepTimerManager()

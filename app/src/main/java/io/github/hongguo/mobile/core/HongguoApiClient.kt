@@ -224,6 +224,7 @@ class HongguoApiClient(
     private val mallFeedCursors = ConcurrentHashMap<String, MutableMap<Int, CursorState>>()
     private val recommendFallbackPage = ConcurrentHashMap<String, Int>()
     private val catalogFallbackPage = ConcurrentHashMap<String, Int>()
+    private val supplementStepByChannel = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
     private val seenRecFilters = ConcurrentHashMap<String, LinkedHashSet<String>>()
     private val persistedSeenRecFilters = java.util.Collections.synchronizedList(ArrayList<String>())
     private val dislikedRecFilters = java.util.Collections.synchronizedList(ArrayList<String>())
@@ -455,6 +456,73 @@ class HongguoApiClient(
             catResult.copy(page = page)
         }
         adjusted
+    }
+
+    suspend fun fetchSupplementRecommendFeed(channelKey: String): CatalogPageResult = withContext(Dispatchers.IO) {
+        suspend fun nextRecSource(scopeKey: String, selected: String): CatalogPageResult? {
+            val stored = recommendFallbackPage[scopeKey] ?: 1
+            val recPage = if (stored > 1 && recommendCursors[scopeKey]?.containsKey(stored) != true) 1 else stored
+            val res = runCatching { fetchAppRecommendFeed(scopeKey, selected, recPage) }.getOrNull()
+            if (res != null && res.items.isNotEmpty()) {
+                recommendFallbackPage[scopeKey] = if (res.hasMore && recommendCursors[scopeKey]?.containsKey(recPage + 1) == true) {
+                    recPage + 1
+                } else 1
+                return res
+            }
+            recommendFallbackPage[scopeKey] = 1
+            return null
+        }
+
+        suspend fun nextCatSource(category: CatalogCategory, scopeKey: String): CatalogPageResult? {
+            val catScopeKey = "${category.key}:"
+            val stored = catalogFallbackPage[scopeKey] ?: 1
+            val catPage = if (stored > 1 && catalogCursors[catScopeKey]?.containsKey(stored) != true) 1 else stored
+            val res = runCatching { fetchCatalog(category, "", catPage, forceRefresh = false) }.getOrNull()
+            if (res != null && res.items.isNotEmpty()) {
+                catalogFallbackPage[scopeKey] = if (res.hasMore && catalogCursors[catScopeKey]?.containsKey(catPage + 1) == true) {
+                    catPage + 1
+                } else 1
+                return res
+            }
+            catalogFallbackPage[scopeKey] = 1
+            return null
+        }
+
+        val stepCounter = supplementStepByChannel.getOrPut(channelKey) { java.util.concurrent.atomic.AtomicInteger(0) }
+        val poolCount = when (channelKey) {
+            "hot-drama" -> 4
+            "real-drama" -> 3
+            else -> 2
+        }
+        val startIdx = (stepCounter.getAndIncrement() and 0x7fffffff) % poolCount
+        for (offset in 0 until poolCount) {
+            val slot = (startIdx + offset) % poolCount
+            val result = when (channelKey) {
+                "real-drama" -> when (slot) {
+                    0 -> nextRecSource("real-drama-sup", "playlet")
+                    1 -> nextCatSource(CatalogCategory.HOT_REAL, "sup-real-rank")
+                    else -> nextCatSource(CatalogCategory.HOT_DRAMA, "sup-real-all-rank")
+                }
+                "comic-drama" -> when (slot) {
+                    0 -> nextRecSource("comic-drama-sup", "motion_comic")
+                    else -> nextCatSource(CatalogCategory.HOT_COMIC, "sup-comic-rank")
+                }
+                "ai-drama" -> when (slot) {
+                    0 -> nextRecSource("ai-drama-sup", "ai_playlet")
+                    else -> nextCatSource(CatalogCategory.HOT_AI, "sup-ai-rank")
+                }
+                else -> when (slot) {
+                    0 -> nextRecSource("hot-drama-sup-all", "all")
+                    1 -> nextRecSource("hot-drama-sup-playlet", "playlet")
+                    2 -> nextCatSource(CatalogCategory.HOT_REAL, "sup-hot-real")
+                    else -> nextCatSource(CatalogCategory.HOT_DRAMA, "sup-hot-drama")
+                }
+            }
+            if (result != null && result.items.isNotEmpty()) {
+                return@withContext result
+            }
+        }
+        CatalogPageResult(items = emptyList(), genres = emptyList(), page = 1, hasMore = false)
     }
 
     suspend fun submitFeedDislike(summary: DramaSummary, reason: String = "不感兴趣") = withContext(Dispatchers.IO) {
@@ -1251,6 +1319,7 @@ class HongguoApiClient(
             val gender = if (parsedGender >= 0) parsedGender else (cachedRating?.gender ?: -1)
             val createTimeSec = v.optLong("create_time", 0L).coerceAtLeast(0L)
             val isNewTag = DramaTagger.parseNewTag(v) || (createTimeSec > 0L && (nowSec - createTimeSec) in 0L..(7L * 86400L))
+            val ep1Vid = v.optString("vid", "").trim().takeIf { Regex("^\\d{6,30}$").matches(it) } ?: ""
             val mergedTags = (categoryNames + tags).distinct()
             summaries.add(
                 DramaSummary(
@@ -1267,7 +1336,8 @@ class HongguoApiClient(
                     createTimeSec = createTimeSec,
                     isNewTag = isNewTag,
                     officialRating = officialRating ?: cachedRating?.rating,
-                    platformScore = platformScore ?: cachedRating?.platformScore
+                    platformScore = platformScore ?: cachedRating?.platformScore,
+                    initialVid = ep1Vid
                 )
             )
         }
@@ -1912,7 +1982,7 @@ class HongguoApiClient(
         val prefetched = prefetchedVariantsCache[vid]?.takeIf {
             System.currentTimeMillis() - it.first < 10 * 60_000L
         }?.second
-        if (!bypassCooldown && !prefetched.isNullOrEmpty() && canReusePrefetchedVariants(prefetched, preferredQuality)) {
+        if (!bypassCooldown && !prefetched.isNullOrEmpty() && (isBackground || canReusePrefetchedVariants(prefetched, preferredQuality))) {
             return@withContext EpisodePlayResult(vid = vid, variants = rankPlayVariants(prefetched, preferredQuality))
         }
 

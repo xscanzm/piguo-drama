@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.hongguo.mobile.core
 
+import io.github.hongguo.mobile.player.CachedEpisodeSlot
+import io.github.hongguo.mobile.player.ChannelFeedSession
 import io.github.hongguo.mobile.player.FailureCooldownTracker
+import io.github.hongguo.mobile.player.HomeFeedSessionStore
 import io.github.hongguo.mobile.player.SleepTimerManager
 import io.github.hongguo.mobile.player.SleepTimerMode
 import io.github.hongguo.mobile.player.computeFeedLowWaterMark
@@ -9,7 +12,10 @@ import io.github.hongguo.mobile.player.computeFullLocalAheadCount
 import io.github.hongguo.mobile.player.computeRollingPrecacheTargetCount
 import io.github.hongguo.mobile.player.isStreamHeadSufficient
 import io.github.hongguo.mobile.player.selectRollingPrecacheTargets
+import io.github.hongguo.mobile.ui.components.shouldShowEpisodeSeekBar
+import io.github.hongguo.mobile.ui.components.shouldShowEpisodeSwitchBadge
 import io.github.hongguo.mobile.ui.components.shouldShowFullscreenControls
+import io.github.hongguo.mobile.ui.screens.applyFeedFilterAndSoftFallback
 import io.github.hongguo.mobile.ui.screens.computeFeedRetryBackoffMs
 import io.github.hongguo.mobile.ui.screens.shouldBypassCacheForRetry
 import io.github.hongguo.mobile.ui.screens.shouldHoldFullSeriesControlsVisible
@@ -18,14 +24,18 @@ import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
@@ -34,6 +44,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
 class StabilityAndUxTest {
@@ -385,6 +396,127 @@ class StabilityAndUxTest {
     }
 
     @Test
+    fun episodeSwitchBadgeShowsWhenTopControlsHiddenAndSeekBarFollowsControlsAndScrubbing() {
+        // Bottom seekbar stays hidden in clean playback & HUD-hidden fullscreen, appears when controls visible or scrubbing
+        assertFalse(
+            shouldShowEpisodeSeekBar(
+                isInPipMode = false,
+                showSeekBar = false,
+                durationMs = 90_000L,
+                controlsVisibleInFullscreen = true,
+                isScrubbing = false
+            )
+        )
+        assertFalse(
+            shouldShowEpisodeSeekBar(
+                isInPipMode = false,
+                showSeekBar = true,
+                durationMs = 90_000L,
+                controlsVisibleInFullscreen = false,
+                isScrubbing = false
+            )
+        )
+        assertFalse(
+            shouldShowEpisodeSeekBar(
+                isInPipMode = true,
+                showSeekBar = true,
+                durationMs = 90_000L,
+                controlsVisibleInFullscreen = true,
+                isScrubbing = true
+            )
+        )
+        assertFalse(
+            shouldShowEpisodeSeekBar(
+                isInPipMode = false,
+                showSeekBar = true,
+                durationMs = 0L,
+                controlsVisibleInFullscreen = true,
+                isScrubbing = true
+            )
+        )
+        assertTrue(
+            shouldShowEpisodeSeekBar(
+                isInPipMode = false,
+                showSeekBar = true,
+                durationMs = 90_000L,
+                controlsVisibleInFullscreen = true,
+                isScrubbing = false
+            )
+        )
+        assertTrue(
+            shouldShowEpisodeSeekBar(
+                isInPipMode = false,
+                showSeekBar = false,
+                durationMs = 90_000L,
+                controlsVisibleInFullscreen = false,
+                isScrubbing = true
+            )
+        )
+
+        // Top-left episode switch badge ("第xx/xx集") shows only during the 10s switch pulse when top controls are hidden
+        assertTrue(
+            shouldShowEpisodeSwitchBadge(
+                isInPipMode = false,
+                totalEpisodes = 60,
+                currentEpisodeIndex = 5,
+                hasPlayableMedia = true,
+                topControlsVisible = false,
+                episodeChangePulseVisible = true
+            )
+        )
+        assertFalse(
+            shouldShowEpisodeSwitchBadge(
+                isInPipMode = false,
+                totalEpisodes = 60,
+                currentEpisodeIndex = 5,
+                hasPlayableMedia = true,
+                topControlsVisible = true,
+                episodeChangePulseVisible = true
+            )
+        )
+        assertFalse(
+            shouldShowEpisodeSwitchBadge(
+                isInPipMode = false,
+                totalEpisodes = 60,
+                currentEpisodeIndex = 5,
+                hasPlayableMedia = true,
+                topControlsVisible = false,
+                episodeChangePulseVisible = false
+            )
+        )
+        assertFalse(
+            shouldShowEpisodeSwitchBadge(
+                isInPipMode = true,
+                totalEpisodes = 60,
+                currentEpisodeIndex = 5,
+                hasPlayableMedia = true,
+                topControlsVisible = false,
+                episodeChangePulseVisible = true
+            )
+        )
+        assertFalse(
+            shouldShowEpisodeSwitchBadge(
+                isInPipMode = false,
+                totalEpisodes = 0,
+                currentEpisodeIndex = 1,
+                hasPlayableMedia = true,
+                topControlsVisible = false,
+                episodeChangePulseVisible = true
+            )
+        )
+        assertFalse(
+            shouldShowEpisodeSwitchBadge(
+                isInPipMode = false,
+                totalEpisodes = 60,
+                currentEpisodeIndex = 5,
+                hasPlayableMedia = false,
+                topControlsVisible = false,
+                episodeChangePulseVisible = true
+            )
+        )
+    }
+
+    @Test
     fun portraitAutoCleanStaysHiddenAcrossEpisodeLoadingTransition() {
         assertFalse(
             shouldHoldFullSeriesControlsVisible(
@@ -649,5 +781,420 @@ class StabilityAndUxTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun legacySignerAllowsTransparentGzipForFeedAndMetadataRequests() {
+        val identity = DeviceIdentity(
+            deviceId = "1234567890123",
+            iid = "9876543210987",
+            cdid = "cdid-gzip-test"
+        )
+        val metaSigned = LegacySigner.signedMetadataRequest(
+            apiPath = "/reading/distribution/category/landpage/v/",
+            values = mapOf("offset" to "0"),
+            identity = identity
+        )
+        val appSigned = LegacySigner.signedAppRequest(
+            apiPath = "/reading/playlet/shortbuy_api/get_mall_playlet_feed/v1/",
+            values = mapOf("offset" to "0"),
+            identity = identity
+        )
+        assertFalse(metaSigned.headers.containsKey("Accept-Encoding"))
+        assertFalse(appSigned.headers.containsKey("Accept-Encoding"))
+    }
+
+    @Test
+    fun seenFeedStoreRecentIdsSnapshotReturnsNewestSubsetOnly() {
+        val store = SeenFeedStore(file = null, maxEntries = 200)
+        for (i in 1..20) {
+            store.markSeen("s$i")
+        }
+        // Re-marking s1 moves it to the newest tail
+        store.markSeen("s1")
+        val recent5 = store.recentSeenIdsSnapshot(5)
+        assertEquals(setOf("s17", "s18", "s19", "s20", "s1"), recent5)
+        assertEquals(20, store.seenIdsSnapshot().size)
+        assertTrue(store.recentSeenIdsSnapshot(0).isEmpty())
+    }
+
+    @Test
+    fun homeFeedSessionStorePreservesPerChannelStateAndInvalidates() {
+        val store = HomeFeedSessionStore()
+        val s1 = DramaSummary(seriesId = "101", title = "第一部", cover = "")
+        val s2 = DramaSummary(seriesId = "102", title = "第二部", cover = "")
+        store.selectedChannelIdx = 1
+        store.updateChannel(
+            0,
+            ChannelFeedSession(
+                feedItems = listOf(s1),
+                currentPage = 0,
+                currentFeedApiPage = 2,
+                hasMoreFeed = true,
+                feedLoadedOnce = true,
+                episodeSlots = mapOf("101" to CachedEpisodeSlot(episodeIndex = 1, vid = "v101"))
+            )
+        )
+        store.updateChannel(
+            1,
+            ChannelFeedSession(
+                feedItems = listOf(s2),
+                currentPage = 0,
+                currentFeedApiPage = 1,
+                hasMoreFeed = true,
+                feedLoadedOnce = true
+            )
+        )
+        assertEquals("101", store.sessionFor(0)?.feedItems?.firstOrNull()?.seriesId)
+        assertEquals("102", store.sessionFor(1)?.feedItems?.firstOrNull()?.seriesId)
+        store.invalidateChannel(0)
+        assertNull(store.sessionFor(0))
+        assertEquals("102", store.sessionFor(1)?.feedItems?.firstOrNull()?.seriesId)
+        store.invalidateAll()
+        assertNull(store.sessionFor(1))
+    }
+
+    @Test
+    fun softSeenFallbackUpdatesExcludedIdsAndSurvivesPaginationAndTabReturn() {
+        val seenIds = (1..513).map { "s$it" }
+        val activeExcluded = seenIds.toHashSet()
+        val recent30 = (484..513).map { "s$it" }.toHashSet()
+        val rawPage1 = listOf(
+            DramaSummary(seriesId = "s10", title = "古装逆袭10", cover = "", tags = listOf("古装", "逆袭")),
+            DramaSummary(seriesId = "s20", title = "屏蔽爱情20", cover = "", tags = listOf("爱情", "甜宠")),
+            DramaSummary(seriesId = "s500", title = "最近刚刷500", cover = "", tags = listOf("悬疑")),
+            DramaSummary(seriesId = "s30", title = "都市战神30", cover = "", tags = listOf("都市")),
+            DramaSummary(seriesId = "s40", title = "重生归来40", cover = "", tags = listOf("重生"))
+        )
+
+        val step1 = applyFeedFilterAndSoftFallback(
+            accumulatedRaw = rawPage1,
+            prevFilteredSize = 0,
+            qualityFilter = "all",
+            activeExcludedIds = activeExcluded,
+            dislikedSeriesIds = emptySet(),
+            dislikedTags = setOf("爱情"),
+            recentSeenIds = recent30,
+            historyAndFavIds = emptySet()
+        )
+        assertEquals(listOf("s10", "s30", "s40"), step1.filteredItems.map { it.seriesId })
+        assertFalse(step1.filteredItems.any { "爱情" in it.tags })
+        assertFalse("s10" in step1.updatedExcludedIds)
+        assertFalse("s30" in step1.updatedExcludedIds)
+        assertFalse("s40" in step1.updatedExcludedIds)
+        assertTrue("s500" in step1.updatedExcludedIds)
+
+        // Simulate loading page 2 after returning from another tab with restored updatedExcludedIds
+        val rawPage2 = rawPage1 + listOf(
+            DramaSummary(seriesId = "new1", title = "新剧1", cover = "", tags = listOf("玄幻")),
+            DramaSummary(seriesId = "new2", title = "新剧2", cover = "", tags = listOf("玄幻")),
+            DramaSummary(seriesId = "new3", title = "新剧3", cover = "", tags = listOf("玄幻")),
+            DramaSummary(seriesId = "new4", title = "新剧4", cover = "", tags = listOf("甜宠", "爱情"))
+        )
+        val step2 = applyFeedFilterAndSoftFallback(
+            accumulatedRaw = rawPage2,
+            prevFilteredSize = step1.filteredItems.size,
+            qualityFilter = "all",
+            activeExcludedIds = step1.updatedExcludedIds,
+            dislikedSeriesIds = emptySet(),
+            dislikedTags = setOf("爱情"),
+            recentSeenIds = recent30,
+            historyAndFavIds = emptySet()
+        )
+        assertEquals(
+            listOf("s10", "s30", "s40", "new1", "new2", "new3"),
+            step2.filteredItems.map { it.seriesId }
+        )
+    }
+
+    @Test
+    fun backgroundEpisodePlayInfoReusesSingle720pPrefetchedVariantUnder1080p() {
+        val dir = Files.createTempDirectory("bg_prefetch_reuse_test").toFile()
+        try {
+            val identityFile = dir.resolve("device_identity.json")
+            identityFile.writeText(
+                """{"deviceId":"1234567890123","iid":"9876543210987","cdid":"cdid-prefetch-test"}""",
+                StandardCharsets.UTF_8
+            )
+            var videoModelCalls = 0
+            val feedJson = """
+                {
+                  "code": 0,
+                  "data": {
+                    "has_more": true,
+                    "next_offset": 6,
+                    "session_id": "sess-1",
+                    "cell_view": {
+                      "cell_data": [
+                        {
+                          "video_data": [
+                            {
+                              "series_id": "700001",
+                              "title": "测试短剧",
+                              "vid": "800001",
+                              "video_model": {
+                                "video_list": {
+                                  "video_1": {
+                                    "main_url": "https://v3-default.fqnovelvod.com/sample720.mp4",
+                                    "codec_type": "bytevc1",
+                                    "definition": "720p",
+                                    "vwidth": 720,
+                                    "vheight": 1280,
+                                    "encrypt_info": {
+                                      "encrypt": false
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val req = chain.request()
+                    val path = req.url.encodedPath
+                    if (path.contains("video_model") || path.contains("preload")) {
+                        videoModelCalls++
+                    }
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(feedJson.toResponseBody("application/json".toMediaType()))
+                        .build()
+                })
+                .build()
+
+            val apiClient = HongguoApiClient(mockClient, deviceIdentityFile = identityFile)
+            runBlocking {
+                val feed = apiClient.fetchRecommendFeed("hot-drama", page = 1, forceRefresh = true)
+                assertEquals(listOf("700001"), feed.items.map { it.seriesId })
+                val bgPlay = apiClient.fetchEpisodePlayInfo(
+                    vid = "800001",
+                    preferredQuality = QualityPreference.P1080,
+                    seriesId = "700001",
+                    isBackground = true
+                )
+                assertEquals("800001", bgPlay.vid)
+                assertTrue(bgPlay.variants.isNotEmpty())
+                assertEquals(0, videoModelCalls)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun liveFeedHeavyDedupSupplementDecryptAndWarmCacheEndToEnd() {
+        Assume.assumeTrue("Set HG_LIVE_E2E=1 to run live E2E test", System.getenv("HG_LIVE_E2E") == "1")
+
+        val dir = Files.createTempDirectory("hg_live_e2e").toFile()
+        try {
+            val httpClient = OkHttpClient.Builder()
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+                .build()
+            val identityFile = dir.resolve("device_identity.json")
+            val seenFile = dir.resolve("seen_feed.json")
+            val warmFile = dir.resolve("warm_feed_cache.json")
+            val mp4Dir = dir.resolve("mp4").apply { mkdirs() }
+
+            val apiClient = HongguoApiClient(httpClient, deviceIdentityFile = identityFile)
+            val seenStore = SeenFeedStore(seenFile, maxEntries = 600)
+            val warmStore = FeedWarmCacheStore(warmFile, persistOnWrite = false)
+
+            runBlocking {
+                // 1. Seed 513 seen entries AND every series returned on page 1 so primary pool collides 100%
+                val page1 = apiClient.fetchRecommendFeed("hot-drama", page = 1, forceRefresh = true)
+                assertTrue("Expected live page 1 items", page1.items.isNotEmpty())
+                for (i in 1..520) {
+                    seenStore.markSeen("9000000000$i")
+                }
+                for (item in page1.items) {
+                    seenStore.markSeen(item.seriesId, item.recFilterInfo)
+                    apiClient.recordSeenRecFilter("hot-drama", item.recFilterInfo)
+                }
+                assertTrue("Expected >= 513 seen entries", seenStore.size() >= 513)
+
+                // 2. Run primary + multi-source supplement + soft seen fallback while strictly blocking tag "爱情"
+                var accumulatedRaw = page1.items
+                var currentExcluded = seenStore.seenIdsSnapshot()
+                var filtered = emptyList<DramaSummary>()
+                val existingIds = accumulatedRaw.mapTo(HashSet()) { it.seriesId }
+
+                for (step in 1..4) {
+                    val primaryNext = runCatching {
+                        apiClient.fetchRecommendFeed("hot-drama", page = step + 1, forceRefresh = false)
+                    }.getOrNull()
+                    if (primaryNext != null) {
+                        accumulatedRaw = accumulatedRaw + primaryNext.items.filter { existingIds.add(it.seriesId) }
+                    }
+                    val sup = apiClient.fetchSupplementRecommendFeed("hot-drama")
+                    accumulatedRaw = accumulatedRaw + sup.items.filter { existingIds.add(it.seriesId) }
+
+                    val stepResult = applyFeedFilterAndSoftFallback(
+                        accumulatedRaw = accumulatedRaw,
+                        prevFilteredSize = 0,
+                        qualityFilter = "all",
+                        activeExcludedIds = currentExcluded,
+                        dislikedSeriesIds = emptySet(),
+                        dislikedTags = setOf("爱情"),
+                        recentSeenIds = seenStore.recentSeenIdsSnapshot(30),
+                        historyAndFavIds = emptySet()
+                    )
+                    filtered = stepResult.filteredItems
+                    currentExcluded = stepResult.updatedExcludedIds
+                    if (filtered.size >= 8) break
+                }
+
+                assertTrue("Expected >= 8 playable items under 513+ dedup, got ${filtered.size}", filtered.size >= 8)
+                assertFalse(
+                    "Disliked tag '爱情' must never pass into feed",
+                    filtered.any { "爱情" in (it.tags + it.categoryNames) }
+                )
+
+                // 3. Pick 3 live items whose seriesId is NOT in recent80, resolve & decrypt real CDN MP4s, persist warmStore
+                val recent80 = seenStore.recentSeenIdsSnapshot(80)
+                val warmCandidates = filtered.filter { it.seriesId !in recent80 }.take(3)
+                assertEquals("Need 3 warm candidates outside recent80", 3, warmCandidates.size)
+
+                var decryptedCount = 0
+                for (cand in warmCandidates) {
+                    val detail = apiClient.peekSeriesDetail(cand.seriesId)
+                        ?: apiClient.fetchSeriesDetail(cand.seriesId)
+                    val vid = cand.initialVid.ifBlank { detail.episodes.first().vid }
+                    val epIdx = detail.episodes.firstOrNull { it.vid == vid }?.index ?: cand.initialEpisodeIndex
+                    val playInfo = apiClient.fetchEpisodePlayInfo(
+                        vid = vid,
+                        preferredQuality = QualityPreference.P720,
+                        seriesId = cand.seriesId,
+                        isBackground = true
+                    )
+                    val variant = playInfo.variants.first()
+                    val encFile = File(mp4Dir, "${vid}.enc.tmp")
+                    val outFile = File(mp4Dir, "${vid}_720p.mp4")
+
+                    val dlReq = Request.Builder()
+                        .url(variant.url)
+                        .apply {
+                            if (variant.userAgent.isNotEmpty()) header("User-Agent", variant.userAgent)
+                            if (variant.referer.isNotEmpty()) header("Referer", variant.referer)
+                        }
+                        .get()
+                        .build()
+                    httpClient.newCall(dlReq).execute().use { resp ->
+                        assertTrue("CDN download HTTP ${resp.code} failed", resp.isSuccessful)
+                        val bytes = resp.body?.bytes() ?: ByteArray(0)
+                        assertTrue("Expected > 50KB live segment, got ${bytes.size}", bytes.size > 50_000)
+                        if (!variant.contentKeyHex.isNullOrEmpty()) {
+                            encFile.writeBytes(bytes)
+                            Mp4CencDecryptor.decryptFile(encFile, outFile, ByteHelpers.hexToBytes(variant.contentKeyHex!!))
+                            encFile.delete()
+                            decryptedCount++
+                        } else {
+                            outFile.writeBytes(bytes)
+                        }
+                    }
+
+                    assertTrue("Decrypted/cached file must be > 50KB", outFile.length() > 50_000L)
+                    assertTrue("Output MP4 must contain valid ftyp/moov and zero encv/enca boxes", isValidClearMp4(outFile))
+
+                    warmStore.upsert(
+                        WarmFeedEntry(
+                            summary = cand,
+                            detail = detail,
+                            vid = vid,
+                            episodeIndex = epIdx,
+                            qualityKey = "720p"
+                        )
+                    )
+                }
+
+                warmStore.flush()
+                seenStore.flush()
+                assertTrue("Expected real CENC-decrypted streams on live feed", decryptedCount >= 1)
+
+                // 4. Reload warm cache from disk & run startup prune against recentSeen(80)
+                val reloadedWarm = FeedWarmCacheStore(warmFile, persistOnWrite = false)
+                val remaining = reloadedWarm.prune(seenStore.recentSeenIdsSnapshot(80)) { entry ->
+                    File(mp4Dir, "${entry.vid}_${entry.qualityKey}.mp4").let { it.exists() && it.length() > 1024L }
+                }
+                assertEquals(3, remaining.size)
+                assertEquals(3, reloadedWarm.size())
+                println("LIVE_E2E_PASS filtered=${filtered.size} decrypted=$decryptedCount warmCount=${reloadedWarm.size()}")
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun isValidClearMp4(file: File): Boolean {
+        val data = file.readBytes()
+        if (data.size < 32) return false
+        fun u32(off: Int): Long = ByteBuffer.wrap(data, off, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
+        var off = 0
+        var hasFtyp = false
+        var hasMoov = false
+        val containerTypes = setOf("moov", "trak", "mdia", "minf", "stbl", "edts", "dinf", "udta", "meta")
+        fun containsEncryptedSampleEntry(start: Int, end: Int): Boolean {
+            var p = start
+            while (p + 8 <= end) {
+                var sz = u32(p)
+                val typ = String(data, p + 4, 4, StandardCharsets.ISO_8859_1)
+                var hdr = 8
+                if (sz == 1L && p + 16 <= end) {
+                    sz = ByteBuffer.wrap(data, p + 8, 8).order(ByteOrder.BIG_ENDIAN).long
+                    hdr = 16
+                } else if (sz == 0L) {
+                    sz = (end - p).toLong()
+                }
+                if (sz < hdr || p + sz > end) break
+                val iSz = sz.toInt()
+                if (typ == "stsd" && iSz >= 16) {
+                    val count = u32(p + 12).toInt()
+                    var ep = p + 16
+                    for (i in 0 until count) {
+                        if (ep + 8 > p + iSz) break
+                        val esz = u32(ep).toInt()
+                        val etyp = String(data, ep + 4, 4, StandardCharsets.ISO_8859_1)
+                        if (etyp == "encv" || etyp == "enca") return true
+                        if (esz < 8) break
+                        ep += esz
+                    }
+                } else if (typ in containerTypes) {
+                    if (containsEncryptedSampleEntry(p + hdr, p + iSz)) return true
+                }
+                p += iSz
+            }
+            return false
+        }
+        while (off + 8 <= data.size) {
+            var sz = u32(off)
+            val typ = String(data, off + 4, 4, StandardCharsets.ISO_8859_1)
+            var hdr = 8
+            if (sz == 1L && off + 16 <= data.size) {
+                sz = ByteBuffer.wrap(data, off + 8, 8).order(ByteOrder.BIG_ENDIAN).long
+                hdr = 16
+            } else if (sz == 0L) {
+                sz = (data.size - off).toLong()
+            }
+            if (sz < hdr || off + sz > data.size) break
+            val iSz = sz.toInt()
+            if (typ == "ftyp") hasFtyp = true
+            if (typ == "moov") {
+                hasMoov = true
+                if (containsEncryptedSampleEntry(off + hdr, off + iSz)) return false
+            }
+            off += iSz
+        }
+        return hasFtyp && hasMoov
     }
 }

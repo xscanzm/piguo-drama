@@ -10,6 +10,7 @@ import android.widget.FrameLayout
 import io.github.hongguo.mobile.R
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -64,7 +66,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -72,6 +76,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -123,6 +128,29 @@ internal fun shouldShowFullscreenControls(
     return fullscreenHudVisible || isUserPaused || isScrubbing || hasError
 }
 
+internal fun shouldShowEpisodeSeekBar(
+    isInPipMode: Boolean,
+    showSeekBar: Boolean,
+    durationMs: Long,
+    controlsVisibleInFullscreen: Boolean,
+    isScrubbing: Boolean
+): Boolean {
+    if (isInPipMode || durationMs <= 0L) return false
+    return (showSeekBar && controlsVisibleInFullscreen) || isScrubbing
+}
+
+internal fun shouldShowEpisodeSwitchBadge(
+    isInPipMode: Boolean,
+    totalEpisodes: Int,
+    currentEpisodeIndex: Int,
+    hasPlayableMedia: Boolean,
+    topControlsVisible: Boolean,
+    episodeChangePulseVisible: Boolean
+): Boolean {
+    if (isInPipMode || !hasPlayableMedia || topControlsVisible || !episodeChangePulseVisible) return false
+    return totalEpisodes > 0 && currentEpisodeIndex >= 1
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 fun VerticalDramaPlayer(
@@ -153,6 +181,9 @@ fun VerticalDramaPlayer(
     onFullscreenLockedChange: ((Boolean) -> Unit)? = null,
     onVideoAspectKnown: (width: Int, height: Int) -> Unit = { _, _ -> },
     onFlushProgress: () -> Unit = {},
+    currentEpisodeIndex: Int = 1,
+    totalEpisodes: Int = 0,
+    topControlsVisible: Boolean = false,
     showSeekBar: Boolean = true,
     showFullscreenHint: Boolean = true,
     topSafeClearanceDp: Dp = 64.dp,
@@ -220,6 +251,24 @@ fun VerticalDramaPlayer(
     val latestOnPlaybackPlayingChange by rememberUpdatedState(onPlaybackPlayingChange)
     val latestOnUserPausedChange by rememberUpdatedState(onUserPausedChange)
     val latestOnQuickDowngrade by rememberUpdatedState(onQuickDowngradeQuality)
+    val latestTopControlsVisible by rememberUpdatedState(topControlsVisible)
+    var showEpisodeBadgePulse by remember { mutableStateOf(false) }
+    val canShowEpisodeBadge = !isInPipMode && totalEpisodes > 0 && currentEpisodeIndex >= 1 && mediaSource != null && playerError == null
+
+    LaunchedEffect(topControlsVisible) {
+        if (topControlsVisible) {
+            showEpisodeBadgePulse = false
+        }
+    }
+    LaunchedEffect(isActive, currentEpisodeIndex, totalEpisodes, canShowEpisodeBadge) {
+        if (isActive && canShowEpisodeBadge && !latestTopControlsVisible) {
+            showEpisodeBadgePulse = true
+            delay(10_000L)
+            showEpisodeBadgePulse = false
+        } else {
+            showEpisodeBadgePulse = false
+        }
+    }
 
     fun updateFullscreenHudVisible(visible: Boolean) {
         val cb = latestOnFullscreenHudVisibleChange
@@ -958,7 +1007,7 @@ fun VerticalDramaPlayer(
                 onClick = { onToggleFullscreen(false) },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 18.dp, bottom = 26.dp)
+                    .padding(end = 18.dp, bottom = 34.dp)
                     .size(40.dp)
                     .background(Color.Black.copy(alpha = 0.5f), CircleShape)
             ) {
@@ -1078,13 +1127,66 @@ fun VerticalDramaPlayer(
             }
         }
 
-        val shouldShowSeekBar = !isInPipMode && showSeekBar && durationMs > 0L && controlsVisibleInFullscreen
-        if (shouldShowSeekBar) {
+        val showEpisodeBadge = shouldShowEpisodeSwitchBadge(
+            isInPipMode = isInPipMode,
+            totalEpisodes = totalEpisodes,
+            currentEpisodeIndex = currentEpisodeIndex,
+            hasPlayableMedia = mediaSource != null && playerError == null,
+            topControlsVisible = topControlsVisible,
+            episodeChangePulseVisible = showEpisodeBadgePulse
+        )
+        AnimatedVisibility(
+            visible = showEpisodeBadge,
+            enter = fadeIn(tween(220)),
+            exit = fadeOut(tween(450)),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .then(if (!isFullscreen) Modifier.statusBarsPadding() else Modifier)
+                .padding(
+                    start = if (isFullscreen) 24.dp else 14.dp,
+                    top = if (isFullscreen) 14.dp else 12.dp
+                )
+        ) {
+            val safeTotal = totalEpisodes.coerceAtLeast(1)
+            val safeEp = currentEpisodeIndex.coerceIn(1, safeTotal)
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.Black.copy(alpha = 0.34f))
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = "第${safeEp}/${safeTotal}集",
+                    style = TextStyle(
+                        color = Color.White.copy(alpha = 0.76f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
+                        shadow = Shadow(
+                            color = Color.Black.copy(alpha = 0.55f),
+                            offset = Offset(0f, 1f),
+                            blurRadius = 2f
+                        )
+                    ),
+                    maxLines = 1
+                )
+            }
+        }
+
+        if (shouldShowEpisodeSeekBar(
+                isInPipMode = isInPipMode,
+                showSeekBar = showSeekBar,
+                durationMs = durationMs,
+                controlsVisibleInFullscreen = controlsVisibleInFullscreen,
+                isScrubbing = isScrubbing
+            )
+        ) {
             val fraction = if (isScrubbing) scrubFraction else (currentPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
             val bufferedFraction = (bufferedPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
             ThinVideoProgressBar(
                 fraction = fraction,
                 bufferedFraction = bufferedFraction,
+                touchEnabled = !isScreenLocked,
                 isScrubbing = isScrubbing,
                 showTimeBar = isUserPaused || isFullscreen,
                 currentMs = if (isScrubbing) (scrubFraction * durationMs).toLong() else currentPosMs,
@@ -1118,6 +1220,7 @@ fun VerticalDramaPlayer(
 private fun ThinVideoProgressBar(
     fraction: Float,
     bufferedFraction: Float,
+    touchEnabled: Boolean = true,
     isScrubbing: Boolean,
     showTimeBar: Boolean = false,
     currentMs: Long,
@@ -1168,67 +1271,94 @@ private fun ThinVideoProgressBar(
             }
         }
 
-        val trackHeight = if (isScrubbing) 4.5.dp else 2.5.dp
-        val thumbSize = if (isScrubbing) 12.dp else 6.dp
+        val trackHeight = if (isScrubbing) 4.dp else 2.5.dp
+        val thumbSize = if (isScrubbing) 11.dp else 6.dp
         val thumbHalfPx = with(density) { (thumbSize / 2).toPx() }
+        val touchContainerModifier = Modifier
+            .fillMaxWidth()
+            .height(if (touchEnabled) 30.dp else 12.dp)
+            .onSizeChanged { widthPx = it.width.coerceAtLeast(1) }
+            .let { base ->
+                if (!touchEnabled) {
+                    base
+                } else {
+                    base
+                        .pointerInput(Unit) {
+                            detectTapGestures { offset ->
+                                val f = (offset.x / widthPx.toFloat()).coerceIn(0f, 1f)
+                                latestOnScrubEnd(f)
+                            }
+                        }
+                        .pointerInput(Unit) {
+                            detectHorizontalDragGestures(
+                                onDragStart = { offset ->
+                                    dragFraction = (offset.x / widthPx.toFloat()).coerceIn(0f, 1f)
+                                    latestOnScrubStart(dragFraction)
+                                },
+                                onHorizontalDrag = { change, _ ->
+                                    change.consume()
+                                    dragFraction = (change.position.x / widthPx.toFloat()).coerceIn(0f, 1f)
+                                    latestOnScrubChange(dragFraction)
+                                },
+                                onDragEnd = { latestOnScrubEnd(dragFraction) },
+                                onDragCancel = { latestOnScrubEnd(dragFraction) }
+                            )
+                        }
+                }
+            }
+
+        val playedColor = if (isScrubbing) {
+            Color(0xFFF0F2F6).copy(alpha = 0.90f)
+        } else {
+            Color(0xFFE0E4EC).copy(alpha = 0.74f)
+        }
 
         Box(
-            contentAlignment = Alignment.CenterStart,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(30.dp)
-                .onSizeChanged { widthPx = it.width.coerceAtLeast(1) }
-                .pointerInput(Unit) {
-                    detectTapGestures { offset ->
-                        val f = (offset.x / widthPx.toFloat()).coerceIn(0f, 1f)
-                        latestOnScrubEnd(f)
-                    }
-                }
-                .pointerInput(Unit) {
-                    detectHorizontalDragGestures(
-                        onDragStart = { offset ->
-                            dragFraction = (offset.x / widthPx.toFloat()).coerceIn(0f, 1f)
-                            latestOnScrubStart(dragFraction)
-                        },
-                        onHorizontalDrag = { change, _ ->
-                            change.consume()
-                            dragFraction = (change.position.x / widthPx.toFloat()).coerceIn(0f, 1f)
-                            latestOnScrubChange(dragFraction)
-                        },
-                        onDragEnd = { latestOnScrubEnd(dragFraction) },
-                        onDragCancel = { latestOnScrubEnd(dragFraction) }
-                    )
-                }
+            contentAlignment = Alignment.BottomStart,
+            modifier = touchContainerModifier
         ) {
             Box(
+                contentAlignment = Alignment.CenterStart,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(trackHeight)
-                    .clip(RoundedCornerShape(trackHeight))
-                    .background(Color.White.copy(alpha = 0.25f))
+                    .height(12.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(bufferedFraction.coerceIn(0f, 1f))
+                        .fillMaxWidth()
                         .height(trackHeight)
-                        .background(Color.White.copy(alpha = 0.42f))
-                )
+                        .clip(RoundedCornerShape(trackHeight))
+                        .background(Color(0xFF0A0A0D).copy(alpha = 0.44f))
+                        .border(0.5.dp, Color.Black.copy(alpha = 0.20f), RoundedCornerShape(trackHeight))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.White.copy(alpha = 0.18f))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(bufferedFraction.coerceIn(0f, 1f))
+                            .height(trackHeight)
+                            .background(Color.White.copy(alpha = 0.30f))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(fraction.coerceIn(0f, 1f))
+                            .height(trackHeight)
+                            .background(playedColor)
+                    )
+                }
+                val thumbOffsetX = ((widthPx * fraction.coerceIn(0f, 1f)) - thumbHalfPx)
+                    .coerceIn(0f, (widthPx - thumbHalfPx * 2).coerceAtLeast(0f))
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(fraction.coerceIn(0f, 1f))
-                        .height(trackHeight)
-                        .background(CoralRed)
+                        .offset { IntOffset(thumbOffsetX.roundToInt(), 0) }
+                        .size(thumbSize)
+                        .clip(CircleShape)
+                        .background(if (isScrubbing) Color.White.copy(alpha = 0.96f) else Color(0xFFE8EBF2).copy(alpha = 0.85f))
                 )
             }
-            val thumbOffsetX = ((widthPx * fraction.coerceIn(0f, 1f)) - thumbHalfPx)
-                .coerceIn(0f, (widthPx - thumbHalfPx * 2).coerceAtLeast(0f))
-            Box(
-                modifier = Modifier
-                    .offset { IntOffset(thumbOffsetX.roundToInt(), 0) }
-                    .size(thumbSize)
-                    .clip(CircleShape)
-                    .background(Color.White)
-            )
         }
     }
 }

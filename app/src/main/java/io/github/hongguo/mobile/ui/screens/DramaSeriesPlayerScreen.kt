@@ -78,6 +78,7 @@ import io.github.hongguo.mobile.core.QualityPreference
 import io.github.hongguo.mobile.core.RelatedDramaBundle
 import io.github.hongguo.mobile.core.ResumePlaybackState
 import io.github.hongguo.mobile.core.SeriesSeasonMatcher
+import io.github.hongguo.mobile.core.WatchHistoryEntry
 import io.github.hongguo.mobile.core.friendlyErrorMessage
 import io.github.hongguo.mobile.core.isHistoryCompleted
 import io.github.hongguo.mobile.core.isSeriesCompleted
@@ -88,6 +89,7 @@ import io.github.hongguo.mobile.player.PlaybackRemoteCommand
 import io.github.hongguo.mobile.player.ResolvedMediaSource
 import io.github.hongguo.mobile.player.SleepTimerManager
 import io.github.hongguo.mobile.player.SleepTimerMode
+import io.github.hongguo.mobile.player.SleepTimerState
 import io.github.hongguo.mobile.ui.components.DramaDetailSheet
 import io.github.hongguo.mobile.ui.components.DramaQualitySheet
 import io.github.hongguo.mobile.ui.components.EpisodePickerSheet
@@ -336,7 +338,9 @@ fun DramaSeriesPlayerScreen(
     }
 
     DisposableEffect(busOwnerId) {
+        container.mediaCache.setSeriesPlayerActive(true)
         onDispose {
+            container.mediaCache.setSeriesPlayerActive(false)
             container.playbackControlBus.clearIfOwner(busOwnerId)
             container.localStore.flushWatchHistory()
             container.localStore.flushResumePlayback()
@@ -494,6 +498,7 @@ fun DramaSeriesPlayerScreen(
     }
 
     val isFav = favorites.any { it.seriesId == loadedDetail.seriesId }
+    val topBarVisible = !effectiveCleanMode && !longPressActive && !inPip && (!isFullscreen || fullscreenControlsVisible)
 
     Box(
         modifier = Modifier
@@ -642,6 +647,9 @@ fun DramaSeriesPlayerScreen(
                         container.localStore.flushWatchHistory()
                         container.localStore.flushResumePlayback()
                     },
+                    currentEpisodeIndex = page + 1,
+                    totalEpisodes = loadedDetail.episodes.size,
+                    topControlsVisible = topBarVisible,
                     onPlaybackPlayingChange = { playing ->
                         if (isActive) isCurEpPlaying = playing
                     },
@@ -779,117 +787,37 @@ fun DramaSeriesPlayerScreen(
         }
 
         // Top bar (auto-hides during active fullscreen or auto-clean playback)
-        AnimatedVisibility(
-            visible = !effectiveCleanMode && !longPressActive && !inPip && (!isFullscreen || fullscreenControlsVisible),
-            enter = fadeIn(),
-            exit = fadeOut(),
+        DramaSeriesTopBar(
+            visible = topBarVisible,
+            title = loadedDetail.title,
+            currentEpisodeNumber = pagerState.currentPage + 1,
+            totalEpisodes = loadedDetail.episodes.size,
+            isFullscreen = isFullscreen,
+            playbackSpeed = settings.playbackSpeed,
+            sleepState = sleepState,
+            onBackClick = { if (isFullscreen) isFullscreen = false else exitExplicitly() },
+            onTitleClick = { if (isFullscreen) openDetailSheet() else openEpisodeSheet() },
+            onOpenSpeedSheet = { showSpeedSheet = true },
+            onEnterPip = {
+                isFullscreen = false
+                context.enterPipMode(
+                    videoWidth = curVideoW,
+                    videoHeight = curVideoH,
+                    isPlaying = isCurEpPlaying,
+                    canSkipNext = pagerState.currentPage + 1 < loadedDetail.episodes.size
+                )
+            },
+            onOpenEpisodeSheet = { openEpisodeSheet() },
+            onNextEpisode = {
+                scope.launch { pagerState.animateScrollToPage(pagerState.currentPage + 1) }
+            },
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .onSizeChanged { topBarHeightPx = it.height }
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 8.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                IconButton(
-                    onClick = { if (isFullscreen) isFullscreen = false else exitExplicitly() },
-                    modifier = Modifier
-                        .size(38.dp)
-                        .background(Color.Black.copy(alpha = 0.4f), CircleShape)
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = if (isFullscreen) "退出全屏" else "返回", tint = Color.White)
-                }
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    text = if (isFullscreen) {
-                        "${loadedDetail.title} · 第${pagerState.currentPage + 1}/${loadedDetail.episodes.size}集"
-                    } else {
-                        "第${pagerState.currentPage + 1}/${loadedDetail.episodes.size}集"
-                    },
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable { if (isFullscreen) openDetailSheet() else openEpisodeSheet() }
-                )
-                if (sleepState.mode != SleepTimerMode.OFF) {
-                    Spacer(Modifier.width(8.dp))
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(CoralRed.copy(alpha = 0.28f))
-                            .clickable { showSpeedSheet = true }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Text(
-                            text = SleepTimerManager.formatRemaining(sleepState),
-                            color = Color(0xFFFFD0D8),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-                if (isFullscreen) {
-                    Spacer(Modifier.width(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color.Black.copy(alpha = 0.48f))
-                                .clickable { showSpeedSheet = true }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text("${settings.playbackSpeed}x / 画质", color = Color.White, fontSize = 12.sp)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color.Black.copy(alpha = 0.48f))
-                                .clickable {
-                                    isFullscreen = false
-                                    context.enterPipMode(
-                                        videoWidth = curVideoW,
-                                        videoHeight = curVideoH,
-                                        isPlaying = isCurEpPlaying,
-                                        canSkipNext = pagerState.currentPage + 1 < loadedDetail.episodes.size
-                                    )
-                                }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text("小窗", color = Color.White, fontSize = 12.sp)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color.Black.copy(alpha = 0.48f))
-                                .clickable { openEpisodeSheet() }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text("选集", color = Color.White, fontSize = 12.sp)
-                        }
-                        if (pagerState.currentPage + 1 < loadedDetail.episodes.size) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(CoralRed.copy(alpha = 0.88f))
-                                    .clickable {
-                                        scope.launch { pagerState.animateScrollToPage(pagerState.currentPage + 1) }
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Text("下一集", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        )
 
         AnimatedVisibility(
             visible = (showAutoResumeBanner || showSleepEndedHint) && !inPip,
@@ -940,282 +868,30 @@ fun DramaSeriesPlayerScreen(
         }
 
         if (showSeriesEndedCard && !inPip) {
-            val excludedForEnd = remember(history, feedPrefs.dislikedSeriesIds) {
-                buildSet {
-                    addAll(feedPrefs.dislikedSeriesIds)
-                    for (h in history) {
-                        if (isHistoryCompleted(h)) add(h.seriesId)
-                    }
-                }
-            }
-            val endSuggestion = remember(relatedBundle, loadedDetail.seriesId, excludedForEnd) {
-                resolveSeriesEndSuggestion(relatedBundle, loadedDetail.seriesId, excludedForEnd)
-            }
-            var endCountdownSec by remember(showSeriesEndedCard) { mutableIntStateOf(5) }
-            var endCountdownCancelled by remember(showSeriesEndedCard) { mutableStateOf(false) }
-
-            LaunchedEffect(showSeriesEndedCard, endCountdownCancelled, relatedLoading, endSuggestion) {
-                if (!showSeriesEndedCard || endCountdownCancelled || relatedLoading) return@LaunchedEffect
-                endCountdownSec = 5
-                while (endCountdownSec > 0) {
-                    delay(1_000L)
-                    endCountdownSec -= 1
-                }
-                val nextSeason = endSuggestion.nextSeason
-                showSeriesEndedCard = false
-                if (nextSeason != null) {
+            SeriesEndedOverlay(
+                loadedDetail = loadedDetail,
+                history = history,
+                dislikedSeriesIds = feedPrefs.dislikedSeriesIds,
+                relatedBundle = relatedBundle,
+                relatedLoading = relatedLoading,
+                onSwitchSeries = { targetId ->
+                    showSeriesEndedCard = false
                     container.localStore.clearResumePlayback()
-                    onSwitchSeries(nextSeason.summary.seriesId)
-                } else {
+                    onSwitchSeries(targetId)
+                },
+                onReplayEpisode = {
+                    showSeriesEndedCard = false
+                    replayTrigger++
+                },
+                onExitToHome = {
+                    showSeriesEndedCard = false
                     exitExplicitly()
+                },
+                onOpenDetailSheet = {
+                    showSeriesEndedCard = false
+                    openDetailSheet()
                 }
-            }
-
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.68f))
-                    .clickable(onClick = {})
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier
-                        .padding(horizontal = 24.dp)
-                        .widthIn(max = 360.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(Color(0xFF1A1A20).copy(alpha = 0.97f))
-                        .padding(horizontal = 20.dp, vertical = 20.dp)
-                ) {
-                    Text(
-                        text = "本季已全部看完",
-                        color = Color.White,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "共 ${loadedDetail.episodes.size} 集 · 《${loadedDetail.title}》",
-                        color = Color.White.copy(alpha = 0.72f),
-                        fontSize = 13.sp,
-                        textAlign = TextAlign.Center,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-
-                    val nextSeason = endSuggestion.nextSeason
-                    val recDrama = endSuggestion.recommended
-                    if (nextSeason != null) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.White.copy(alpha = 0.06f))
-                                .border(0.8.dp, CoralRed.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                                .padding(10.dp)
-                        ) {
-                            if (nextSeason.summary.cover.isNotEmpty()) {
-                                AsyncImage(
-                                    model = nextSeason.summary.cover,
-                                    contentDescription = nextSeason.summary.title,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .width(48.dp)
-                                        .height(64.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                )
-                            }
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    text = "下一季 · ${nextSeason.displayLabel}",
-                                    color = CoralRed,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = nextSeason.summary.title,
-                                    color = Color.White,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (nextSeason.summary.episodeCount > 0) {
-                                    Text(
-                                        text = "共 ${nextSeason.summary.episodeCount} 集",
-                                        color = Color.White.copy(alpha = 0.6f),
-                                        fontSize = 11.sp
-                                    )
-                                }
-                            }
-                        }
-                        val nextLabel = if (!endCountdownCancelled && !relatedLoading) {
-                            "立即播放下一季 (${endCountdownSec}s)"
-                        } else "立即播放下一季"
-                        Button(
-                            onClick = {
-                                showSeriesEndedCard = false
-                                container.localStore.clearResumePlayback()
-                                onSwitchSeries(nextSeason.summary.seriesId)
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = CoralRed),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(nextLabel, color = Color.White, fontWeight = FontWeight.SemiBold)
-                        }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    showSeriesEndedCard = false
-                                    replayTrigger++
-                                },
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("重播本集", color = Color.White, fontSize = 13.sp)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    showSeriesEndedCard = false
-                                    exitExplicitly()
-                                },
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("返回首页", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
-                            }
-                        }
-                    } else {
-                        if (recDrama != null) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(Color.White.copy(alpha = 0.06f))
-                                    .clickable {
-                                        showSeriesEndedCard = false
-                                        container.localStore.clearResumePlayback()
-                                        onSwitchSeries(recDrama.summary.seriesId)
-                                    }
-                                    .padding(10.dp)
-                            ) {
-                                if (recDrama.summary.cover.isNotEmpty()) {
-                                    AsyncImage(
-                                        model = recDrama.summary.cover,
-                                        contentDescription = recDrama.summary.title,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .width(48.dp)
-                                            .height(64.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                    )
-                                }
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text(
-                                        text = recDrama.badge.ifBlank { "同题材推荐" },
-                                        color = Color(0xFF8EC5FF),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = recDrama.summary.title,
-                                        color = Color.White,
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (recDrama.summary.episodeCount > 0) {
-                                        Text(
-                                            text = "共 ${recDrama.summary.episodeCount} 集",
-                                            color = Color.White.copy(alpha = 0.6f),
-                                            fontSize = 11.sp
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        val homeLabel = if (!endCountdownCancelled && !relatedLoading) {
-                            "返回首页 (${endCountdownSec}s)"
-                        } else "返回首页"
-                        Button(
-                            onClick = {
-                                showSeriesEndedCard = false
-                                exitExplicitly()
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = CoralRed),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(homeLabel, color = Color.White, fontWeight = FontWeight.SemiBold)
-                        }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            if (recDrama != null) {
-                                OutlinedButton(
-                                    onClick = {
-                                        showSeriesEndedCard = false
-                                        container.localStore.clearResumePlayback()
-                                        onSwitchSeries(recDrama.summary.seriesId)
-                                    },
-                                    border = BorderStroke(1.dp, CoralRed.copy(alpha = 0.55f)),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.weight(1.2f)
-                                ) {
-                                    Text("播下一部推荐", color = CoralRed, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                }
-                            } else {
-                                OutlinedButton(
-                                    onClick = {
-                                        showSeriesEndedCard = false
-                                        openDetailSheet()
-                                    },
-                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.weight(1.2f)
-                                ) {
-                                    Text("查看相关推荐", color = Color.White, fontSize = 12.5.sp, maxLines = 1)
-                                }
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    showSeriesEndedCard = false
-                                    replayTrigger++
-                                },
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("重播本集", color = Color.White, fontSize = 12.5.sp, maxLines = 1)
-                            }
-                        }
-                    }
-
-                    if (!endCountdownCancelled && !relatedLoading) {
-                        Text(
-                            text = "取消自动跳转",
-                            color = Color.White.copy(alpha = 0.6f),
-                            fontSize = 12.sp,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { endCountdownCancelled = true }
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-            }
+            )
         }
     }
 
@@ -1352,5 +1028,381 @@ fun DramaSeriesPlayerScreen(
             },
             onDismiss = { showSpeedSheet = false }
         )
+    }
+}
+
+@Composable
+private fun DramaSeriesTopBar(
+    visible: Boolean,
+    title: String,
+    currentEpisodeNumber: Int,
+    totalEpisodes: Int,
+    isFullscreen: Boolean,
+    playbackSpeed: Float,
+    sleepState: SleepTimerState,
+    onBackClick: () -> Unit,
+    onTitleClick: () -> Unit,
+    onOpenSpeedSheet: () -> Unit,
+    onEnterPip: () -> Unit,
+    onOpenEpisodeSheet: () -> Unit,
+    onNextEpisode: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = modifier
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            IconButton(
+                onClick = onBackClick,
+                modifier = Modifier
+                    .size(38.dp)
+                    .background(Color.Black.copy(alpha = 0.4f), CircleShape)
+            ) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = if (isFullscreen) "退出全屏" else "返回", tint = Color.White)
+            }
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = if (isFullscreen) {
+                    "$title · 第${currentEpisodeNumber}/${totalEpisodes}集"
+                } else {
+                    "第${currentEpisodeNumber}/${totalEpisodes}集"
+                },
+                color = Color.White,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable(onClick = onTitleClick)
+            )
+            if (sleepState.mode != SleepTimerMode.OFF) {
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(CoralRed.copy(alpha = 0.28f))
+                        .clickable(onClick = onOpenSpeedSheet)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = SleepTimerManager.formatRemaining(sleepState),
+                        color = Color(0xFFFFD0D8),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+            if (isFullscreen) {
+                Spacer(Modifier.width(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.Black.copy(alpha = 0.48f))
+                            .clickable(onClick = onOpenSpeedSheet)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text("${playbackSpeed}x / 画质", color = Color.White, fontSize = 12.sp)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.Black.copy(alpha = 0.48f))
+                            .clickable(onClick = onEnterPip)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text("小窗", color = Color.White, fontSize = 12.sp)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.Black.copy(alpha = 0.48f))
+                            .clickable(onClick = onOpenEpisodeSheet)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text("选集", color = Color.White, fontSize = 12.sp)
+                    }
+                    if (currentEpisodeNumber < totalEpisodes) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(CoralRed.copy(alpha = 0.88f))
+                                .clickable(onClick = onNextEpisode)
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("下一集", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SeriesEndedOverlay(
+    loadedDetail: DramaDetail,
+    history: List<WatchHistoryEntry>,
+    dislikedSeriesIds: List<String>,
+    relatedBundle: RelatedDramaBundle?,
+    relatedLoading: Boolean,
+    onSwitchSeries: (String) -> Unit,
+    onReplayEpisode: () -> Unit,
+    onExitToHome: () -> Unit,
+    onOpenDetailSheet: () -> Unit
+) {
+    val excludedForEnd = remember(history, dislikedSeriesIds) {
+        buildSet {
+            addAll(dislikedSeriesIds)
+            for (h in history) {
+                if (isHistoryCompleted(h)) add(h.seriesId)
+            }
+        }
+    }
+    val endSuggestion = remember(relatedBundle, loadedDetail.seriesId, excludedForEnd) {
+        resolveSeriesEndSuggestion(relatedBundle, loadedDetail.seriesId, excludedForEnd)
+    }
+    var endCountdownSec by remember { mutableIntStateOf(5) }
+    var endCountdownCancelled by remember { mutableStateOf(false) }
+
+    LaunchedEffect(endCountdownCancelled, relatedLoading, endSuggestion) {
+        if (endCountdownCancelled || relatedLoading) return@LaunchedEffect
+        endCountdownSec = 5
+        while (endCountdownSec > 0) {
+            delay(1_000L)
+            endCountdownSec -= 1
+        }
+        val nextSeason = endSuggestion.nextSeason
+        if (nextSeason != null) {
+            onSwitchSeries(nextSeason.summary.seriesId)
+        } else {
+            onExitToHome()
+        }
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.68f))
+            .clickable(onClick = {})
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .padding(horizontal = 24.dp)
+                .widthIn(max = 360.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF1A1A20).copy(alpha = 0.97f))
+                .padding(horizontal = 20.dp, vertical = 20.dp)
+        ) {
+            Text(
+                text = "本季已全部看完",
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "共 ${loadedDetail.episodes.size} 集 · 《${loadedDetail.title}》",
+                color = Color.White.copy(alpha = 0.72f),
+                fontSize = 13.sp,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            val nextSeason = endSuggestion.nextSeason
+            val recDrama = endSuggestion.recommended
+            if (nextSeason != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .border(0.8.dp, CoralRed.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .padding(10.dp)
+                ) {
+                    if (nextSeason.summary.cover.isNotEmpty()) {
+                        AsyncImage(
+                            model = nextSeason.summary.cover,
+                            contentDescription = nextSeason.summary.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .width(48.dp)
+                                .height(64.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "下一季 · ${nextSeason.displayLabel}",
+                            color = CoralRed,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = nextSeason.summary.title,
+                            color = Color.White,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (nextSeason.summary.episodeCount > 0) {
+                            Text(
+                                text = "共 ${nextSeason.summary.episodeCount} 集",
+                                color = Color.White.copy(alpha = 0.6f),
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+                val nextLabel = if (!endCountdownCancelled && !relatedLoading) {
+                    "立即播放下一季 (${endCountdownSec}s)"
+                } else "立即播放下一季"
+                Button(
+                    onClick = { onSwitchSeries(nextSeason.summary.seriesId) },
+                    colors = ButtonDefaults.buttonColors(containerColor = CoralRed),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(nextLabel, color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedButton(
+                        onClick = onReplayEpisode,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("重播本集", color = Color.White, fontSize = 13.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onExitToHome,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("返回首页", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+                    }
+                }
+            } else {
+                if (recDrama != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .clickable { onSwitchSeries(recDrama.summary.seriesId) }
+                            .padding(10.dp)
+                    ) {
+                        if (recDrama.summary.cover.isNotEmpty()) {
+                            AsyncImage(
+                                model = recDrama.summary.cover,
+                                contentDescription = recDrama.summary.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .width(48.dp)
+                                    .height(64.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = recDrama.badge.ifBlank { "同题材推荐" },
+                                color = Color(0xFF8EC5FF),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = recDrama.summary.title,
+                                color = Color.White,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (recDrama.summary.episodeCount > 0) {
+                                Text(
+                                    text = "共 ${recDrama.summary.episodeCount} 集",
+                                    color = Color.White.copy(alpha = 0.6f),
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                }
+                val homeLabel = if (!endCountdownCancelled && !relatedLoading) {
+                    "返回首页 (${endCountdownSec}s)"
+                } else "返回首页"
+                Button(
+                    onClick = onExitToHome,
+                    colors = ButtonDefaults.buttonColors(containerColor = CoralRed),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(homeLabel, color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (recDrama != null) {
+                        OutlinedButton(
+                            onClick = { onSwitchSeries(recDrama.summary.seriesId) },
+                            border = BorderStroke(1.dp, CoralRed.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1.2f)
+                        ) {
+                            Text("播下一部推荐", color = CoralRed, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = onOpenDetailSheet,
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1.2f)
+                        ) {
+                            Text("查看相关推荐", color = Color.White, fontSize = 12.5.sp, maxLines = 1)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onReplayEpisode,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("重播本集", color = Color.White, fontSize = 12.5.sp, maxLines = 1)
+                    }
+                }
+            }
+
+            if (!endCountdownCancelled && !relatedLoading) {
+                Text(
+                    text = "取消自动跳转",
+                    color = Color.White.copy(alpha = 0.6f),
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { endCountdownCancelled = true }
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                )
+            }
+        }
     }
 }

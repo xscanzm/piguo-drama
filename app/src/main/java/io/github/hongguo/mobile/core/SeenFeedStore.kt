@@ -95,6 +95,13 @@ class SeenFeedStore(
         entries.keys.toHashSet()
     }
 
+    fun recentSeenIdsSnapshot(limit: Int): Set<String> = synchronized(lock) {
+        if (limit <= 0 || entries.isEmpty()) return@synchronized emptySet()
+        val keys = entries.keys.toList()
+        val fromIndex = (keys.size - limit).coerceAtLeast(0)
+        keys.subList(fromIndex, keys.size).toHashSet()
+    }
+
     fun recentRecFilters(limit: Int): List<String> {
         val cap = limit.coerceAtLeast(0)
         if (cap == 0) return emptyList()

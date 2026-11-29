@@ -412,6 +412,8 @@ class LocalStore(context: Context) {
 
     fun seenSeriesIdsSnapshot(): Set<String> = seenFeedStore.seenIdsSnapshot()
 
+    fun recentSeenSeriesIdsSnapshot(limit: Int = 120): Set<String> = seenFeedStore.recentSeenIdsSnapshot(limit)
+
     fun recentSeenRecFilters(limit: Int = 30): List<String> = seenFeedStore.recentRecFilters(limit)
 
     fun clearSeenFeed() {
