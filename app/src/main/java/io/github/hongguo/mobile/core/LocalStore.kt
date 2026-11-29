@@ -112,6 +112,7 @@ class LocalStore(context: Context) {
 
     private fun writeAtomicLocked(file: File, content: String) {
         synchronized(fileWriteLock) {
+            file.parentFile?.let { ensureWritableDir(it) }
             val atomic = AtomicFile(file)
             val fos = atomic.startWrite()
             try {

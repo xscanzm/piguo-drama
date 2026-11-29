@@ -233,7 +233,7 @@ class AppUpdateManager(
         downloadJob?.cancel()
         downloadJob = null
         updatesDir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name.endsWith(".tmp")) f.delete()
+            if (f.isFile && (f.name.endsWith(".tmp") || f.name.endsWith(".part.apk"))) f.delete()
         }
         val st = _status.value
         if (st is UpdateStatus.Downloading) {
@@ -264,7 +264,8 @@ class AppUpdateManager(
             var lastErr = "网络连接超时"
             try {
                 for ((channelLabel, url) in candidates) {
-                    val tmpFile = File(updatesDir, "${target.name}.tmp")
+                    ensureWritableDir(updatesDir)
+                    val tmpFile = File(updatesDir, "${target.nameWithoutExtension}.part.apk")
                     if (tmpFile.exists()) tmpFile.delete()
                     _status.value = UpdateStatus.Downloading(
                         info = info,
@@ -305,7 +306,7 @@ class AppUpdateManager(
                             var lastReportedBytes = 0L
                             var currentSpeed = 0L
                             body.byteStream().use { input ->
-                                tmpFile.outputStream().use { output ->
+                                tmpFile.openOutputStreamEnsuringParent().use { output ->
                                     val buf = ByteArray(16 * 1024)
                                     while (true) {
                                         val n = input.read(buf)
@@ -343,10 +344,11 @@ class AppUpdateManager(
                             error("安装包签名或完整性校验失败")
                         }
                         updatesDir.listFiles()?.forEach { f ->
-                            if (f.isFile && f.name.endsWith(".apk") && f.name != target.name) {
+                            if (f.isFile && f.name.endsWith(".apk") && f.name != target.name && f.name != tmpFile.name) {
                                 f.delete()
                             }
                         }
+                        ensureWritableDir(updatesDir)
                         if (target.exists()) target.delete()
                         if (!tmpFile.renameTo(target)) {
                             tmpFile.copyTo(target, overwrite = true)

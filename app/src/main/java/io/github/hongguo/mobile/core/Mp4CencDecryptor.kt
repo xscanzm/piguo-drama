@@ -5,7 +5,6 @@ package io.github.hongguo.mobile.core
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -276,7 +275,7 @@ object Mp4CencDecryptor {
 
     fun decryptFile(inputFile: File, outputFile: File, key16: ByteArray) {
         val raw = inputFile.readBytes()
-        BufferedOutputStream(FileOutputStream(outputFile), 64 * 1024).use { out ->
+        BufferedOutputStream(outputFile.openOutputStreamEnsuringParent(), 64 * 1024).use { out ->
             decryptAndWrite(raw, key16, out)
         }
     }

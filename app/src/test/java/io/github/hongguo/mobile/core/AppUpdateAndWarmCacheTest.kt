@@ -3,12 +3,14 @@ package io.github.hongguo.mobile.core
 
 import io.github.hongguo.mobile.ui.components.formatDownloadProgressText
 import io.github.hongguo.mobile.ui.components.formatTransferSpeed
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.nio.file.Files
 
 class AppUpdateAndWarmCacheTest {
@@ -244,5 +246,66 @@ class AppUpdateAndWarmCacheTest {
         assertTrue(unknownText.contains("节点 100%"))
         assertTrue(unknownText.contains("已下载 1.00 MB"))
         assertEquals(" · 1 KB/s", formatTransferSpeed(10L))
+    }
+
+    @Test
+    fun openOutputStreamEnsuringParentRecreatesDeletedCacheDirectory() {
+        val root = Files.createTempDirectory("update_dir_guard").toFile()
+        try {
+            val updatesDir = File(root, "cache/updates")
+            updatesDir.mkdirs()
+            assertTrue(updatesDir.isDirectory)
+
+            // Simulate ROM/system cache cleaner deleting cache/updates while the app is still running
+            assertTrue(updatesDir.deleteRecursively())
+            assertFalse(updatesDir.exists())
+
+            val partApk = File(updatesDir, "piguo-drama-v1.5.2.part.apk")
+            val payload = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 1, 2, 3, 4)
+            partApk.openOutputStreamEnsuringParent().use { it.write(payload) }
+
+            assertTrue(updatesDir.isDirectory)
+            assertTrue(partApk.isFile)
+            assertArrayEquals(payload, partApk.readBytes())
+
+            // Simulate a stray file occupying the directory path
+            assertTrue(updatesDir.deleteRecursively())
+            updatesDir.parentFile?.mkdirs()
+            updatesDir.writeText("stray-file")
+            assertTrue(updatesDir.isFile)
+
+            partApk.openOutputStreamEnsuringParent().use { it.write(payload) }
+            assertTrue(updatesDir.isDirectory)
+            assertArrayEquals(payload, partApk.readBytes())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun allMainSourceDirectFileOutputStreamsEnsureParentDirectory() {
+        val mainJavaDir = listOf(File("src/main/java"), File("app/src/main/java")).firstOrNull { it.isDirectory }
+        assertNotNull("Could not locate app/src/main/java directory", mainJavaDir)
+
+        val forbiddenOutputStream = Regex("""\.outputStream\s*\(""")
+        val forbiddenFileOutputStream = Regex("""\bFileOutputStream\s*\(""")
+        val violations = mutableListOf<String>()
+
+        mainJavaDir!!.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" && it.name != "FileStorageHelpers.kt" }
+            .forEach { file ->
+                file.readLines().forEachIndexed { idx, rawLine ->
+                    val codeLine = rawLine.substringBefore("//")
+                    if (forbiddenOutputStream.containsMatchIn(codeLine) || forbiddenFileOutputStream.containsMatchIn(codeLine)) {
+                        violations.add("${file.path}:${idx + 1}: ${rawLine.trim()}")
+                    }
+                }
+            }
+
+        assertTrue(
+            "Direct File.outputStream() or FileOutputStream(...) calls risk ENOENT when Android cache subdirs are cleaned at runtime; " +
+                "use File.openOutputStreamEnsuringParent() from FileStorageHelpers.kt instead:\n${violations.joinToString("\n")}",
+            violations.isEmpty()
+        )
     }
 }

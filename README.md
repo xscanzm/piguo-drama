@@ -62,7 +62,7 @@
 ## 下载与安装
 
 - **系统要求**：Android 8.0 及以上手机
-- **下载方式**：打开 [Releases 发布页](https://github.com/xscanzm/piguo-drama/releases/latest) → 下载 `app-release.apk`（当前 `v1.5.1`，仅约 `3.8 MB`）安装即可使用。
+- **下载方式**：打开 [Releases 发布页](https://github.com/xscanzm/piguo-drama/releases/latest) → 下载 `app-release.apk`（当前 `v1.5.2`，仅约 `3.8 MB`）安装即可使用。
 
 ---
 

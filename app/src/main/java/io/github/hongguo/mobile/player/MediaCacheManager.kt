@@ -28,6 +28,8 @@ import io.github.hongguo.mobile.core.PlayVariant
 import io.github.hongguo.mobile.core.QualityPreference
 import io.github.hongguo.mobile.core.UserSettings
 import io.github.hongguo.mobile.core.WarmFeedEntry
+import io.github.hongguo.mobile.core.ensureWritableDir
+import io.github.hongguo.mobile.core.openOutputStreamEnsuringParent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -217,6 +219,7 @@ class MediaCacheManager(
             .build()
     }
     private val streamCache: SimpleCache by lazy {
+        ensureWritableDir(streamCacheDir)
         SimpleCache(
             streamCacheDir,
             LeastRecentlyUsedCacheEvictor(MAX_STREAM_CACHE_BYTES),
@@ -700,7 +703,7 @@ class MediaCacheManager(
                     val len = body.contentLength()
                     if (len > MAX_EPISODE_BYTES) error("单集文件过大")
                     body.byteStream().use { input ->
-                        tmpEncrypted.outputStream().use { output ->
+                        tmpEncrypted.openOutputStreamEnsuringParent().use { output ->
                             val buf = ByteArray(16 * 1024)
                             var total = 0L
                             while (true) {
@@ -729,6 +732,7 @@ class MediaCacheManager(
             if (code !in 200..299) error("媒体下载失败 (HTTP $code)")
             val keyBytes = ByteHelpers.hexToBytes(keyHex)
             Mp4CencDecryptor.decryptFile(tmpEncrypted, tmpDecrypted, keyBytes)
+            ensureWritableDir(cacheDir)
             if (outFile.exists()) outFile.delete()
             if (!tmpDecrypted.renameTo(outFile)) {
                 tmpDecrypted.copyTo(outFile, overwrite = true)
@@ -793,7 +797,7 @@ class MediaCacheManager(
                             if (len > MAX_EPISODE_BYTES) error("单集文件过大")
                             var total = 0L
                             body.byteStream().use { input ->
-                                tmp.outputStream().use { output ->
+                                tmp.openOutputStreamEnsuringParent().use { output ->
                                     val buf = ByteArray(16 * 1024)
                                     while (true) {
                                         if (shouldAbort()) {
@@ -828,6 +832,7 @@ class MediaCacheManager(
                         throw DownloadAbortedException()
                     }
                     if (ok) {
+                        ensureWritableDir(cacheDir)
                         if (target.exists()) target.delete()
                         if (!tmp.renameTo(target)) {
                             tmp.copyTo(target, overwrite = true)
