@@ -15,7 +15,6 @@ import io.github.hongguo.mobile.player.selectRollingPrecacheTargets
 import io.github.hongguo.mobile.ui.components.shouldShowEpisodeSeekBar
 import io.github.hongguo.mobile.ui.components.shouldShowEpisodeSwitchBadge
 import io.github.hongguo.mobile.ui.components.shouldShowFullscreenControls
-import io.github.hongguo.mobile.ui.screens.applyFeedFilterAndSoftFallback
 import io.github.hongguo.mobile.ui.screens.computeFeedRetryBackoffMs
 import io.github.hongguo.mobile.ui.screens.shouldBypassCacheForRetry
 import io.github.hongguo.mobile.ui.screens.shouldHoldFullSeriesControlsVisible
@@ -576,14 +575,14 @@ class StabilityAndUxTest {
 
     @Test
     fun rollingFeedPrecachePolicyCoversTargetsTiersAndReplenishment() {
-        assertEquals(15, computeRollingPrecacheTargetCount(isWifi = true, wifiOnlyPreload = true, preloadEnabled = true))
-        assertEquals(4, computeRollingPrecacheTargetCount(isWifi = false, wifiOnlyPreload = false, preloadEnabled = true))
+        assertEquals(5, computeRollingPrecacheTargetCount(isWifi = true, wifiOnlyPreload = true, preloadEnabled = true))
+        assertEquals(3, computeRollingPrecacheTargetCount(isWifi = false, wifiOnlyPreload = false, preloadEnabled = true))
         assertEquals(0, computeRollingPrecacheTargetCount(isWifi = false, wifiOnlyPreload = true, preloadEnabled = true))
         assertEquals(0, computeRollingPrecacheTargetCount(isWifi = true, wifiOnlyPreload = false, preloadEnabled = false))
 
-        assertEquals(10, computeFeedLowWaterMark(isWifi = true, wifiOnlyPreload = true, preloadEnabled = true))
-        assertEquals(4, computeFeedLowWaterMark(isWifi = false, wifiOnlyPreload = false, preloadEnabled = true))
-        assertEquals(3, computeFeedLowWaterMark(isWifi = false, wifiOnlyPreload = true, preloadEnabled = true))
+        assertEquals(4, computeFeedLowWaterMark(isWifi = true, wifiOnlyPreload = true, preloadEnabled = true))
+        assertEquals(3, computeFeedLowWaterMark(isWifi = false, wifiOnlyPreload = false, preloadEnabled = true))
+        assertEquals(2, computeFeedLowWaterMark(isWifi = false, wifiOnlyPreload = true, preloadEnabled = true))
 
         val candidates = (1..22).map { i ->
             DramaSummary(seriesId = "s$i", title = "剧$i", initialVid = "v$i")
@@ -697,7 +696,7 @@ class StabilityAndUxTest {
 
     @Test
     fun fullLocalAheadCountAndRetryPoliciesBehaveDeterministically() {
-        assertEquals(8, computeFullLocalAheadCount(isWifi = true, wifiOnlyPreload = true, preloadEnabled = true))
+        assertEquals(2, computeFullLocalAheadCount(isWifi = true, wifiOnlyPreload = true, preloadEnabled = true))
         assertEquals(1, computeFullLocalAheadCount(isWifi = false, wifiOnlyPreload = false, preloadEnabled = true))
         assertEquals(0, computeFullLocalAheadCount(isWifi = false, wifiOnlyPreload = true, preloadEnabled = true))
         assertEquals(0, computeFullLocalAheadCount(isWifi = true, wifiOnlyPreload = false, preloadEnabled = false))
@@ -729,16 +728,18 @@ class StabilityAndUxTest {
                 StandardCharsets.UTF_8
             )
             val appRecOffsets = ArrayList<String>()
-            var mallPageCalls = 0
+            var webPageCalls = 0
             val mockClient = OkHttpClient.Builder()
                 .addInterceptor(Interceptor { chain ->
                     val req = chain.request()
                     val path = req.url.encodedPath
                     val jsonBody = when {
-                        path.contains("get_mall_playlet_feed") -> {
-                            mallPageCalls++
-                            if (req.url.queryParameter("offset") == "0") {
-                                """{"code":0,"data":{"has_more":true,"next_offset":10,"session_id":"sess-mall-1","cell_view":{"cell_data":[{"video_data":[{"series_id":"100001","title":"剧集一","vid":"200001"}]}]}}}"""
+                        path.contains("/api/home/feed") -> {
+                            webPageCalls++
+                            val bodyStr = okio.Buffer().also { req.body?.writeTo(it) }.readUtf8()
+                            val action = org.json.JSONObject(bodyStr).optString("action")
+                            if (action == "initial" || action == "refresh") {
+                                """{"error_code":"OK","session_id":"sess-web-1","has_more":true,"items":[{"entry_id":"e100001","detail":{"series_id":"100001","series_name":"剧集一","tags":["都市"]}}]}"""
                             } else {
                                 return@Interceptor Response.Builder()
                                     .request(req)
@@ -765,7 +766,11 @@ class StabilityAndUxTest {
                 })
                 .build()
 
-            val apiClient = HongguoApiClient(mockClient, deviceIdentityFile = identityFile)
+            val apiClient = HongguoApiClient(
+                mockClient,
+                deviceIdentityFile = identityFile,
+                guestWebCookiesLoader = { mapOf("ttwid" to "test_ttwid") }
+            )
             runBlocking {
                 val page1 = apiClient.fetchRecommendFeed("hot-drama", page = 1, forceRefresh = true)
                 assertEquals(1, page1.page)
@@ -777,7 +782,7 @@ class StabilityAndUxTest {
                 assertEquals(listOf("100002"), page2.items.map { it.seriesId })
                 assertEquals(listOf("0"), appRecOffsets)
             }
-            assertTrue(mallPageCalls >= 2)
+            assertTrue(webPageCalls >= 2)
         } finally {
             dir.deleteRecursively()
         }
@@ -855,56 +860,43 @@ class StabilityAndUxTest {
     }
 
     @Test
-    fun softSeenFallbackUpdatesExcludedIdsAndSurvivesPaginationAndTabReturn() {
-        val seenIds = (1..513).map { "s$it" }
-        val activeExcluded = seenIds.toHashSet()
-        val recent30 = (484..513).map { "s$it" }.toHashSet()
+    fun strictFeedPolicyFiltersSeenHistoryFavoritesDislikesAndMergesWarmTail() {
+        val seenIds = setOf("s500")
+        val excluded = HomeFeedPolicy.buildFeedExclusionSet(
+            dislikedSeriesIds = setOf("s_disliked"),
+            favoriteIds = setOf("s_fav"),
+            historyIds = setOf("s_hist"),
+            recentSeenIds = seenIds
+        )
         val rawPage1 = listOf(
             DramaSummary(seriesId = "s10", title = "古装逆袭10", cover = "", tags = listOf("古装", "逆袭")),
             DramaSummary(seriesId = "s20", title = "屏蔽爱情20", cover = "", tags = listOf("爱情", "甜宠")),
             DramaSummary(seriesId = "s500", title = "最近刚刷500", cover = "", tags = listOf("悬疑")),
+            DramaSummary(seriesId = "s_fav", title = "已追剧", cover = "", tags = listOf("玄幻")),
+            DramaSummary(seriesId = "s_hist", title = "已看历史", cover = "", tags = listOf("都市")),
+            DramaSummary(seriesId = "s_disliked", title = "已点不看", cover = "", tags = listOf("重生")),
             DramaSummary(seriesId = "s30", title = "都市战神30", cover = "", tags = listOf("都市")),
             DramaSummary(seriesId = "s40", title = "重生归来40", cover = "", tags = listOf("重生"))
         )
 
-        val step1 = applyFeedFilterAndSoftFallback(
-            accumulatedRaw = rawPage1,
-            prevFilteredSize = 0,
-            qualityFilter = "all",
-            activeExcludedIds = activeExcluded,
-            dislikedSeriesIds = emptySet(),
+        val step1 = HomeFeedPolicy.filterRecommendedItems(
+            items = rawPage1,
+            excludedIds = excluded,
             dislikedTags = setOf("爱情"),
-            recentSeenIds = recent30,
-            historyAndFavIds = emptySet()
+            qualityFilter = "all"
         )
-        assertEquals(listOf("s10", "s30", "s40"), step1.filteredItems.map { it.seriesId })
-        assertFalse(step1.filteredItems.any { "爱情" in it.tags })
-        assertFalse("s10" in step1.updatedExcludedIds)
-        assertFalse("s30" in step1.updatedExcludedIds)
-        assertFalse("s40" in step1.updatedExcludedIds)
-        assertTrue("s500" in step1.updatedExcludedIds)
+        assertEquals(listOf("s10", "s30", "s40"), step1.map { it.seriesId })
+        assertFalse(step1.any { "爱情" in it.tags })
 
-        // Simulate loading page 2 after returning from another tab with restored updatedExcludedIds
-        val rawPage2 = rawPage1 + listOf(
-            DramaSummary(seriesId = "new1", title = "新剧1", cover = "", tags = listOf("玄幻")),
-            DramaSummary(seriesId = "new2", title = "新剧2", cover = "", tags = listOf("玄幻")),
-            DramaSummary(seriesId = "new3", title = "新剧3", cover = "", tags = listOf("玄幻")),
-            DramaSummary(seriesId = "new4", title = "新剧4", cover = "", tags = listOf("甜宠", "爱情"))
+        val warmMerged = HomeFeedPolicy.mergeLiveFirstPageAfterWarmStart(
+            existingItems = listOf(
+                DramaSummary(seriesId = "warm1", title = "热身剧1"),
+                DramaSummary(seriesId = "warm2", title = "多余热身2")
+            ),
+            currentPage = 0,
+            liveItems = step1
         )
-        val step2 = applyFeedFilterAndSoftFallback(
-            accumulatedRaw = rawPage2,
-            prevFilteredSize = step1.filteredItems.size,
-            qualityFilter = "all",
-            activeExcludedIds = step1.updatedExcludedIds,
-            dislikedSeriesIds = emptySet(),
-            dislikedTags = setOf("爱情"),
-            recentSeenIds = recent30,
-            historyAndFavIds = emptySet()
-        )
-        assertEquals(
-            listOf("s10", "s30", "s40", "new1", "new2", "new3"),
-            step2.filteredItems.map { it.seriesId }
-        )
+        assertEquals(listOf("warm1", "s10", "s30", "s40"), warmMerged.map { it.seriesId })
     }
 
     @Test
@@ -962,6 +954,15 @@ class StabilityAndUxTest {
                     if (path.contains("video_model") || path.contains("preload")) {
                         videoModelCalls++
                     }
+                    if (path.contains("/api/home/feed")) {
+                        return@Interceptor Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(500)
+                            .message("Force App fallback for prefetched variant test")
+                            .body("{}".toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
                     Response.Builder()
                         .request(req)
                         .protocol(Protocol.HTTP_1_1)
@@ -972,7 +973,11 @@ class StabilityAndUxTest {
                 })
                 .build()
 
-            val apiClient = HongguoApiClient(mockClient, deviceIdentityFile = identityFile)
+            val apiClient = HongguoApiClient(
+                mockClient,
+                deviceIdentityFile = identityFile,
+                guestWebCookiesLoader = { mapOf("ttwid" to "test_ttwid") }
+            )
             runBlocking {
                 val feed = apiClient.fetchRecommendFeed("hot-drama", page = 1, forceRefresh = true)
                 assertEquals(listOf("700001"), feed.items.map { it.seriesId })
@@ -1020,13 +1025,13 @@ class StabilityAndUxTest {
                 }
                 for (item in page1.items) {
                     seenStore.markSeen(item.seriesId, item.recFilterInfo)
-                    apiClient.recordSeenRecFilter("hot-drama", item.recFilterInfo)
+                    apiClient.recordFeedExposure("hot-drama", item.feedEntryId, item.seriesId)
                 }
                 assertTrue("Expected >= 513 seen entries", seenStore.size() >= 513)
 
-                // 2. Run primary + multi-source supplement + soft seen fallback while strictly blocking tag "爱情"
+                // 2. Fetch live pages & apply strict 7-day + disliked filtering
                 var accumulatedRaw = page1.items
-                var currentExcluded = seenStore.seenIdsSnapshot()
+                val currentExcluded = seenStore.seenIdsWithin()
                 var filtered = emptyList<DramaSummary>()
                 val existingIds = accumulatedRaw.mapTo(HashSet()) { it.seriesId }
 
@@ -1037,21 +1042,12 @@ class StabilityAndUxTest {
                     if (primaryNext != null) {
                         accumulatedRaw = accumulatedRaw + primaryNext.items.filter { existingIds.add(it.seriesId) }
                     }
-                    val sup = apiClient.fetchSupplementRecommendFeed("hot-drama")
-                    accumulatedRaw = accumulatedRaw + sup.items.filter { existingIds.add(it.seriesId) }
-
-                    val stepResult = applyFeedFilterAndSoftFallback(
-                        accumulatedRaw = accumulatedRaw,
-                        prevFilteredSize = 0,
-                        qualityFilter = "all",
-                        activeExcludedIds = currentExcluded,
-                        dislikedSeriesIds = emptySet(),
+                    filtered = HomeFeedPolicy.filterRecommendedItems(
+                        items = accumulatedRaw,
+                        excludedIds = currentExcluded,
                         dislikedTags = setOf("爱情"),
-                        recentSeenIds = seenStore.recentSeenIdsSnapshot(30),
-                        historyAndFavIds = emptySet()
+                        qualityFilter = "all"
                     )
-                    filtered = stepResult.filteredItems
-                    currentExcluded = stepResult.updatedExcludedIds
                     if (filtered.size >= 8) break
                 }
 
@@ -1061,15 +1057,15 @@ class StabilityAndUxTest {
                     filtered.any { "爱情" in (it.tags + it.categoryNames) }
                 )
 
-                // 3. Pick 3 live items whose seriesId is NOT in recent80, resolve & decrypt real CDN MP4s, persist warmStore
-                val recent80 = seenStore.recentSeenIdsSnapshot(80)
-                val warmCandidates = filtered.filter { it.seriesId !in recent80 }.take(3)
-                assertEquals("Need 3 warm candidates outside recent80", 3, warmCandidates.size)
+                // 3. Pick 2 live items whose seriesId is NOT in 7-day seen, resolve & decrypt real CDN MP4s, persist warmStore
+                val recent7d = seenStore.seenIdsWithin()
+                val warmCandidates = filtered.filter { it.seriesId !in recent7d }.take(2)
+                assertEquals("Need 2 warm candidates outside recent7d", 2, warmCandidates.size)
 
                 var decryptedCount = 0
                 for (cand in warmCandidates) {
                     val detail = apiClient.peekSeriesDetail(cand.seriesId)
-                        ?: apiClient.fetchSeriesDetail(cand.seriesId)
+                        ?: apiClient.fetchSeriesDetail(cand.seriesId, anonymous = true)
                     val vid = cand.initialVid.ifBlank { detail.episodes.first().vid }
                     val epIdx = detail.episodes.firstOrNull { it.vid == vid }?.index ?: cand.initialEpisodeIndex
                     val playInfo = apiClient.fetchEpisodePlayInfo(
@@ -1113,7 +1109,8 @@ class StabilityAndUxTest {
                             detail = detail,
                             vid = vid,
                             episodeIndex = epIdx,
-                            qualityKey = "720p"
+                            qualityKey = "720p",
+                            accountKey = "guest"
                         )
                     )
                 }
@@ -1122,13 +1119,13 @@ class StabilityAndUxTest {
                 seenStore.flush()
                 assertTrue("Expected real CENC-decrypted streams on live feed", decryptedCount >= 1)
 
-                // 4. Reload warm cache from disk & run startup prune against recentSeen(80)
+                // 4. Reload warm cache from disk & run startup prune against 7-day seen
                 val reloadedWarm = FeedWarmCacheStore(warmFile, persistOnWrite = false)
-                val remaining = reloadedWarm.prune(seenStore.recentSeenIdsSnapshot(80)) { entry ->
+                val remaining = reloadedWarm.pruneForAccount("guest", seenStore.seenIdsWithin()) { entry ->
                     File(mp4Dir, "${entry.vid}_${entry.qualityKey}.mp4").let { it.exists() && it.length() > 1024L }
                 }
-                assertEquals(3, remaining.size)
-                assertEquals(3, reloadedWarm.size())
+                assertEquals(2, remaining.size)
+                assertEquals(2, reloadedWarm.size())
                 println("LIVE_E2E_PASS filtered=${filtered.size} decrypted=$decryptedCount warmCount=${reloadedWarm.size()}")
             }
         } finally {

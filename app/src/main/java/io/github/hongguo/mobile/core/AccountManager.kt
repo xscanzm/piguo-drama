@@ -2,6 +2,7 @@
 package io.github.hongguo.mobile.core
 
 import android.webkit.CookieManager
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -10,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -66,6 +68,12 @@ class AccountManager(
     private val qrCookieMap = ConcurrentHashMap<String, String>()
     @Volatile
     private var smsCsrfToken: String = ""
+    @Volatile
+    private var smsXTtToken: String = ""
+    @Volatile
+    private var qrXTtToken: String = ""
+    @Volatile
+    private var initialSyncDeferred: CompletableDeferred<Boolean>? = null
     private val lastProgressUploadMs = ConcurrentHashMap<String, Long>()
 
     init {
@@ -232,7 +240,7 @@ class AccountManager(
                     client.newCall(req).execute().use { resp ->
                         absorbCookies(resp.headers("Set-Cookie"), smsCookieMap)
                         resp.header("x-tt-token")?.takeIf { it.isNotBlank() }?.let {
-                            smsCookieMap["x-tt-token"] = it
+                            smsXTtToken = it.trim()
                         }
                         val raw = resp.body?.string().orEmpty()
                         if (raw.isBlank()) {
@@ -270,6 +278,7 @@ class AccountManager(
                         val session = AuthSession(
                             cookieHeader = cookieHeader,
                             csrfToken = smsCsrfToken,
+                            xTtToken = smsXTtToken,
                             profile = profile,
                             deviceId = identity.deviceId,
                             iid = identity.iid,
@@ -278,8 +287,10 @@ class AccountManager(
                         localStore.saveAuthSession(session)
                         _sessionExpired.value = false
                         apiClient.registrar.pinIdentity(identity)
+                        apiClient.resetFeedStateForAccountChange()
                         smsCookieMap.clear()
-                        scope.launch { syncCloudLibrary() }
+                        smsXTtToken = ""
+                        launchInitialCloudSync()
                         return@withContext LoginResult.Success(profile)
                     }
                 } catch (e: Exception) {
@@ -290,7 +301,7 @@ class AccountManager(
         LoginResult.Error(lastErrorMsg)
     }
 
-    suspend fun completeWebLogin(rawCookies: String): LoginResult = withContext(Dispatchers.IO) {
+    suspend fun completeWebLogin(rawCookies: String, xTtToken: String = ""): LoginResult = withContext(Dispatchers.IO) {
         val jar = LinkedHashMap<String, String>()
         for (pair in rawCookies.split(';')) {
             val eq = pair.indexOf('=')
@@ -339,6 +350,7 @@ class AccountManager(
             val session = AuthSession(
                 cookieHeader = cookieHeader,
                 csrfToken = jar["passport_csrf_token"] ?: jar["passport_csrf_token_default"] ?: "",
+                xTtToken = xTtToken.trim(),
                 profile = profile,
                 deviceId = identity?.deviceId.orEmpty(),
                 iid = identity?.iid.orEmpty(),
@@ -347,7 +359,8 @@ class AccountManager(
             localStore.saveAuthSession(session)
             _sessionExpired.value = false
             if (identity != null) apiClient.registrar.pinIdentity(identity)
-            scope.launch { syncCloudLibrary() }
+            apiClient.resetFeedStateForAccountChange()
+            launchInitialCloudSync()
             LoginResult.Success(profile)
         } catch (e: Exception) {
             LoginResult.Error(e.message ?: "官网登录校验失败")
@@ -357,6 +370,7 @@ class AccountManager(
     suspend fun fetchQrLoginCode(): Result<QrCodeSession> = withContext(Dispatchers.IO) {
         runCatching {
             qrCookieMap.clear()
+            qrXTtToken = ""
             val url = "$WEB_BASE/passport/web/get_qrcode/?$QR_QUERY"
             val req = Request.Builder()
                 .url(url)
@@ -418,6 +432,7 @@ class AccountManager(
             val client = httpClient.newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
             val json = client.newCall(req).execute().use { resp ->
                 absorbCookies(resp.headers("Set-Cookie"), qrCookieMap)
+                resp.header("x-tt-token")?.takeIf { it.isNotBlank() }?.let { qrXTtToken = it.trim() }
                 if (!resp.isSuccessful) {
                     return@withContext QrPollResult.Error("扫码状态查询失败 (HTTP ${resp.code})")
                 }
@@ -440,7 +455,7 @@ class AccountManager(
                     ) {
                         followQrRedirects(redirectUrl)
                     }
-                    val loginRes = completeWebLogin(formatCookieHeader(qrCookieMap))
+                    val loginRes = completeWebLogin(formatCookieHeader(qrCookieMap), qrXTtToken)
                     QrPollResult.Confirmed(loginRes)
                 }
                 errCode != 0 -> {
@@ -475,6 +490,7 @@ class AccountManager(
                 .build()
             noRedirectClient.newCall(req).execute().use { resp ->
                 absorbCookies(resp.headers("Set-Cookie"), qrCookieMap)
+                resp.header("x-tt-token")?.takeIf { it.isNotBlank() }?.let { qrXTtToken = it.trim() }
                 val loc = resp.header("Location")?.trim().orEmpty()
                 if (resp.code in 300..399 && loc.isNotEmpty()) {
                     currentUrl = resp.request.url.resolve(loc)?.toString().orEmpty()
@@ -572,7 +588,8 @@ class AccountManager(
                         bodyBytes = bodyBytes,
                         identity = identity,
                         host = "api5-normal-sinfonlineb.fqnovel.com",
-                        cookieHeader = session.cookieHeader
+                        cookieHeader = session.cookieHeader,
+                        xTtToken = session.xTtToken.takeIf { it.isNotBlank() }
                     )
                     val req = Request.Builder().url(signed.url).apply {
                         signed.headers.forEach { (k, v) -> header(k, v) }
@@ -593,12 +610,30 @@ class AccountManager(
         _sessionExpired.value = false
         smsCookieMap.clear()
         qrCookieMap.clear()
+        smsXTtToken = ""
+        qrXTtToken = ""
+        initialSyncDeferred = null
+        apiClient.resetFeedStateForAccountChange()
         withContext(Dispatchers.Main) {
             runCatching {
                 CookieManager.getInstance().removeAllCookies(null)
                 CookieManager.getInstance().flush()
             }
         }
+    }
+
+    fun launchInitialCloudSync() {
+        val deferred = CompletableDeferred<Boolean>()
+        initialSyncDeferred = deferred
+        scope.launch {
+            val ok = runCatching { syncCloudLibrary() }.getOrDefault(false)
+            deferred.complete(ok)
+        }
+    }
+
+    suspend fun awaitPendingCloudSync(timeoutMs: Long = 2_000L): Boolean {
+        val deferred = initialSyncDeferred ?: return true
+        return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
     }
 
     suspend fun syncCloudLibrary(): Boolean = withContext(Dispatchers.IO) {
@@ -628,7 +663,8 @@ class AccountManager(
                     ),
                     identity = identity,
                     host = "api5-normal-sinfonlinea.fqnovel.com",
-                    cookieHeader = session.cookieHeader
+                    cookieHeader = session.cookieHeader,
+                    xTtToken = session.xTtToken.takeIf { it.isNotBlank() }
                 )
                 val req = Request.Builder().url(signed.url).apply {
                     signed.headers.forEach { (k, v) -> header(k, v) }
@@ -683,7 +719,8 @@ class AccountManager(
                     values = linkedMapOf("offset" to "0", "limit" to "50"),
                     identity = identity,
                     host = "api5-normal-sinfonlineb.fqnovel.com",
-                    cookieHeader = session.cookieHeader
+                    cookieHeader = session.cookieHeader,
+                    xTtToken = session.xTtToken.takeIf { it.isNotBlank() }
                 )
                 val req = Request.Builder().url(signed.url).apply {
                     signed.headers.forEach { (k, v) -> header(k, v) }
@@ -768,7 +805,8 @@ class AccountManager(
                     bodyBytes = body,
                     identity = identity,
                     host = "api5-normal-sinfonlineb.fqnovel.com",
-                    cookieHeader = session.cookieHeader
+                    cookieHeader = session.cookieHeader,
+                    xTtToken = session.xTtToken.takeIf { it.isNotBlank() }
                 )
                 val req = Request.Builder().url(signed.url).apply {
                     signed.headers.forEach { (k, v) -> header(k, v) }

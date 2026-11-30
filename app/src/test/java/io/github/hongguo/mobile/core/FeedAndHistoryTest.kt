@@ -133,43 +133,33 @@ class FeedAndHistoryTest {
     }
 
     @Test
-    fun recFilterListJsonMergesDeduplicatesCapsAndClears() {
-        val apiClient = HongguoApiClient(OkHttpClient())
-        val dislike1 = """{"series_id":"9001","tag":"dislike"}"""
-        val dislike2 = """{"series_id":"9002","tag":"dislike"}"""
-        val seenChannel = """{"series_id":"8001","tag":"channel"}"""
-        val seenPersisted1 = """{"series_id":"7001","tag":"persisted"}"""
-        val seenPersistedDuplicate = seenChannel
+    fun seenFeedStoreSevenDayWindowCountsAndFiltersAccurately() {
+        val dir = Files.createTempDirectory("seen_feed_7d_test").toFile()
+        try {
+            val file = dir.resolve("seen_feed.json")
+            val store = SeenFeedStore(file, maxEntries = 100)
+            val now = 1_700_000_000_000L
+            val dayMs = 24L * 60L * 60L * 1000L
 
-        apiClient.seedRecFilters(
-            seen = listOf("bad-json", seenPersisted1, seenPersistedDuplicate),
-            disliked = listOf(dislike1, dislike2)
-        )
-        apiClient.recordSeenRecFilter("hot-drama", seenChannel)
+            store.markSeen("s_old", nowMs = now - 8L * dayMs)
+            store.markSeen("s_edge", nowMs = now - 7L * dayMs)
+            store.markSeen("s_fresh1", nowMs = now - 2L * dayMs)
+            store.markSeen("s_fresh2", nowMs = now)
+            store.flush()
 
-        val jsonStr = apiClient.buildRecFilterListJson("hot-drama", maxItems = 30, maxRawChars = 3500)
-        val arr = JSONArray(jsonStr)
-        assertEquals(4, arr.length())
-        val seriesIds = (0 until arr.length()).map { arr.getJSONObject(it).getString("series_id") }
-        // Disliked first, then channel seen, then persisted seen without duplicates
-        assertEquals(setOf("9001", "9002", "8001", "7001"), seriesIds.toSet())
+            assertEquals(4, store.size())
+            assertEquals(setOf("s_edge", "s_fresh1", "s_fresh2"), store.seenIdsWithin(nowMs = now))
+            assertEquals(3, store.countWithin(nowMs = now))
 
-        // Test maxItems & maxRawChars bounds
-        val cappedCount = JSONArray(apiClient.buildRecFilterListJson("hot-drama", maxItems = 2, maxRawChars = 3500))
-        assertEquals(2, cappedCount.length())
+            val reloaded = SeenFeedStore(file, maxEntries = 100)
+            assertEquals(setOf("s_edge", "s_fresh1", "s_fresh2"), reloaded.seenIdsWithin(nowMs = now))
+            assertEquals(3, reloaded.countWithin(nowMs = now))
 
-        val cappedCharsStr = apiClient.buildRecFilterListJson("hot-drama", maxItems = 30, maxRawChars = 90)
-        assertTrue("Expected <= 90 chars, got ${cappedCharsStr.length}", cappedCharsStr.length <= 90)
-
-        // Test individual remove & clear operations
-        apiClient.removeDislikedRecFilter(dislike2)
-        apiClient.clearSeenRecFilters()
-        val onlyDislike1 = JSONArray(apiClient.buildRecFilterListJson("hot-drama"))
-        assertEquals(1, onlyDislike1.length())
-        assertEquals("9001", onlyDislike1.getJSONObject(0).getString("series_id"))
-
-        apiClient.clearDislikedRecFilters()
-        assertEquals("", apiClient.buildRecFilterListJson("hot-drama"))
+            reloaded.clear()
+            assertEquals(0, reloaded.countWithin(nowMs = now))
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test

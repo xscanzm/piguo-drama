@@ -771,7 +771,9 @@ object LegacySigner {
         identity: DeviceIdentity,
         host: String = "api5-normal-sinfonlineb.fqnovel.com",
         cookieHeader: String? = null,
-        csrfToken: String? = null
+        csrfToken: String? = null,
+        xTtToken: String? = null,
+        isLoggedIn: Boolean = !cookieHeader.isNullOrBlank()
     ): MetadataSignedRequest {
         val device = LinkedHashMap(BASE_DEVICE).apply {
             this["version_code"] = "73932"
@@ -812,7 +814,7 @@ object LegacySigner {
         headers["passport-sdk-version"] = "5051452"
         headers["x-ss-dp"] = "8662"
         headers["x-tt-store-region"] = "cn"
-        headers["x-tt-store-region-src"] = "did"
+        headers["x-tt-store-region-src"] = if (isLoggedIn) "uid" else "did"
         headers["x-ss-req-ticket"] = ticket.toString()
         headers["x-khronos"] = khronos.toString()
         headers["x-gorgon"] = xGorgon(query, bodyBytes, khronos, ByteHelpers.random.nextInt(65536))
@@ -827,6 +829,9 @@ object LegacySigner {
         if (!csrfToken.isNullOrBlank()) {
             headers["x-tt-passport-csrf-token"] = csrfToken
         }
+        if (!xTtToken.isNullOrBlank()) {
+            headers["x-tt-token"] = xTtToken
+        }
         if (bodyBytes != null) {
             headers["Content-Type"] = contentType
             headers["x-ss-stub"] = ByteHelpers.bytesToHex(ByteHelpers.md5(bodyBytes), uppercase = true)
@@ -840,7 +845,9 @@ object LegacySigner {
         searchId: String? = null,
         passback: String? = null,
         nextOffset: Int? = null,
-        identity: DeviceIdentity
+        identity: DeviceIdentity,
+        cookieHeader: String? = null,
+        isLoggedIn: Boolean = !cookieHeader.isNullOrBlank()
     ): MetadataSignedRequest {
         val device = LinkedHashMap(BASE_DEVICE).apply {
             this["version_code"] = "72232"
@@ -868,7 +875,7 @@ object LegacySigner {
             params["tab_type"] = "11"
             params["bookshelf_search_plan"] = "4"
             params["use_correct"] = "true"
-            params["user_is_login"] = "0"
+            params["user_is_login"] = if (isLoggedIn) "1" else "0"
             if (!searchId.isNullOrEmpty()) params["search_id"] = searchId
             if (!passback.isNullOrEmpty()) params["passback"] = passback
             params["offset"] = offset.toString()
@@ -898,6 +905,9 @@ object LegacySigner {
             "x-medusa" to buildMedusaLegacy(url, null, khronos, identity.deviceId, "7.2.2.32"),
             "x-tt-dt" to ""
         )
+        if (!cookieHeader.isNullOrBlank()) {
+            headers["Cookie"] = cookieHeader
+        }
         return MetadataSignedRequest(url, headers, null)
     }
 

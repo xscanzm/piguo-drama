@@ -80,11 +80,14 @@ import io.github.hongguo.mobile.core.DramaQualityReport
 import io.github.hongguo.mobile.core.DramaSummary
 import io.github.hongguo.mobile.core.FavoriteEntry
 import io.github.hongguo.mobile.core.HomeFeedEndedAction
+import io.github.hongguo.mobile.core.HomeFeedPolicy
+import io.github.hongguo.mobile.core.HongguoApiClient
 import io.github.hongguo.mobile.core.QualityPreference
 import io.github.hongguo.mobile.core.RelatedDramaBundle
 import io.github.hongguo.mobile.core.SeriesSeasonMatcher
 import io.github.hongguo.mobile.core.UserSettings
 import io.github.hongguo.mobile.core.WatchHistoryEntry
+import io.github.hongguo.mobile.core.WebFeedRateLimitException
 import io.github.hongguo.mobile.core.friendlyErrorMessage
 import io.github.hongguo.mobile.core.resolveHomeFeedEndedAction
 import io.github.hongguo.mobile.player.ActivePlaybackMeta
@@ -96,6 +99,7 @@ import io.github.hongguo.mobile.player.SleepTimerManager
 import io.github.hongguo.mobile.player.SleepTimerMode
 import io.github.hongguo.mobile.player.SleepTimerState
 import io.github.hongguo.mobile.player.computeFeedLowWaterMark
+import io.github.hongguo.mobile.player.shouldSoftRefreshFeedSession
 import io.github.hongguo.mobile.ui.components.CategoryTagChips
 import io.github.hongguo.mobile.ui.components.DarkHorseBadge
 import io.github.hongguo.mobile.ui.components.DramaDetailSheet
@@ -111,7 +115,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlin.math.roundToInt
 
 private data class FeedEpisodeState(
@@ -131,64 +139,147 @@ private data class InitialFeedBoot(
     val currentPageNum: Int,
     val hasMore: Boolean,
     val fromSession: Boolean,
-    val feedLoadedOnce: Boolean
+    val feedLoadedOnce: Boolean,
+    val needsSoftRefresh: Boolean = false
 )
 
-internal data class SoftFallbackResult(
+private data class FeedBatchResult(
+    val rawItems: List<DramaSummary>,
     val filteredItems: List<DramaSummary>,
-    val updatedExcludedIds: Set<String>
+    val lastPageNum: Int,
+    val hasMore: Boolean,
+    val exhausted: Boolean
 )
 
-internal fun applyFeedFilterAndSoftFallback(
-    accumulatedRaw: List<DramaSummary>,
-    prevFilteredSize: Int,
-    qualityFilter: String,
-    activeExcludedIds: Set<String>,
-    dislikedSeriesIds: Set<String>,
-    dislikedTags: Set<String>,
-    recentSeenIds: Set<String>,
-    historyAndFavIds: Set<String>
-): SoftFallbackResult {
-    fun filterWithExcluded(excluded: Set<String>): List<DramaSummary> {
-        return accumulatedRaw.filter { item ->
-            val allItemTags = item.tags + item.categoryNames
-            val notBlocked = item.seriesId !in dislikedSeriesIds &&
-                item.seriesId !in excluded &&
-                (dislikedTags.isEmpty() || allItemTags.none { it in dislikedTags })
-            val matchesQuality = when (qualityFilter) {
-                "no_c" -> item.quality == null || item.quality.isPending || item.quality.grade != "C"
-                "as_only" -> item.quality?.let { !it.isPending && (it.grade == "S" || it.grade == "A") } == true
-                else -> true
+private suspend fun enrichSummariesWithAnonymousDetails(
+    api: HongguoApiClient,
+    items: List<DramaSummary>,
+    maxConcurrency: Int = 4
+): List<DramaSummary> {
+    if (items.isEmpty()) return items
+    val sem = Semaphore(maxConcurrency.coerceIn(1, 6))
+    return coroutineScope {
+        items.map { item ->
+            async {
+                if (item.quality != null && item.initialVid.isNotBlank()) {
+                    return@async item
+                }
+                val peeked = api.peekSeriesDetail(item.seriesId)
+                if (peeked != null) {
+                    return@async HomeFeedPolicy.mergeDetailIntoSummary(item, peeked)
+                }
+                val fetched = sem.withPermit {
+                    runCatching { api.fetchSeriesDetail(item.seriesId, anonymous = true) }.getOrNull()
+                }
+                if (fetched != null) HomeFeedPolicy.mergeDetailIntoSummary(item, fetched) else item
             }
-            notBlocked && matchesQuality
+        }.awaitAll()
+    }
+}
+
+private suspend fun fetchFeedBatchStrict(
+    api: HongguoApiClient,
+    channelKey: String,
+    reset: Boolean,
+    replaceTailAfterCurrent: Boolean,
+    existingRaw: List<DramaSummary>,
+    existingFiltered: List<DramaSummary>,
+    currentPage: Int,
+    startApiPage: Int,
+    qualityFilter: String,
+    excludedIds: Set<String>,
+    dislikedTags: Set<String>,
+    onFirstChunkReady: ((raw: List<DramaSummary>, filtered: List<DramaSummary>) -> Unit)? = null
+): FeedBatchResult {
+    val keepCount = (currentPage + 1).coerceIn(0, existingFiltered.size)
+    val keptFiltered = when {
+        reset -> emptyList()
+        replaceTailAfterCurrent -> existingFiltered.take(keepCount)
+        else -> existingFiltered
+    }
+    val keptRaw = when {
+        reset -> emptyList()
+        replaceTailAfterCurrent -> keptFiltered
+        else -> existingRaw
+    }
+    val keptIds = keptFiltered.mapTo(HashSet()) { it.seriesId }
+    val effectiveExcluded = excludedIds + keptIds
+
+    var targetPage = if (reset || replaceTailAfterCurrent) 1 else startApiPage.coerceAtLeast(1)
+    val maxPagesToFetch = if (qualityFilter != "all") {
+        1 + HomeFeedPolicy.MAX_QUALITY_EXTRA_PAGES
+    } else {
+        1 + HomeFeedPolicy.MAX_QUALITY_EXTRA_PAGES
+    }
+
+    val freshRaw = ArrayList<DramaSummary>()
+    val freshFiltered = ArrayList<DramaSummary>()
+    val seenFreshIds = HashSet<String>()
+    var lastPageNum = targetPage
+    var localHasMore = true
+
+    for (attempt in 0 until maxPagesToFetch) {
+        if (attempt > 0) {
+            delay(350L)
         }
+        val res = api.fetchRecommendFeed(
+            channelKey = channelKey,
+            page = targetPage,
+            forceRefresh = (reset || replaceTailAfterCurrent) && attempt == 0
+        )
+        lastPageNum = res.page
+        localHasMore = res.hasMore
+
+        val uniqueBatch = res.items.filter { seenFreshIds.add(it.seriesId) }
+        val preparedBatch = if (qualityFilter != "all" && uniqueBatch.isNotEmpty()) {
+            enrichSummariesWithAnonymousDetails(api, uniqueBatch)
+        } else {
+            uniqueBatch
+        }
+        freshRaw.addAll(preparedBatch)
+
+        val matched = HomeFeedPolicy.filterRecommendedItems(
+            items = preparedBatch,
+            excludedIds = effectiveExcluded,
+            dislikedTags = dislikedTags,
+            qualityFilter = qualityFilter
+        )
+        freshFiltered.addAll(matched)
+
+        if (reset && attempt == 0 && freshFiltered.isNotEmpty()) {
+            onFirstChunkReady?.invoke(keptRaw + freshRaw, keptFiltered + freshFiltered)
+        }
+
+        val enoughMatched = if (qualityFilter != "all") {
+            freshFiltered.size >= 3
+        } else {
+            freshFiltered.isNotEmpty()
+        }
+        if (enoughMatched || !localHasMore) {
+            break
+        }
+        targetPage = res.page + 1
     }
 
-    val strictFiltered = filterWithExcluded(activeExcludedIds)
-    if ((strictFiltered.size - prevFilteredSize) >= 3 || accumulatedRaw.isEmpty()) {
-        return SoftFallbackResult(strictFiltered, activeExcludedIds)
+    val mergedRaw = if (replaceTailAfterCurrent) {
+        HomeFeedPolicy.mergeLiveFirstPageAfterWarmStart(keptRaw, currentPage, freshRaw)
+    } else {
+        val seenOut = keptRaw.mapTo(HashSet()) { it.seriesId }
+        keptRaw + freshRaw.filter { seenOut.add(it.seriesId) }
+    }
+    val mergedFiltered = if (replaceTailAfterCurrent) {
+        HomeFeedPolicy.mergeLiveFirstPageAfterWarmStart(keptFiltered, currentPage, freshFiltered)
+    } else {
+        val seenOut = keptFiltered.mapTo(HashSet()) { it.seriesId }
+        keptFiltered + freshFiltered.filter { seenOut.add(it.seriesId) }
     }
 
-    val alreadyDisplayedIds = strictFiltered.mapTo(HashSet()) { it.seriesId }
-    val keepRecentExcluded = buildSet {
-        addAll(historyAndFavIds)
-        addAll(recentSeenIds)
-    }
-    var softExtra = filterWithExcluded(keepRecentExcluded)
-        .filter { it.seriesId !in alreadyDisplayedIds }
-    if ((strictFiltered.size - prevFilteredSize) + softExtra.size < 3) {
-        softExtra = filterWithExcluded(historyAndFavIds)
-            .filter { it.seriesId !in alreadyDisplayedIds }
-    }
-    if (softExtra.isEmpty()) {
-        return SoftFallbackResult(strictFiltered, activeExcludedIds)
-    }
-    val needed = (prevFilteredSize + 6 - strictFiltered.size).coerceAtLeast(3)
-    val admitted = softExtra.take(needed)
-    val admittedIds = admitted.mapTo(HashSet()) { it.seriesId }
-    return SoftFallbackResult(
-        filteredItems = strictFiltered + admitted,
-        updatedExcludedIds = activeExcludedIds - admittedIds
+    return FeedBatchResult(
+        rawItems = mergedRaw,
+        filteredItems = mergedFiltered,
+        lastPageNum = lastPageNum,
+        hasMore = localHasMore,
+        exhausted = !localHasMore && freshFiltered.isEmpty()
     )
 }
 
@@ -230,6 +321,7 @@ fun HomeFeedScreen(
     val favorites by container.localStore.favorites.collectAsState()
     val history by container.localStore.history.collectAsState()
     val authSession by container.localStore.authSession.collectAsState()
+    val sessionExpired by container.accountManager.sessionExpired.collectAsState()
     val feedPrefs by container.localStore.feedPreferences.collectAsState()
     val inPip by container.isInPipMode.collectAsState()
     val networkStatus by container.networkMonitor.status.collectAsState()
@@ -280,7 +372,6 @@ fun HomeFeedScreen(
     var feedGeneration by remember { mutableIntStateOf(0) }
     var feedConsecutiveFailures by remember { mutableIntStateOf(0) }
     var feedNextRetryAtMs by remember { mutableLongStateOf(0L) }
-    var feedSessionCycle by remember { mutableIntStateOf(0) }
     var feedExhausted by remember { mutableStateOf(false) }
     var sessionExcludedIds by remember { mutableStateOf(initialBootState.excludedIds) }
     var handledInitialBoot by remember { mutableStateOf(false) }
@@ -376,25 +467,17 @@ fun HomeFeedScreen(
         qualityFilter: String,
         excludedIds: Set<String> = sessionExcludedIds
     ): List<DramaSummary> {
-        val blockedIds = feedPrefs.dislikedSeriesIds.toHashSet()
-        val blockedTags = feedPrefs.dislikedTags.toHashSet()
-        return list.filter { item ->
-            val allItemTags = item.tags + item.categoryNames
-            val notBlocked = item.seriesId !in blockedIds &&
-                item.seriesId !in excludedIds &&
-                (blockedTags.isEmpty() || allItemTags.none { it in blockedTags })
-            val matchesQuality = when (qualityFilter) {
-                "no_c" -> item.quality == null || item.quality.isPending || item.quality.grade != "C"
-                "as_only" -> item.quality?.let { !it.isPending && (it.grade == "S" || it.grade == "A") } == true
-                else -> true
-            }
-            notBlocked && matchesQuality
-        }
+        return HomeFeedPolicy.filterRecommendedItems(
+            items = list,
+            excludedIds = excludedIds + feedPrefs.dislikedSeriesIds,
+            dislikedTags = feedPrefs.dislikedTags.toHashSet(),
+            qualityFilter = qualityFilter
+        )
     }
 
     fun loadFeed(
         reset: Boolean,
-        appendFreshFirstPage: Boolean = false,
+        replaceTailAfterCurrent: Boolean = false,
         scrollToTopAfter: Boolean = false
     ) {
         feedLoadJob?.cancel()
@@ -404,142 +487,105 @@ fun HomeFeedScreen(
             feedGeneration++
             feedConsecutiveFailures = 0
             feedNextRetryAtMs = 0L
-            feedSessionCycle = 0
             feedExhausted = false
         }
         feedLoadJob = scope.launch {
             feedLoading = true
             feedError = null
             try {
-                var activeExcluded = if (reset) {
-                    val snapshot = buildSet {
-                        addAll(container.localStore.seenSeriesIdsSnapshot())
-                        for (h in container.localStore.history.value) add(h.seriesId)
-                        for (f in container.localStore.favorites.value) add(f.seriesId)
-                    }
+                val activeExcluded = if (reset) {
+                    val snapshot = HomeFeedPolicy.buildFeedExclusionSet(
+                        dislikedSeriesIds = feedPrefs.dislikedSeriesIds,
+                        favoriteIds = container.localStore.favorites.value.map { it.seriesId },
+                        historyIds = container.localStore.history.value.map { it.seriesId },
+                        recentSeenIds = container.localStore.recentSeenSeriesIdsWithinDays(HomeFeedPolicy.RECENT_SEEN_WINDOW_DAYS)
+                    )
                     sessionExcludedIds = snapshot
                     preloadedNextEpisodeSeries.clear()
                     snapshot
                 } else {
                     sessionExcludedIds
                 }
-                var targetPage = if (reset || appendFreshFirstPage) 1 else currentPageNum + 1
-                var accumulatedRaw = if (reset) emptyList() else rawFeedItems
-                var localHasMore = true
-                var localCycle = if (reset) 0 else feedSessionCycle
-                var nextCycleForceRefresh = false
-                var filteredNow = emptyList<DramaSummary>()
+
                 val prevFilteredSize = if (reset) 0 else feedItems.size
-                val maxFetches = if (reset) 8 else 6
-                val targetSize = when {
-                    reset -> 10
-                    appendFreshFirstPage -> feedItems.size + 8
-                    else -> feedItems.size + 8
-                }
-                for (attempt in 0 until maxFetches) {
-                    val res = container.apiClient.fetchRecommendFeed(
-                        cat.key,
-                        targetPage,
-                        forceRefresh = ((reset || appendFreshFirstPage) && attempt == 0) || nextCycleForceRefresh
-                    )
-                    nextCycleForceRefresh = false
-                    val existingIds = accumulatedRaw.mapTo(HashSet()) { it.seriesId }
-                    accumulatedRaw = accumulatedRaw + res.items.filter { existingIds.add(it.seriesId) }
-                    currentPageNum = res.page
-                    localHasMore = res.hasMore
-                    val prevFilteredCount = filteredNow.size
-                    filteredNow = filterFeed(accumulatedRaw, settings.feedQualityFilter, activeExcluded)
-                    if (reset && feedItems.isEmpty() && filteredNow.isNotEmpty() && mySeq == feedLoadSeq) {
-                        rawFeedItems = accumulatedRaw
-                        feedItems = filteredNow
-                        feedLoadedOnce = true
-                        feedError = null
-                    }
-                    val deltaFiltered = filteredNow.size - prevFilteredCount
-                    if (deltaFiltered <= 1 && filteredNow.size < targetSize) {
-                        val supRes = runCatching { container.apiClient.fetchSupplementRecommendFeed(cat.key) }.getOrNull()
-                        if (supRes != null && supRes.items.isNotEmpty()) {
-                            val supNew = supRes.items.filter { existingIds.add(it.seriesId) }
-                            if (supNew.isNotEmpty()) {
-                                accumulatedRaw = accumulatedRaw + supNew
-                                filteredNow = filterFeed(accumulatedRaw, settings.feedQualityFilter, activeExcluded)
-                                if (reset && feedItems.isEmpty() && filteredNow.isNotEmpty() && mySeq == feedLoadSeq) {
-                                    rawFeedItems = accumulatedRaw
-                                    feedItems = filteredNow
-                                    feedLoadedOnce = true
-                                    feedError = null
-                                }
-                            }
+                val currentPageSnap = pagerState.currentPage.coerceIn(0, (feedItems.size - 1).coerceAtLeast(0))
+                val batch = fetchFeedBatchStrict(
+                    api = container.apiClient,
+                    channelKey = cat.key,
+                    reset = reset,
+                    replaceTailAfterCurrent = replaceTailAfterCurrent,
+                    existingRaw = rawFeedItems,
+                    existingFiltered = feedItems,
+                    currentPage = currentPageSnap,
+                    startApiPage = currentPageNum + 1,
+                    qualityFilter = settings.feedQualityFilter,
+                    excludedIds = activeExcluded,
+                    dislikedTags = feedPrefs.dislikedTags.toHashSet(),
+                    onFirstChunkReady = { firstRaw, firstFiltered ->
+                        if (mySeq == feedLoadSeq && reset && feedItems.isEmpty() && firstFiltered.isNotEmpty()) {
+                            rawFeedItems = firstRaw
+                            feedItems = firstFiltered
+                            feedLoadedOnce = true
+                            feedError = null
                         }
                     }
-                    if (filteredNow.size >= targetSize) {
-                        break
-                    }
-                    if (!localHasMore) {
-                        if (localCycle < 3) {
-                            localCycle++
-                            targetPage = 1
-                            nextCycleForceRefresh = true
-                            localHasMore = true
-                            continue
-                        }
-                        break
-                    }
-                    targetPage = res.page + 1
-                }
+                )
                 if (mySeq != feedLoadSeq) return@launch
-                if ((filteredNow.size - prevFilteredSize) < 3 && accumulatedRaw.isNotEmpty()) {
-                    val histAndFav = buildSet {
-                        for (h in container.localStore.history.value) add(h.seriesId)
-                        for (f in container.localStore.favorites.value) add(f.seriesId)
-                    }
-                    val softResult = applyFeedFilterAndSoftFallback(
-                        accumulatedRaw = accumulatedRaw,
-                        prevFilteredSize = prevFilteredSize,
-                        qualityFilter = settings.feedQualityFilter,
-                        activeExcludedIds = activeExcluded,
-                        dislikedSeriesIds = feedPrefs.dislikedSeriesIds.toHashSet(),
-                        dislikedTags = feedPrefs.dislikedTags.toHashSet(),
-                        recentSeenIds = container.localStore.recentSeenSeriesIdsSnapshot(30),
-                        historyAndFavIds = histAndFav
-                    )
-                    filteredNow = softResult.filteredItems
-                    activeExcluded = softResult.updatedExcludedIds
-                    sessionExcludedIds = softResult.updatedExcludedIds
-                }
-                feedSessionCycle = localCycle
-                val addedCount = filteredNow.size - prevFilteredSize
-                if (!reset && addedCount <= 0) {
-                    if (!localHasMore && localCycle >= 3) {
+
+                currentPageNum = batch.lastPageNum
+                val addedCount = batch.filteredItems.size - prevFilteredSize
+                if (!reset && !replaceTailAfterCurrent && addedCount <= 0) {
+                    if (!batch.hasMore) {
                         feedExhausted = true
                         hasMore = false
                     } else {
                         feedConsecutiveFailures++
                         feedNextRetryAtMs = System.currentTimeMillis() + computeFeedRetryBackoffMs(feedConsecutiveFailures)
-                        hasMore = localHasMore
+                        hasMore = batch.hasMore
                     }
                 } else {
                     feedConsecutiveFailures = 0
                     feedNextRetryAtMs = 0L
                     feedError = null
-                    feedExhausted = !localHasMore && localCycle >= 3
-                    hasMore = localHasMore || localCycle < 3
+                    feedExhausted = batch.exhausted
+                    hasMore = batch.hasMore
                 }
-                if (filteredNow.isNotEmpty() || reset) {
+                if (batch.filteredItems.isNotEmpty() || reset) {
                     feedLoadedOnce = true
                 }
-                rawFeedItems = accumulatedRaw
-                feedItems = filteredNow
-                if (scrollToTopAfter && filteredNow.isNotEmpty()) {
+                rawFeedItems = batch.rawItems
+                feedItems = batch.filteredItems
+                if (scrollToTopAfter && batch.filteredItems.isNotEmpty()) {
                     pagerState.scrollToPage(0)
+                }
+
+                if (settings.feedQualityFilter == "all") {
+                    val toEnrich = batch.filteredItems.filter { it.quality == null }.take(3)
+                    if (toEnrich.isNotEmpty()) {
+                        launch {
+                            val enriched = enrichSummariesWithAnonymousDetails(container.apiClient, toEnrich)
+                            if (mySeq != feedLoadSeq) return@launch
+                            val byId = enriched.associateBy { it.seriesId }
+                            rawFeedItems = rawFeedItems.map { byId[it.seriesId] ?: it }
+                            feedItems = feedItems.map { byId[it.seriesId] ?: it }
+                        }
+                    }
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (rateLimit: WebFeedRateLimitException) {
+                if (mySeq == feedLoadSeq) {
+                    feedConsecutiveFailures++
+                    feedNextRetryAtMs = System.currentTimeMillis() + rateLimit.retryAfterSec * 1000L
+                    if (!replaceTailAfterCurrent || feedItems.isEmpty()) {
+                        feedError = rateLimit.message ?: "推荐请求过于频繁，请稍后重试"
+                    }
+                }
             } catch (e: Exception) {
                 if (mySeq == feedLoadSeq) {
                     feedConsecutiveFailures++
                     feedNextRetryAtMs = System.currentTimeMillis() + computeFeedRetryBackoffMs(feedConsecutiveFailures)
-                    if (!appendFreshFirstPage || feedItems.isEmpty()) {
+                    if (!replaceTailAfterCurrent || feedItems.isEmpty()) {
                         feedError = friendlyErrorMessage(e, "推荐流加载失败，请稍后重试")
                     }
                 }
@@ -558,11 +604,11 @@ fun HomeFeedScreen(
             container.feedSessionStore.selectedChannelIdx = selectedChannelIdx
             container.feedSessionStore.lastAuthUserId = currentAuthUserId
             if (initialBootState.fromSession && feedItems.isNotEmpty()) {
-                if (!initialBootState.feedLoadedOnce) {
-                    loadFeed(reset = false, appendFreshFirstPage = true)
+                if (initialBootState.needsSoftRefresh || !initialBootState.feedLoadedOnce) {
+                    loadFeed(reset = false, replaceTailAfterCurrent = true)
                 }
             } else if (selectedChannelIdx == 0 && feedItems.isNotEmpty()) {
-                loadFeed(reset = false, appendFreshFirstPage = true)
+                loadFeed(reset = false, replaceTailAfterCurrent = true)
             } else {
                 loadFeed(reset = true)
             }
@@ -573,6 +619,9 @@ fun HomeFeedScreen(
             feedItems = emptyList()
             episodeStates.clear()
             feedLoadedOnce = false
+            if (currentAuthUserId != null) {
+                container.accountManager.awaitPendingCloudSync(timeoutMs = 2_000L)
+            }
             loadFeed(reset = true)
         } else {
             container.feedSessionStore.selectedChannelIdx = selectedChannelIdx
@@ -587,11 +636,7 @@ fun HomeFeedScreen(
                 val allowCurrentWatched = idx == cached.currentPage
                 val allTags = item.tags + item.categoryNames
                 val tagOk = blockedTags.isEmpty() || allTags.none { it in blockedTags }
-                val qualityOk = when (settings.feedQualityFilter) {
-                    "no_c" -> item.quality == null || item.quality.isPending || item.quality.grade != "C"
-                    "as_only" -> item.quality?.let { !it.isPending && (it.grade == "S" || it.grade == "A") } == true
-                    else -> true
-                }
+                val qualityOk = HomeFeedPolicy.matchesQualityFilter(item.quality, settings.feedQualityFilter)
                 item.seriesId !in blockedIds &&
                     (allowCurrentWatched || item.seriesId !in histAndFav) &&
                     tagOk &&
@@ -627,10 +672,12 @@ fun HomeFeedScreen(
                 val baseExcluded = if (cached.sessionExcludedIds.isNotEmpty()) {
                     cached.sessionExcludedIds
                 } else {
-                    buildSet {
-                        addAll(container.localStore.seenSeriesIdsSnapshot())
-                        addAll(histAndFav)
-                    }
+                    HomeFeedPolicy.buildFeedExclusionSet(
+                        dislikedSeriesIds = blockedIds,
+                        favoriteIds = favorites.map { it.seriesId },
+                        historyIds = history.map { it.seriesId },
+                        recentSeenIds = container.localStore.recentSeenSeriesIdsWithinDays(HomeFeedPolicy.RECENT_SEEN_WINDOW_DAYS)
+                    )
                 }
                 sessionExcludedIds = baseExcluded - restoredIds
                 rawFeedItems = cached.feedItems
@@ -639,8 +686,8 @@ fun HomeFeedScreen(
                 hasMore = cached.hasMoreFeed
                 feedLoadedOnce = cached.feedLoadedOnce
                 pagerState.scrollToPage(cached.currentPage.coerceIn(0, restoredFiltered.lastIndex))
-                if (!cached.feedLoadedOnce) {
-                    loadFeed(reset = false, appendFreshFirstPage = true)
+                if (shouldSoftRefreshFeedSession(cached) || !cached.feedLoadedOnce) {
+                    loadFeed(reset = false, replaceTailAfterCurrent = true)
                 }
             } else {
                 rawFeedItems = emptyList()
@@ -780,7 +827,7 @@ fun HomeFeedScreen(
         val channelKey = channels[selectedChannelIdx].first.key
         delay(1500L)
         container.localStore.markFeedSeen(cur.seriesId, cur.recFilterInfo)
-        container.apiClient.recordSeenRecFilter(channelKey, cur.recFilterInfo)
+        container.apiClient.recordFeedExposure(channelKey, cur.feedEntryId, cur.seriesId)
     }
 
     val curPageSeriesId = feedItems.getOrNull(pagerState.currentPage)?.seriesId
@@ -898,7 +945,7 @@ fun HomeFeedScreen(
                 if (cachedDetail == null) {
                     scope.launch {
                         runCatching {
-                            val d = container.apiClient.fetchSeriesDetail(curItem.seriesId)
+                            val d = container.apiClient.fetchSeriesDetail(curItem.seriesId, anonymous = true)
                             val epIdx = d.episodes.firstOrNull { it.vid == knownVid }?.index
                                 ?: curItem.initialEpisodeIndex.coerceIn(1, d.episodes.size.coerceAtLeast(1))
                             episodeStates[curItem.seriesId]?.let { cur ->
@@ -916,7 +963,7 @@ fun HomeFeedScreen(
                         // Fast path: resolve knownVid directly while loading full detail in background
                         scope.launch {
                             runCatching {
-                                val d = container.apiClient.fetchSeriesDetail(curItem.seriesId)
+                                val d = container.apiClient.fetchSeriesDetail(curItem.seriesId, anonymous = true)
                                 val resolvedEpIdx = d.episodes.firstOrNull { it.vid == knownVid }?.index
                                     ?: curItem.initialEpisodeIndex.coerceIn(1, d.episodes.size.coerceAtLeast(1))
                                 episodeStates[curItem.seriesId]?.let { cur ->
@@ -944,7 +991,7 @@ fun HomeFeedScreen(
                             error = null
                         )
                     } else {
-                        val detail = cachedDetail ?: container.apiClient.fetchSeriesDetail(curItem.seriesId)
+                        val detail = cachedDetail ?: container.apiClient.fetchSeriesDetail(curItem.seriesId, anonymous = true)
                         val epIdx = (
                             lastHist?.lastEpisodeIndex
                                 ?: detail.episodes.firstOrNull { it.vid == curItem.initialVid }?.index
@@ -1014,7 +1061,7 @@ fun HomeFeedScreen(
         } else if (nextHist != null && settings.preloadNextEpisode) {
             scope.launch {
                 runCatching {
-                    val d = nextDetail ?: container.apiClient.fetchSeriesDetail(nextItem.seriesId)
+                    val d = nextDetail ?: container.apiClient.fetchSeriesDetail(nextItem.seriesId, anonymous = true)
                     val idx = nextHist.lastEpisodeIndex.coerceIn(1, d.episodes.size)
                     container.mediaCache.preloadInBackground(
                         vids = listOf(d.episodes[idx - 1].vid),
@@ -1054,7 +1101,7 @@ fun HomeFeedScreen(
 
         val detailDeferred = if (overlay.showDetailSheetFor != null && existingDetail == null) {
             overlay.detailSheetDetailLoading = true
-            async { runCatching { container.apiClient.fetchSeriesDetail(target.seriesId) }.getOrNull() }
+            async { runCatching { container.apiClient.fetchSeriesDetail(target.seriesId, anonymous = true) }.getOrNull() }
         } else {
             overlay.detailSheetDetailLoading = false
             null
@@ -1121,13 +1168,30 @@ fun HomeFeedScreen(
                     }
                 } else {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
-                        Text(feedError ?: "暂无推荐短剧", color = Color.White, fontSize = 15.sp)
+                        val isQualityEmpty = settings.feedQualityFilter != "all" && feedError == null
+                        Text(
+                            text = if (isQualityEmpty) "当前筛选下暂未匹配到更多新剧" else (feedError ?: "暂无更多推荐短剧"),
+                            color = Color.White,
+                            fontSize = 15.sp
+                        )
                         Spacer(Modifier.height(12.dp))
-                        Button(
-                            onClick = { loadFeed(reset = true) },
-                            colors = ButtonDefaults.buttonColors(containerColor = CoralRed)
-                        ) {
-                            Text("点击重试")
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                onClick = { loadFeed(reset = true) },
+                                colors = ButtonDefaults.buttonColors(containerColor = CoralRed)
+                            ) {
+                                Text("换一批")
+                            }
+                            if (isQualityEmpty) {
+                                Button(
+                                    onClick = {
+                                        container.localStore.updateSettings { it.copy(feedQualityFilter = "all") }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.16f))
+                                ) {
+                                    Text("切回全部", color = Color.White)
+                                }
+                            }
                         }
                     }
                 }
@@ -1226,6 +1290,13 @@ fun HomeFeedScreen(
                         onProgressUpdate = { pos, dur ->
                             if (overlay.qualityResumeBySeries?.first == drama.seriesId) {
                                 overlay.qualityResumeBySeries = null
+                            }
+                            val prevPos = livePositions[drama.seriesId]
+                            if (isPageActive && prevPos != null && pos > prevPos && (pos - prevPos) <= 5_000L) {
+                                container.apiClient.consumptionTracker.recordPlaybackDelta(
+                                    seriesId = drama.seriesId,
+                                    deltaMs = pos - prevPos
+                                )
                             }
                             livePositions[drama.seriesId] = pos
                             if (settings.preloadNextEpisode && dur > 0L && pos * 2L >= dur) {
@@ -1349,8 +1420,9 @@ fun HomeFeedScreen(
                                 label = "不看",
                                 onClick = {
                                     val removedIdx = feedItems.indexOfFirst { it.seriesId == drama.seriesId }.coerceAtLeast(0)
+                                    val channelKey = channels[selectedChannelIdx].first.key
                                     container.localStore.dislikeSeries(drama.seriesId, drama.recFilterInfo)
-                                    scope.launch { container.apiClient.submitFeedDislike(drama) }
+                                    scope.launch { container.apiClient.submitFeedDislike(drama, channelKey = channelKey) }
                                     episodeStates.remove(drama.seriesId)
                                     rawFeedItems = rawFeedItems.filter { it.seriesId != drama.seriesId }
                                     val nextList = feedItems.filter { it.seriesId != drama.seriesId }
@@ -1609,12 +1681,13 @@ fun HomeFeedScreen(
         HomeFeedStatusBanners(
             overlay = overlay,
             inPip = inPip,
+            sessionExpired = sessionExpired,
             tailBannerVisible = tailBannerVisible,
             feedLoading = feedLoading,
             feedExhausted = feedExhausted,
+            feedError = feedError,
             onUndoDislike = { origIdx, removed ->
                 container.localStore.undislikeSeries(removed.seriesId, removed.recFilterInfo)
-                container.apiClient.removeDislikedRecFilter(removed.recFilterInfo)
                 if (rawFeedItems.none { it.seriesId == removed.seriesId }) {
                     val rMutable = rawFeedItems.toMutableList()
                     rMutable.add(origIdx.coerceIn(0, rMutable.size), removed)
@@ -1702,10 +1775,12 @@ private fun buildInitialFeedBoot(
         for (h in container.localStore.history.value) add(h.seriesId)
         for (f in container.localStore.favorites.value) add(f.seriesId)
     }
-    val excluded = buildSet {
-        addAll(container.localStore.seenSeriesIdsSnapshot())
-        addAll(histAndFavIds)
-    }
+    val excluded = HomeFeedPolicy.buildFeedExclusionSet(
+        dislikedSeriesIds = blockedIds,
+        favoriteIds = container.localStore.favorites.value.map { it.seriesId },
+        historyIds = container.localStore.history.value.map { it.seriesId },
+        recentSeenIds = container.localStore.recentSeenSeriesIdsWithinDays(HomeFeedPolicy.RECENT_SEEN_WINDOW_DAYS)
+    )
     if (container.feedSessionStore.sessionFor(selectedChannelIdx) != null &&
         container.feedSessionStore.lastAuthUserId != currentAuthUserId
     ) {
@@ -1718,11 +1793,7 @@ private fun buildInitialFeedBoot(
         if (checkHistFav && summary.seriesId in histAndFavIds) return false
         val allTags = summary.tags + summary.categoryNames
         val tagOk = blockedTags.isEmpty() || allTags.none { it in blockedTags }
-        val qualityOk = when (curSettings.feedQualityFilter) {
-            "no_c" -> summary.quality == null || summary.quality.isPending || summary.quality.grade != "C"
-            "as_only" -> summary.quality?.let { !it.isPending && (it.grade == "S" || it.grade == "A") } == true
-            else -> true
-        }
+        val qualityOk = HomeFeedPolicy.matchesQualityFilter(summary.quality, curSettings.feedQualityFilter)
         return tagOk && qualityOk
     }
 
@@ -1764,20 +1835,19 @@ private fun buildInitialFeedBoot(
             currentPageNum = cachedSession.currentFeedApiPage,
             hasMore = cachedSession.hasMoreFeed,
             fromSession = true,
-            feedLoadedOnce = cachedSession.feedLoadedOnce
+            feedLoadedOnce = cachedSession.feedLoadedOnce,
+            needsSoftRefresh = shouldSoftRefreshFeedSession(cachedSession)
         )
     }
 
-    val warmPruneExcluded = buildSet {
-        addAll(container.localStore.recentSeenSeriesIdsSnapshot(80))
-        addAll(histAndFavIds)
-        addAll(blockedIds)
-    }
-    val warmEntries = container.localStore.pruneWarmFeedEntries(warmPruneExcluded) { entry ->
+    val warmEntries = container.localStore.pruneWarmFeedEntriesForAccount(
+        accountKey = container.localStore.activeAccountKey(),
+        excludedIds = excluded
+    ) { entry ->
         container.mediaCache.hasLocalFile(entry.vid, entry.qualityKey)
     }.filter { entry ->
         passesUserFilters(entry.summary, checkHistFav = true)
-    }
+    }.take(HomeFeedPolicy.MAX_WARM_START_ITEMS)
     val warmStates = LinkedHashMap<String, FeedEpisodeState>()
     for (entry in warmEntries) {
         entry.detail?.let { container.apiClient.warmDetailCache(it) }
@@ -2035,14 +2105,40 @@ private fun HomeFeedTopBar(
 private fun BoxScope.HomeFeedStatusBanners(
     overlay: HomeFeedOverlayState,
     inPip: Boolean,
+    sessionExpired: Boolean,
     tailBannerVisible: Boolean,
     feedLoading: Boolean,
     feedExhausted: Boolean,
+    feedError: String?,
     onUndoDislike: (Int, DramaSummary) -> Unit,
     onDislikeTag: (String) -> Unit,
     onTailBannerClick: () -> Unit
 ) {
     val dislikedPair = overlay.lastDisliked
+    AnimatedVisibility(
+        visible = sessionExpired && !tailBannerVisible && !overlay.isFullscreen && !overlay.cleanMode && !inPip && dislikedPair == null,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .statusBarsPadding()
+            .padding(top = 58.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color.Black.copy(alpha = 0.78f))
+                .padding(horizontal = 14.dp, vertical = 7.dp)
+        ) {
+            Text(
+                text = "红果登录已过期，当前为游客推荐 · 请到「我的」重新登录",
+                color = Color(0xFFFFD580),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+    }
+
     AnimatedVisibility(
         visible = dislikedPair != null && !overlay.isFullscreen && !overlay.cleanMode && !inPip,
         enter = fadeIn(),
@@ -2118,7 +2214,7 @@ private fun BoxScope.HomeFeedStatusBanners(
                 )
             } else {
                 Text(
-                    text = "更多推荐加载失败 · 点击重试",
+                    text = feedError ?: "更多推荐加载失败 · 点击重试",
                     color = Color(0xFFFFB4AB),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold

@@ -577,6 +577,7 @@ fun DramaSeriesPlayerScreen(
                             }
                         } else if (page + 1 >= loadedDetail.episodes.size && isActive) {
                             container.localStore.clearResumePlayback()
+                            container.feedSessionStore.markTailSoftRefreshForAll()
                             if (!isBackgroundOrPip) {
                                 if (relatedBundle == null && !relatedLoading) {
                                     relatedReloadTick++
@@ -588,6 +589,13 @@ fun DramaSeriesPlayerScreen(
                     onProgressUpdate = { pos, dur ->
                         if (ep.index == initialEpisodeIndex) usedInitialPos = true
                         if (qualityResumePos?.first == page) qualityResumePos = null
+                        val prevPos = livePositions[ep.index]
+                        if (isActive && prevPos != null && pos > prevPos && (pos - prevPos) <= 5_000L) {
+                            container.apiClient.consumptionTracker.recordPlaybackDelta(
+                                seriesId = loadedDetail.seriesId,
+                                deltaMs = pos - prevPos
+                            )
+                        }
                         livePositions[ep.index] = pos
                         if (isActive) {
                             if (ep.index < 2 || isSeriesCompleted(ep.index, loadedDetail.episodes.size, pos, dur)) {

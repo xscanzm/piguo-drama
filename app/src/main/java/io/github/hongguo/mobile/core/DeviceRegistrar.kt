@@ -109,6 +109,13 @@ class DeviceRegistrar(
         return registerInternal()
     }
 
+    /**
+     * Registers an ephemeral anonymous device identity without mutating cachedIdentity or disk.
+     */
+    fun registerTemporary(): DeviceIdentity {
+        return registerInternal()
+    }
+
     private fun registerInternal(): DeviceIdentity {
         val now = System.currentTimeMillis()
         val cdid = UUID.randomUUID().toString()

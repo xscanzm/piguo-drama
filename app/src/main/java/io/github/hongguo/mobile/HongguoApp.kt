@@ -37,8 +37,11 @@ class AppContainer(app: Application) {
     val apiClient = HongguoApiClient(
         httpClient = httpClient,
         ratingCacheFile = File(app.filesDir, "hongguo_store/official_ratings.json"),
-        deviceIdentityFile = File(app.filesDir, "hongguo_store/device_identity.json")
-    ) { localStore.authSession.value }
+        deviceIdentityFile = File(app.filesDir, "hongguo_store/device_identity.json"),
+        authSessionProvider = { localStore.authSession.value },
+        guestWebCookiesLoader = { localStore.loadWebGuestCookies() },
+        guestWebCookiesSaver = { cookies -> localStore.saveWebGuestCookies(cookies) }
+    )
     val accountManager = AccountManager(httpClient, localStore, apiClient)
     val mediaCache = MediaCacheManager(
         context = app,
@@ -55,10 +58,6 @@ class AppContainer(app: Application) {
     val isInPipMode = MutableStateFlow(false)
 
     init {
-        apiClient.seedRecFilters(
-            seen = localStore.recentSeenRecFilters(30),
-            disliked = localStore.feedPreferences.value.dislikedRecFilters
-        )
         accountManager.verifySessionHealthAsync()
     }
 }

@@ -95,6 +95,25 @@ class SeenFeedStore(
         entries.keys.toHashSet()
     }
 
+    fun seenIdsWithin(
+        windowMs: Long = RECENT_SEEN_WINDOW_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ): Set<String> = synchronized(lock) {
+        val cutoff = nowMs - windowMs.coerceAtLeast(0L)
+        entries.values.asSequence()
+            .filter { it.seenAt >= cutoff }
+            .map { it.seriesId }
+            .toHashSet()
+    }
+
+    fun countWithin(
+        windowMs: Long = RECENT_SEEN_WINDOW_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int = synchronized(lock) {
+        val cutoff = nowMs - windowMs.coerceAtLeast(0L)
+        entries.values.count { it.seenAt >= cutoff }
+    }
+
     fun recentSeenIdsSnapshot(limit: Int): Set<String> = synchronized(lock) {
         if (limit <= 0 || entries.isEmpty()) return@synchronized emptySet()
         val keys = entries.keys.toList()
@@ -149,5 +168,6 @@ class SeenFeedStore(
 
     companion object {
         const val DEFAULT_MAX_ENTRIES = 5_000
+        const val RECENT_SEEN_WINDOW_MS = 7L * 24L * 60L * 60L * 1000L
     }
 }

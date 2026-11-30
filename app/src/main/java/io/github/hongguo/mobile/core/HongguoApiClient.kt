@@ -19,8 +19,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+class WebFeedRateLimitException(
+    val retryAfterSec: Int,
+    message: String
+) : RuntimeException(message)
 
 internal fun playVariantPixels(v: PlayVariant): Int {
     if (v.width > 0 && v.height > 0) return minOf(v.width, v.height)
@@ -164,18 +170,25 @@ class HongguoApiClient(
     val httpClient: OkHttpClient,
     private val ratingCacheFile: java.io.File? = null,
     private val deviceIdentityFile: java.io.File? = null,
-    private val authSessionProvider: () -> AuthSession? = { null }
+    private val authSessionProvider: () -> AuthSession? = { null },
+    private val guestWebCookiesLoader: () -> Map<String, String> = { emptyMap() },
+    private val guestWebCookiesSaver: (Map<String, String>) -> Unit = {}
 ) {
     companion object {
         private const val SITE = "https://hongguoduanju.com"
+        private const val WEB_FEED_API = "$SITE/api/home/feed"
+        private const val WEB_FEED_TAB_URL = "$SITE/?tab=feed"
         private const val WEB_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+        internal const val WEB_FEED_CHROME_UA =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
         private const val CATEGORY_API = "/reading/distribution/category/landpage/v/"
         private const val RANK_API = "/reading/bookapi/bookmall/cell/change/v"
         private const val FEED_RECOMMEND_API = "/reading/bookapi/bookmall/cell/change/v1/"
-        private const val MALL_PLAYLET_FEED_API = "/reading/playlet/shortbuy_api/get_mall_playlet_feed/v1/"
         private const val FEEDBACK_API = "/reading/playlet/shortbuy_api/feedback/v1/"
         private const val FEED_RECOMMEND_CELL_ID = "6952850996422770718"
+        private const val MAX_WEB_SHOWN_IDS_SENT = 100
+        private const val MAX_WEB_SHOWN_IDS_KEPT = 200
 
         private val CATEGORIES = mapOf(
             "real-drama" to ("default" to "short_play"),
@@ -194,6 +207,12 @@ class HongguoApiClient(
             "comic-drama" to "motion_comic",
             "ai-drama" to "ai_playlet"
         )
+        private val WEB_FEED_CONTENT_TYPES = mapOf<String, Int?>(
+            "hot-drama" to null,
+            "real-drama" to 1,
+            "comic-drama" to 3,
+            "ai-drama" to 4
+        )
         private val API_DOMAINS = listOf("fqnovel.com", "snssdk.com")
         private val MEDIA_DOMAINS = listOf("qznovelvod.com", "fqnovelvod.com", "douyinvod.com")
         private val WEB_MEDIA_DOMAINS = listOf("hongguoduanju.com", "qznovelvod.com", "fqnovelvod.com", "douyinvod.com")
@@ -210,6 +229,7 @@ class HongguoApiClient(
 
     val registrar = DeviceRegistrar(httpClient, deviceIdentityFile)
     val ratingCache = OfficialRatingCache(ratingCacheFile)
+    val consumptionTracker = FeedConsumptionTracker()
     private val playbackMutex = Mutex()
     private var playbackReadyAtMs = 0L
     private val foregroundPlaybackWaiters = java.util.concurrent.atomic.AtomicInteger(0)
@@ -219,15 +239,22 @@ class HongguoApiClient(
     private var detailReadyAtMs = 0L
 
     private data class CursorState(val offset: Int, val sessionId: String)
+    private data class WebFeedSessionState(
+        var sessionId: String = "",
+        var identityVersion: String = "",
+        var hasMore: Boolean = true,
+        val shownEntryIds: LinkedHashSet<String> = LinkedHashSet()
+    )
+
     private val catalogCursors = ConcurrentHashMap<String, MutableMap<Int, CursorState>>()
     private val recommendCursors = ConcurrentHashMap<String, MutableMap<Int, CursorState>>()
-    private val mallFeedCursors = ConcurrentHashMap<String, MutableMap<Int, CursorState>>()
-    private val recommendFallbackPage = ConcurrentHashMap<String, Int>()
-    private val catalogFallbackPage = ConcurrentHashMap<String, Int>()
-    private val supplementStepByChannel = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
-    private val seenRecFilters = ConcurrentHashMap<String, LinkedHashSet<String>>()
-    private val persistedSeenRecFilters = java.util.Collections.synchronizedList(ArrayList<String>())
-    private val dislikedRecFilters = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val webFeedSessions = ConcurrentHashMap<String, WebFeedSessionState>()
+    private val appFallbackSeenIds = ConcurrentHashMap<String, LinkedHashSet<String>>()
+    private val dislikedSeriesIdsForFallback = LinkedHashSet<String>()
+    private val guestWebCookieJar = ConcurrentHashMap<String, String>()
+    @Volatile
+    private var guestCookiesLoaded = false
+    private val guestCookieLock = Any()
     private val prefetchedVariantsCache = ConcurrentHashMap<String, Pair<Long, List<PlayVariant>>>()
     private val catalogGenres = ConcurrentHashMap<String, List<GenreItem>>()
     private val detailCache = ConcurrentHashMap<String, Pair<Long, DramaDetail>>()
@@ -405,137 +432,96 @@ class HongguoApiClient(
         forceRefresh: Boolean = false
     ): CatalogPageResult = withContext(Dispatchers.IO) {
         if (forceRefresh && page == 1) {
-            mallFeedCursors.remove(channelKey)
             recommendCursors.remove(channelKey)
-            catalogCursors.remove("$channelKey:")
-            recommendFallbackPage.remove(channelKey)
-            catalogFallbackPage.remove(channelKey)
         }
-        if (channelKey == "hot-drama") {
-            val canFetchMall = page == 1 || mallFeedCursors[channelKey]?.containsKey(page) == true
-            if (canFetchMall) {
-                val mallResult = runCatching {
-                    fetchMallPlayletFeed(channelKey, page, forceRefresh)
-                }.getOrNull()
-                if (mallResult != null && mallResult.items.isNotEmpty()) {
-                    return@withContext mallResult
+        try {
+            val webResult = fetchWebRecommendFeed(
+                channelKey = channelKey,
+                page = page,
+                forceRefresh = forceRefresh
+            )
+            if (webResult.items.isNotEmpty() || !webResult.hasMore) {
+                return@withContext webResult
+            }
+        } catch (rateLimit: WebFeedRateLimitException) {
+            throw rateLimit
+        } catch (_: Exception) {
+            // Fall through only to App recommend endpoint with filter_ids (never static rankings)
+        }
+        val selected = FEED_SELECTORS[channelKey] ?: "all"
+        fetchAppRecommendFeed(channelKey, selected, page).copy(source = "app_fallback")
+    }
+
+    fun recordFeedExposure(channelKey: String, entryId: String, seriesId: String = "") {
+        val cleanEntry = entryId.trim()
+        if (cleanEntry.isNotEmpty()) {
+            val state = webFeedSessions.getOrPut(channelKey) { WebFeedSessionState() }
+            synchronized(state) {
+                state.shownEntryIds.remove(cleanEntry)
+                state.shownEntryIds.add(cleanEntry)
+                while (state.shownEntryIds.size > MAX_WEB_SHOWN_IDS_KEPT) {
+                    val it = state.shownEntryIds.iterator()
+                    if (!it.hasNext()) break
+                    it.next()
+                    it.remove()
                 }
             }
         }
-        val selected = FEED_SELECTORS[channelKey]
-        if (selected != null) {
-            val canUseDirectPage = channelKey != "hot-drama" &&
-                (page == 1 || recommendCursors[channelKey]?.containsKey(page) == true)
-            val recPage = if (canUseDirectPage) {
-                page
+        val cleanSeries = seriesId.trim()
+        if (cleanSeries.isNotEmpty()) {
+            val fallbackSet = appFallbackSeenIds.getOrPut(channelKey) { LinkedHashSet() }
+            synchronized(fallbackSet) {
+                fallbackSet.remove(cleanSeries)
+                fallbackSet.add(cleanSeries)
+                while (fallbackSet.size > 120) {
+                    val it = fallbackSet.iterator()
+                    if (!it.hasNext()) break
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+    }
+
+    fun recordFeedDislikeLocal(channelKey: String, entryId: String, seriesId: String) {
+        val cleanEntry = entryId.trim()
+        if (cleanEntry.isNotEmpty()) {
+            if (channelKey.isNotEmpty()) {
+                recordFeedExposure(channelKey, cleanEntry, seriesId)
             } else {
-                val stored = recommendFallbackPage[channelKey] ?: 1
-                if (stored > 1 && recommendCursors[channelKey]?.containsKey(stored) != true) 1 else stored
-            }
-            val recResult = runCatching {
-                fetchAppRecommendFeed(channelKey, selected, recPage)
-            }.getOrNull()
-            if (recResult != null && recResult.items.isNotEmpty()) {
-                recommendFallbackPage[channelKey] = if (recResult.hasMore) recPage + 1 else 1
-                return@withContext recResult.copy(page = page)
+                for (key in WEB_FEED_CONTENT_TYPES.keys) {
+                    recordFeedExposure(key, cleanEntry, seriesId)
+                }
             }
         }
-        val fallbackCat = CatalogCategory.entries.firstOrNull { it.key == channelKey } ?: CatalogCategory.HOT_DRAMA
-        val catScopeKey = "${fallbackCat.key}:"
-        val storedCatPage = catalogFallbackPage[channelKey] ?: 1
-        val catPage = when {
-            page == 1 && forceRefresh -> (1..3).random()
-            storedCatPage > 1 && catalogCursors[catScopeKey]?.containsKey(storedCatPage) != true -> 1
-            else -> storedCatPage
+        val cleanSeries = seriesId.trim()
+        if (cleanSeries.isNotEmpty()) {
+            synchronized(dislikedSeriesIdsForFallback) {
+                dislikedSeriesIdsForFallback.remove(cleanSeries)
+                dislikedSeriesIdsForFallback.add(cleanSeries)
+                while (dislikedSeriesIdsForFallback.size > 100) {
+                    val it = dislikedSeriesIdsForFallback.iterator()
+                    if (!it.hasNext()) break
+                    it.next()
+                    it.remove()
+                }
+            }
         }
-        val catResult = fetchCatalog(fallbackCat, "", catPage, forceRefresh = forceRefresh && catPage == 1)
-        catalogFallbackPage[channelKey] = if (catResult.hasMore) catPage + 1 else 1
-        val adjusted = if (forceRefresh && page == 1 && catResult.items.size > 1) {
-            catResult.copy(items = catResult.items.shuffled(), page = page)
-        } else {
-            catResult.copy(page = page)
-        }
-        adjusted
     }
 
-    suspend fun fetchSupplementRecommendFeed(channelKey: String): CatalogPageResult = withContext(Dispatchers.IO) {
-        suspend fun nextRecSource(scopeKey: String, selected: String): CatalogPageResult? {
-            val stored = recommendFallbackPage[scopeKey] ?: 1
-            val recPage = if (stored > 1 && recommendCursors[scopeKey]?.containsKey(stored) != true) 1 else stored
-            val res = runCatching { fetchAppRecommendFeed(scopeKey, selected, recPage) }.getOrNull()
-            if (res != null && res.items.isNotEmpty()) {
-                recommendFallbackPage[scopeKey] = if (res.hasMore && recommendCursors[scopeKey]?.containsKey(recPage + 1) == true) {
-                    recPage + 1
-                } else 1
-                return res
-            }
-            recommendFallbackPage[scopeKey] = 1
-            return null
-        }
-
-        suspend fun nextCatSource(category: CatalogCategory, scopeKey: String): CatalogPageResult? {
-            val catScopeKey = "${category.key}:"
-            val stored = catalogFallbackPage[scopeKey] ?: 1
-            val catPage = if (stored > 1 && catalogCursors[catScopeKey]?.containsKey(stored) != true) 1 else stored
-            val res = runCatching { fetchCatalog(category, "", catPage, forceRefresh = false) }.getOrNull()
-            if (res != null && res.items.isNotEmpty()) {
-                catalogFallbackPage[scopeKey] = if (res.hasMore && catalogCursors[catScopeKey]?.containsKey(catPage + 1) == true) {
-                    catPage + 1
-                } else 1
-                return res
-            }
-            catalogFallbackPage[scopeKey] = 1
-            return null
-        }
-
-        val stepCounter = supplementStepByChannel.getOrPut(channelKey) { java.util.concurrent.atomic.AtomicInteger(0) }
-        val poolCount = when (channelKey) {
-            "hot-drama" -> 4
-            "real-drama" -> 3
-            else -> 2
-        }
-        val startIdx = (stepCounter.getAndIncrement() and 0x7fffffff) % poolCount
-        for (offset in 0 until poolCount) {
-            val slot = (startIdx + offset) % poolCount
-            val result = when (channelKey) {
-                "real-drama" -> when (slot) {
-                    0 -> nextRecSource("real-drama-sup", "playlet")
-                    1 -> nextCatSource(CatalogCategory.HOT_REAL, "sup-real-rank")
-                    else -> nextCatSource(CatalogCategory.HOT_DRAMA, "sup-real-all-rank")
-                }
-                "comic-drama" -> when (slot) {
-                    0 -> nextRecSource("comic-drama-sup", "motion_comic")
-                    else -> nextCatSource(CatalogCategory.HOT_COMIC, "sup-comic-rank")
-                }
-                "ai-drama" -> when (slot) {
-                    0 -> nextRecSource("ai-drama-sup", "ai_playlet")
-                    else -> nextCatSource(CatalogCategory.HOT_AI, "sup-ai-rank")
-                }
-                else -> when (slot) {
-                    0 -> nextRecSource("hot-drama-sup-all", "all")
-                    1 -> nextRecSource("hot-drama-sup-playlet", "playlet")
-                    2 -> nextCatSource(CatalogCategory.HOT_REAL, "sup-hot-real")
-                    else -> nextCatSource(CatalogCategory.HOT_DRAMA, "sup-hot-drama")
-                }
-            }
-            if (result != null && result.items.isNotEmpty()) {
-                return@withContext result
-            }
-        }
-        CatalogPageResult(items = emptyList(), genres = emptyList(), page = 1, hasMore = false)
+    fun resetFeedStateForAccountChange() {
+        webFeedSessions.clear()
+        recommendCursors.clear()
+        appFallbackSeenIds.clear()
+        consumptionTracker.reset()
     }
 
-    suspend fun submitFeedDislike(summary: DramaSummary, reason: String = "不感兴趣") = withContext(Dispatchers.IO) {
-        if (summary.recFilterInfo.isNotBlank()) {
-            synchronized(dislikedRecFilters) {
-                if (!dislikedRecFilters.contains(summary.recFilterInfo)) {
-                    dislikedRecFilters.add(summary.recFilterInfo)
-                    while (dislikedRecFilters.size > 80) {
-                        dislikedRecFilters.removeAt(0)
-                    }
-                }
-            }
-        }
+    suspend fun submitFeedDislike(
+        summary: DramaSummary,
+        reason: String = "不感兴趣",
+        channelKey: String = ""
+    ) = withContext(Dispatchers.IO) {
+        recordFeedDislikeLocal(channelKey, summary.feedEntryId, summary.seriesId)
         runCatching {
             val identity = activeIdentity()
             val cookie = currentCookieHeader()
@@ -556,228 +542,273 @@ class HongguoApiClient(
         }
     }
 
-    fun seedRecFilters(seen: List<String>, disliked: List<String>) {
-        synchronized(persistedSeenRecFilters) {
-            persistedSeenRecFilters.clear()
-            val dedup = HashSet<String>()
-            for (raw in seen) {
-                val clean = raw.trim()
-                if (clean.isNotEmpty() && dedup.add(clean)) {
-                    persistedSeenRecFilters.add(clean)
-                    if (persistedSeenRecFilters.size >= 60) break
+    private fun ensureGuestWebCookiesLoaded() {
+        if (guestCookiesLoaded) return
+        synchronized(guestCookieLock) {
+            if (guestCookiesLoaded) return
+            runCatching {
+                guestWebCookiesLoader().forEach { (k, v) ->
+                    val ck = k.trim()
+                    val cv = v.trim()
+                    if (ck.isNotEmpty() && cv.isNotEmpty()) guestWebCookieJar[ck] = cv
+                }
+            }
+            guestCookiesLoaded = true
+        }
+    }
+
+    private fun absorbWebSetCookies(headers: List<String>): Boolean {
+        var changed = false
+        for (raw in headers) {
+            val firstPair = raw.substringBefore(';').trim()
+            val eq = firstPair.indexOf('=')
+            if (eq <= 0) continue
+            val name = firstPair.substring(0, eq).trim()
+            val value = firstPair.substring(eq + 1).trim()
+            if (name.isEmpty()) continue
+            if (value.isEmpty() || value.equals("deleted", ignoreCase = true)) {
+                if (guestWebCookieJar.remove(name) != null) changed = true
+            } else if (guestWebCookieJar.put(name, value) != value) {
+                changed = true
+            }
+        }
+        if (changed) {
+            runCatching { guestWebCookiesSaver(guestWebCookieJar.toMap()) }
+        }
+        return changed
+    }
+
+    private fun resolveWebFeedCookieHeader(): Pair<String, Boolean> {
+        val loggedCookie = currentCookieHeader()
+        if (!loggedCookie.isNullOrBlank()) {
+            return loggedCookie to true
+        }
+        ensureGuestWebCookiesLoaded()
+        if (!guestWebCookieJar.containsKey("ttwid")) {
+            val bootstrapReq = Request.Builder()
+                .url(WEB_FEED_TAB_URL)
+                .header("User-Agent", WEB_FEED_CHROME_UA)
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .get()
+                .build()
+            runCatching {
+                val client = httpClient.newBuilder().callTimeout(8_000L, TimeUnit.MILLISECONDS).build()
+                client.newCall(bootstrapReq).execute().use { resp ->
+                    absorbWebSetCookies(resp.headers("Set-Cookie"))
                 }
             }
         }
-        synchronized(dislikedRecFilters) {
-            for (raw in disliked.asReversed()) {
-                val clean = raw.trim()
-                if (clean.isNotEmpty()) {
-                    dislikedRecFilters.remove(clean)
-                    dislikedRecFilters.add(clean)
-                    while (dislikedRecFilters.size > 80) {
-                        dislikedRecFilters.removeAt(0)
-                    }
-                }
-            }
-        }
+        val guestCookie = guestWebCookieJar.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        return guestCookie to false
     }
 
-    fun recordSeenRecFilter(channelKey: String, recFilterInfo: String) {
-        val clean = recFilterInfo.trim()
-        if (clean.isEmpty()) return
-        val channelSet = seenRecFilters.getOrPut(channelKey) { LinkedHashSet() }
-        synchronized(channelSet) {
-            channelSet.remove(clean)
-            channelSet.add(clean)
-            while (channelSet.size > 60) {
-                channelSet.iterator().let { it.next(); it.remove() }
-            }
-        }
-        synchronized(persistedSeenRecFilters) {
-            persistedSeenRecFilters.remove(clean)
-            persistedSeenRecFilters.add(0, clean)
-            while (persistedSeenRecFilters.size > 60) {
-                persistedSeenRecFilters.removeAt(persistedSeenRecFilters.lastIndex)
-            }
-        }
-    }
-
-    fun removeDislikedRecFilter(recFilterInfo: String) {
-        val clean = recFilterInfo.trim()
-        if (clean.isEmpty()) return
-        synchronized(dislikedRecFilters) {
-            dislikedRecFilters.remove(clean)
-        }
-    }
-
-    fun clearSeenRecFilters() {
-        seenRecFilters.clear()
-        synchronized(persistedSeenRecFilters) {
-            persistedSeenRecFilters.clear()
-        }
-    }
-
-    fun clearDislikedRecFilters() {
-        synchronized(dislikedRecFilters) {
-            dislikedRecFilters.clear()
-        }
-    }
-
-    internal fun buildRecFilterListJson(
-        channelKey: String,
-        maxItems: Int = 30,
-        maxRawChars: Int = 3500
-    ): String {
-        if (maxItems <= 0 || maxRawChars < 2) return ""
-        val list = JSONArray()
-        val dedup = LinkedHashSet<String>()
-        var charCount = 2
-
-        fun tryAdd(raw: String): Boolean {
-            if (list.length() >= maxItems) return false
-            val clean = raw.trim()
-            if (clean.isEmpty() || !dedup.add(clean)) return true
-            val obj = runCatching { JSONObject(clean) }.getOrNull() ?: return true
-            val serialized = obj.toString()
-            val addedLen = serialized.length + if (list.length() > 0) 1 else 0
-            if (charCount + addedLen > maxRawChars) return false
-            list.put(obj)
-            charCount += addedLen
-            return list.length() < maxItems
-        }
-
-        val dislikedSnapshot = synchronized(dislikedRecFilters) {
-            dislikedRecFilters.asReversed().take(12)
-        }
-        for (raw in dislikedSnapshot) {
-            if (!tryAdd(raw)) break
-        }
-
-        val channelSnapshot = seenRecFilters[channelKey]?.let { seen ->
-            synchronized(seen) { seen.toList().asReversed() }
-        }.orEmpty()
-        for (raw in channelSnapshot) {
-            if (!tryAdd(raw)) break
-        }
-
-        val persistedSnapshot = synchronized(persistedSeenRecFilters) {
-            persistedSeenRecFilters.toList()
-        }
-        for (raw in persistedSnapshot) {
-            if (!tryAdd(raw)) break
-        }
-
-        return if (list.length() > 0) list.toString() else ""
-    }
-
-    private suspend fun fetchMallPlayletFeed(
+    private suspend fun fetchWebRecommendFeed(
         channelKey: String,
         page: Int,
-        forceRefresh: Boolean
+        forceRefresh: Boolean,
+        retriedAfterReset: Boolean = false
     ): CatalogPageResult {
-        val cursors = mallFeedCursors.getOrPut(channelKey) {
-            mutableMapOf(1 to CursorState(0, ""))
-        }
-        val cursor = if (page == 1) CursorState(0, "") else cursors[page] ?: error("推荐游标失效")
-        var identity = activeIdentity()
-        val cookie = currentCookieHeader()
-        val recFilterJson = buildRecFilterListJson(channelKey)
-
-        var payload: JSONObject? = null
-        var lastErr: Exception? = null
-        var refreshedDevice = false
-        for (host in LegacySigner.PLAYBACK_HOSTS.take(4)) {
-            val values = linkedMapOf(
-                "enter_from" to "shop_mall_video_feed",
-                "offset" to cursor.offset.toString()
+        val (cookieHeader, isLoggedIn) = resolveWebFeedCookieHeader()
+        val state = webFeedSessions.getOrPut(channelKey) { WebFeedSessionState() }
+        val (snapSessionId, snapIdentityVer, snapShown) = synchronized(state) {
+            Triple(
+                state.sessionId,
+                state.identityVersion,
+                state.shownEntryIds.toList().takeLast(MAX_WEB_SHOWN_IDS_SENT)
             )
-            if (cursor.sessionId.isNotBlank() && !forceRefresh) {
-                values["session_id"] = cursor.sessionId
+        }
+        val action = when {
+            forceRefresh && snapSessionId.isNotEmpty() -> "refresh"
+            page <= 1 || snapSessionId.isEmpty() -> "initial"
+            else -> "load_more"
+        }
+        val consumedTicket = consumptionTracker.peekPendingConsumed()
+        val bodyObj = JSONObject().apply {
+            put("action", action)
+            put("request_id", UUID.randomUUID().toString())
+            put("count", 10)
+            WEB_FEED_CONTENT_TYPES[channelKey]?.let { ct -> put("content_type", ct) }
+            if (snapSessionId.isNotEmpty() && action != "initial") {
+                put("session_id", snapSessionId)
             }
-            if (recFilterJson.isNotEmpty()) {
-                values["rec_filter_info_list"] = recFilterJson
+            if (snapShown.isNotEmpty()) {
+                put("shown_entry_ids", JSONArray(snapShown))
             }
-            val signed = LegacySigner.signedAppRequest(
-                apiPath = MALL_PLAYLET_FEED_API,
-                values = values,
-                identity = identity,
-                host = host,
-                cookieHeader = cookie
-            )
-            try {
-                val res = executeSignedJson(
-                    signed = signed,
-                    method = "GET",
-                    timeoutMs = 8_500L,
-                    preserveLargeFields = listOf("series_id", "vid", "item_id", "rec_group_id")
-                )
-                if (res.optInt("code", -1) == 0) {
-                    payload = res
-                    break
-                }
-            } catch (e: Exception) {
-                lastErr = e
-                if (e is EmptyResponseException && !refreshedDevice && authSessionProvider() == null) {
-                    refreshedDevice = true
-                    runCatching {
-                        identity = registrar.getOrRegister(forceFresh = true, bypassCooldown = true)
-                    }
-                }
+            if (consumedTicket != null) {
+                put("immersive_consumed_entry_id", consumedTicket.entryId)
             }
         }
-        val root = payload ?: throw (lastErr ?: IllegalStateException("官方推荐流暂不可用"))
-        val data = root.optJSONObject("data") ?: error("推荐流缺少 data")
-        val view = data.optJSONObject("cell_view") ?: error("推荐流缺少 cell_view")
-        val cellData = view.optJSONArray("cell_data") ?: JSONArray()
-
-        val seen = HashSet<String>()
-        val items = ArrayList<DramaSummary>()
-        val channelFilterSet = seenRecFilters.getOrPut(channelKey) { LinkedHashSet() }
-
-        for (i in 0 until cellData.length()) {
-            val cell = cellData.optJSONObject(i) ?: continue
-            val recFilterRaw = cell.optJSONObject("cell_extra_data")
-                ?.optJSONObject("rec_filter_info")
-                ?.toString()
-                .orEmpty()
-            val arr = cell.optJSONArray("video_data")
-            val rows = ArrayList<JSONObject>()
-            if (arr != null) {
-                for (j in 0 until arr.length()) arr.optJSONObject(j)?.let { rows.add(it) }
-            } else {
-                cell.optJSONObject("video_data")?.let { rows.add(it) }
+        val reqBuilder = Request.Builder()
+            .url(WEB_FEED_API)
+            .header("User-Agent", WEB_FEED_CHROME_UA)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .header("Origin", SITE)
+            .header("Referer", WEB_FEED_TAB_URL)
+            .post(bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+        if (cookieHeader.isNotEmpty()) {
+            reqBuilder.header("Cookie", cookieHeader)
+        }
+        val client = httpClient.newBuilder()
+            .callTimeout(10_000L, TimeUnit.MILLISECONDS)
+            .build()
+        val json = client.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!isLoggedIn) {
+                absorbWebSetCookies(resp.headers("Set-Cookie"))
             }
-            for (v in rows) {
-                parseFeedCellRow(v, recFilterRaw, seen)?.let { summary ->
-                    items.add(summary)
-                    if (recFilterRaw.isNotEmpty()) {
-                        synchronized(channelFilterSet) {
-                            channelFilterSet.add(recFilterRaw)
-                            while (channelFilterSet.size > 60) {
-                                channelFilterSet.iterator().let { it.next(); it.remove() }
-                            }
-                        }
-                    }
+            var raw = resp.body?.string().orEmpty()
+            val retryAfterSec = resp.header("Retry-After")?.trim()?.toIntOrNull()?.coerceIn(1, 60) ?: 10
+            if (resp.code == 429) {
+                throw WebFeedRateLimitException(retryAfterSec, "推荐请求过于频繁，请 ${retryAfterSec} 秒后重试")
+            }
+            if (!resp.isSuccessful) {
+                error("官网推荐流请求失败 (HTTP ${resp.code})")
+            }
+            if (raw.isBlank()) {
+                throw EmptyResponseException("官网推荐流返回空响应")
+            }
+            val pattern = Regex("(\"(?:series_id)\"\\s*:\\s*)(-?\\d{16,})(?=\\s*[,}\\]])")
+            raw = pattern.replace(raw, "$1\"$2\"")
+            JSONObject(raw).also { parsed ->
+                if (parsed.optString("error_code", "") == "RATE_LIMITED") {
+                    throw WebFeedRateLimitException(retryAfterSec, "推荐请求过于频繁，请 ${retryAfterSec} 秒后重试")
                 }
             }
         }
 
-        val hasMore = data.optBoolean("has_more", view.optBoolean("has_more", false))
-        val nextOffset = data.optInt("next_offset", view.optInt("next_offset", -1))
-        val nextSessionId = data.optString("session_id", view.optString("session_id", ""))
-        if (hasMore && (nextOffset > cursor.offset || (nextSessionId.isNotBlank() && nextSessionId != cursor.sessionId))) {
-            cursors[page + 1] = CursorState(nextOffset.coerceAtLeast(0), nextSessionId)
-        } else {
-            cursors.remove(page + 1)
+        val errCode = json.optString("error_code", "OK").trim()
+        if ((errCode == "SESSION_EXPIRED" || errCode == "CURSOR_INVALID") && action != "initial" && !retriedAfterReset) {
+            synchronized(state) {
+                state.sessionId = ""
+                state.identityVersion = ""
+                state.hasMore = true
+            }
+            return fetchWebRecommendFeed(channelKey, page = 1, forceRefresh = false, retriedAfterReset = true)
         }
-        ratingCache.saveIfDirty()
+        if (errCode.isNotEmpty() && !errCode.equals("OK", ignoreCase = true)) {
+            error("官网推荐流返回异常: $errCode")
+        }
 
+        consumptionTracker.acknowledgeConsumed(consumedTicket)
+
+        val nextSessionId = json.optString("session_id", "").trim()
+        val respIdentityVersion = json.optString("identity_version", "").trim()
+        val hasMore = json.optBoolean("has_more", false)
+        val rawItems = json.optJSONArray("items") ?: JSONArray()
+
+        if (action == "load_more" &&
+            snapIdentityVer.isNotEmpty() &&
+            respIdentityVersion.isNotEmpty() &&
+            snapIdentityVer != respIdentityVersion &&
+            rawItems.length() == 0 &&
+            !retriedAfterReset
+        ) {
+            synchronized(state) {
+                state.sessionId = ""
+                state.identityVersion = respIdentityVersion
+                state.hasMore = true
+            }
+            return fetchWebRecommendFeed(channelKey, page = 1, forceRefresh = false, retriedAfterReset = true)
+        }
+
+        val seenInBatch = HashSet<String>(rawItems.length())
+        val items = ArrayList<DramaSummary>(rawItems.length())
+        for (i in 0 until rawItems.length()) {
+            val itemObj = rawItems.optJSONObject(i) ?: continue
+            parseWebFeedItem(itemObj, seenInBatch)?.let { summary ->
+                items.add(summary)
+                consumptionTracker.registerFeedItem(summary.seriesId, summary.feedEntryId)
+            }
+        }
+
+        synchronized(state) {
+            state.sessionId = nextSessionId
+            if (respIdentityVersion.isNotEmpty()) {
+                state.identityVersion = respIdentityVersion
+            }
+            state.hasMore = hasMore
+        }
         return CatalogPageResult(
             items = items,
             genres = emptyList(),
             page = page,
-            hasMore = hasMore && page < 50 && cursors.containsKey(page + 1)
+            hasMore = hasMore && nextSessionId.isNotEmpty(),
+            source = "web_feed"
         )
+    }
+
+    private fun parseWebFeedItem(itemObj: JSONObject, seen: MutableSet<String>): DramaSummary? {
+        val entryId = itemObj.optString("entry_id", "").trim()
+        val recommendInfo = itemObj.optString("recommend_info", "").trim()
+        val detail = itemObj.optJSONObject("detail") ?: return null
+        val sid = detail.optString("series_id", "")
+            .ifEmpty { detail.optString("series_id_str") }
+            .trim()
+        val title = cleanTitle(
+            detail.optString("series_name")
+                .ifEmpty { detail.optString("series_title") }
+                .ifEmpty { detail.optString("title") }
+        )
+        if (!Regex("^\\d{1,30}$").matches(sid) || title.isEmpty() || !seen.add(sid)) return null
+
+        val cover = compatibleCover(detail.optString("series_cover").ifEmpty { detail.optString("cover") })
+        val desc = cleanTitle(detail.optString("series_intro").ifEmpty { detail.optString("intro") })
+        val epCnt = detail.optInt("episode_cnt", 0).coerceAtLeast(0)
+        val epLabel = cleanTitle(detail.optString("episode_right_text"))
+
+        val tags = ArrayList<String>()
+        val tagArr = detail.optJSONArray("tags")
+        if (tagArr != null) {
+            for (j in 0 until minOf(tagArr.length(), 6)) {
+                val t = cleanTitle(tagArr.optString(j))
+                if (t.isNotEmpty() && t !in tags) tags.add(t)
+            }
+        }
+        val catSchemaRaw = detail.opt("category_schema")
+        val parsedCatNames = DramaTagger.parseCategoryNames(catSchemaRaw)
+        val categoryNames = if (parsedCatNames.isNotEmpty()) parsedCatNames else tags.toList()
+        val displayTags = DramaTagger.pickDisplayTags(categoryNames)
+        val parsedGender = DramaTagger.parseGender(catSchemaRaw)
+        val cachedRating = ratingCache.get(sid)
+        val gender = if (parsedGender >= 0) parsedGender else (cachedRating?.gender ?: -1)
+        val createTimeSec = detail.optLong("create_time", 0L).coerceAtLeast(0L)
+        val nowSec = System.currentTimeMillis() / 1000L
+        val isNewTag = createTimeSec > 0L && (nowSec - createTimeSec) in 0L..(7L * 86400L)
+
+        // Web vid_list contains obfuscated v1_ tokens, never use them as App numeric vid
+        return DramaSummary(
+            seriesId = sid,
+            title = title,
+            cover = cover,
+            episodeCount = epCnt,
+            description = desc,
+            tags = tags.take(4),
+            episodeLabel = epLabel,
+            initialVid = "",
+            initialEpisodeIndex = 1,
+            recommendInfo = recommendInfo,
+            categoryNames = categoryNames,
+            displayTags = displayTags,
+            gender = gender,
+            createTimeSec = createTimeSec,
+            isNewTag = isNewTag,
+            officialRating = cachedRating?.rating,
+            platformScore = cachedRating?.platformScore,
+            feedEntryId = entryId
+        )
+    }
+
+    private fun buildAppFallbackFilterIds(channelKey: String): String {
+        val merged = LinkedHashSet<String>()
+        synchronized(dislikedSeriesIdsForFallback) {
+            dislikedSeriesIdsForFallback.toList().asReversed().take(30).forEach { merged.add(it) }
+        }
+        appFallbackSeenIds[channelKey]?.let { seenSet ->
+            synchronized(seenSet) {
+                seenSet.toList().asReversed().take(40).forEach { merged.add(it) }
+            }
+        }
+        return merged.take(60).joinToString(",")
     }
 
     private fun parseFeedCellRow(
@@ -785,7 +816,7 @@ class HongguoApiClient(
         recFilterRaw: String,
         seen: MutableSet<String>
     ): DramaSummary? {
-        if (v.optBoolean("disable_play", false)) return null
+        if (v.optBoolean("disable_play", false) || v.optInt("content_type", 0) == 6) return null
         val det = v.optJSONObject("video_detail")
         val sid = v.optString("series_id", "")
             .ifEmpty { det?.optString("series_id_str").orEmpty() }
@@ -1002,9 +1033,10 @@ class HongguoApiClient(
         val cursors = recommendCursors.getOrPut(channelKey) {
             mutableMapOf(1 to CursorState(0, ""))
         }
-        val cursor = if (page == 1) CursorState(0, "") else cursors[page] ?: error("推荐游标失效")
+        val cursor = if (page <= 1) CursorState(0, "") else (cursors[page] ?: CursorState(0, ""))
         var identity = activeIdentity()
         val cookie = currentCookieHeader()
+        val filterIds = buildAppFallbackFilterIds(channelKey)
 
         var payload: JSONObject? = null
         var lastErr: Exception? = null
@@ -1019,6 +1051,9 @@ class HongguoApiClient(
                 "limit" to "12",
                 "session_id" to cursor.sessionId
             )
+            if (filterIds.isNotEmpty()) {
+                values["filter_ids"] = filterIds
+            }
             val signed = LegacySigner.signedAppRequest(
                 apiPath = FEED_RECOMMEND_API,
                 values = values,
@@ -1084,7 +1119,8 @@ class HongguoApiClient(
             items = items,
             genres = emptyList(),
             page = page,
-            hasMore = hasMore && page < 50 && cursors.containsKey(page + 1)
+            hasMore = hasMore && page < 50 && cursors.containsKey(page + 1),
+            source = "app_fallback"
         )
     }
 
@@ -1544,14 +1580,17 @@ class HongguoApiClient(
         val cleanKw = cleanTitle(keyword).take(80)
         require(cleanKw.isNotEmpty()) { "请输入搜索关键词" }
         try {
-            val identity = registrar.getOrRegister()
+            val identity = activeIdentity()
+            val cookie = currentCookieHeader()
             val signed = LegacySigner.signedSearchRequest(
                 keyword = cleanKw,
                 page = page,
                 searchId = cursor?.searchId,
                 passback = cursor?.passback,
                 nextOffset = cursor?.nextOffset,
-                identity = identity
+                identity = identity,
+                cookieHeader = cookie,
+                isLoggedIn = !cookie.isNullOrBlank()
             )
             val payload = executeSignedJson(
                 signed = signed,
@@ -1775,14 +1814,18 @@ class HongguoApiClient(
         )
     }
 
-    suspend fun fetchSeriesDetail(seriesId: String, forceRefresh: Boolean = false): DramaDetail = withContext(Dispatchers.IO) {
+    suspend fun fetchSeriesDetail(
+        seriesId: String,
+        forceRefresh: Boolean = false,
+        anonymous: Boolean = false
+    ): DramaDetail = withContext(Dispatchers.IO) {
         require(Regex("^\\d{6,30}$").matches(seriesId)) { "无效剧集编号" }
         val cached = detailCache[seriesId]
         if (!forceRefresh && cached != null && cached.first > System.currentTimeMillis()) {
             return@withContext cached.second
         }
 
-        val appResult = runCatching { fetchSeriesDetailFromApp(seriesId) }.getOrNull()
+        val appResult = runCatching { fetchSeriesDetailFromApp(seriesId, anonymous = anonymous) }.getOrNull()
         val result = appResult ?: fetchSeriesDetailFromWeb(seriesId)
         detailCache[seriesId] = (System.currentTimeMillis() + 300_000L) to result
         pruneTimedCache(detailCache, 80) { expiresAt, now -> expiresAt <= now }
@@ -1853,14 +1896,21 @@ class HongguoApiClient(
         )
     }
 
-    private suspend fun fetchSeriesDetailFromApp(seriesId: String): DramaDetail {
+    private suspend fun fetchSeriesDetailFromApp(
+        seriesId: String,
+        anonymous: Boolean = false
+    ): DramaDetail {
         detailThrottleMutex.withLock {
             val wait = detailReadyAtMs - System.currentTimeMillis()
             if (wait > 0) delay(wait)
-            detailReadyAtMs = System.currentTimeMillis() + 650L
+            detailReadyAtMs = System.currentTimeMillis() + 240L
         }
-        var identity = activeIdentity()
-        var activeCookie = currentCookieHeader()
+        var identity = if (anonymous) {
+            registrar.getOrRegister(forceFresh = false, bypassCooldown = true)
+        } else {
+            activeIdentity()
+        }
+        var activeCookie = if (anonymous) null else currentCookieHeader()
         val bodyJson = JSONObject().apply {
             put("biz_param", JSONObject().apply {
                 put("detail_page_version", 0)
@@ -1961,7 +2011,11 @@ class HongguoApiClient(
                     refreshedDevice = true
                     activeCookie = null
                     runCatching {
-                        identity = registrar.getOrRegister(forceFresh = true, bypassCooldown = true)
+                        identity = if (anonymous) {
+                            registrar.registerTemporary()
+                        } else {
+                            registrar.getOrRegister(forceFresh = true, bypassCooldown = true)
+                        }
                     }
                 }
             }
@@ -2074,7 +2128,7 @@ class HongguoApiClient(
             if (shouldRefresh) {
                 refreshedDevice = true
                 runCatching {
-                    identity = registrar.getOrRegister(forceFresh = true, bypassCooldown = true)
+                    identity = registrar.registerTemporary()
                 }
                 delay(300L)
             }

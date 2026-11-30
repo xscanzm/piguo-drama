@@ -119,6 +119,36 @@ class FeedWarmCacheStore(
         return snapshot
     }
 
+    fun pruneForAccount(
+        accountKey: String,
+        excludedSeriesIds: Set<String>,
+        maxAgeMs: Long = DEFAULT_TTL_MS,
+        nowMs: Long = System.currentTimeMillis(),
+        isValid: (WarmFeedEntry) -> Boolean
+    ): List<WarmFeedEntry> {
+        val cleanAccount = accountKey.trim().ifEmpty { "guest" }
+        var changed = false
+        val snapshot = synchronized(lock) {
+            val it = entries.entries.iterator()
+            while (it.hasNext()) {
+                val item = it.next().value
+                val expired = item.cachedAt <= 0L || (nowMs - item.cachedAt) > maxAgeMs
+                val wrongAccount = item.accountKey.trim() != cleanAccount
+                if (wrongAccount || expired || item.summary.seriesId in excludedSeriesIds || !isValid(item)) {
+                    it.remove()
+                    changed = true
+                }
+            }
+            if (changed) dirty = true
+            entries.values.toList()
+        }
+        if (changed && persistOnWrite) {
+            dirty = false
+            persistSnapshot(snapshot)
+        }
+        return snapshot
+    }
+
     fun size(): Int = synchronized(lock) { entries.size }
 
     fun clear() {
@@ -151,7 +181,7 @@ class FeedWarmCacheStore(
 
     private fun persistSnapshotToFile(target: File, snapshot: List<WarmFeedEntry>) {
         runCatching {
-            target.parentFile?.mkdirs()
+            target.parentFile?.let { ensureWritableDir(it) }
             val tmp = File(target.parentFile, "${target.name}.tmp")
             tmp.writeText(json.encodeToString(snapshot), StandardCharsets.UTF_8)
             if (!tmp.renameTo(target)) {
@@ -162,6 +192,7 @@ class FeedWarmCacheStore(
     }
 
     companion object {
-        const val DEFAULT_MAX_ENTRIES = 16
+        const val DEFAULT_MAX_ENTRIES = 2
+        const val DEFAULT_TTL_MS = 4L * 60L * 60L * 1000L
     }
 }

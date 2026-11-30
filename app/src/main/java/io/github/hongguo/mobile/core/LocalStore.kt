@@ -40,10 +40,11 @@ class LocalStore(context: Context) {
     private val feedPrefsFile = File(dir, "feed_preferences.json")
     private val searchHistoryFile = File(dir, "search_history.json")
     private val resumeFile = File(dir, "resume_playback.json")
+    private val webGuestCookiesFile = File(dir, "web_guest_cookies.json")
     private val seenFeedStore = SeenFeedStore(File(dir, "seen_feed.json"))
     private val warmFeedStore = FeedWarmCacheStore(File(dir, "warm_feed_cache.json"), persistOnWrite = false)
 
-    private val _seenFeedCount = MutableStateFlow(seenFeedStore.size())
+    private val _seenFeedCount = MutableStateFlow(seenFeedStore.countWithin())
     val seenFeedCount: StateFlow<Int> = _seenFeedCount.asStateFlow()
 
     private val _warmFeedCount = MutableStateFlow(warmFeedStore.size())
@@ -246,8 +247,13 @@ class LocalStore(context: Context) {
 
     @Synchronized
     fun saveAuthSession(session: AuthSession) {
+        val prevUserId = _authSession.value?.profile?.userId?.trim().orEmpty()
+        val nextUserId = session.profile.userId.trim()
         _authSession.value = session
         writeAtomicLocked(authFile, json.encodeToString(session))
+        if (prevUserId != nextUserId) {
+            clearWarmFeedCache()
+        }
     }
 
     @Synchronized
@@ -256,6 +262,28 @@ class LocalStore(context: Context) {
         synchronized(fileWriteLock) {
             if (authFile.exists()) authFile.delete()
         }
+        clearWarmFeedCache()
+    }
+
+    fun activeAccountKey(): String =
+        _authSession.value?.profile?.userId?.trim()?.takeIf { it.isNotEmpty() } ?: "guest"
+
+    fun loadWebGuestCookies(): Map<String, String> {
+        if (!webGuestCookiesFile.exists()) return emptyMap()
+        return runCatching {
+            json.decodeFromString<Map<String, String>>(webGuestCookiesFile.readText(StandardCharsets.UTF_8))
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveWebGuestCookies(cookies: Map<String, String>) {
+        val clean = cookies.entries
+            .mapNotNull { (k, v) ->
+                val ck = k.trim()
+                val cv = v.trim()
+                if (ck.isEmpty() || cv.isEmpty()) null else ck to cv
+            }
+            .toMap()
+        persistLatestAsync(webGuestCookiesFile) { json.encodeToString(clean) }
     }
 
     @Synchronized
@@ -291,8 +319,8 @@ class LocalStore(context: Context) {
     }
 
     fun markFeedSeen(seriesId: String, recFilterInfo: String = "") {
-        val count = seenFeedStore.markSeen(seriesId, recFilterInfo)
-        _seenFeedCount.value = count
+        seenFeedStore.markSeen(seriesId, recFilterInfo)
+        _seenFeedCount.value = seenFeedStore.countWithin()
         seenWriteJob?.cancel()
         seenWriteJob = ioScope.launch {
             delay(5_000L)
@@ -397,6 +425,25 @@ class LocalStore(context: Context) {
         return remaining
     }
 
+    fun pruneWarmFeedEntriesForAccount(
+        accountKey: String,
+        excludedIds: Set<String>,
+        maxAgeMs: Long = FeedWarmCacheStore.DEFAULT_TTL_MS,
+        nowMs: Long = System.currentTimeMillis(),
+        isValid: (WarmFeedEntry) -> Boolean
+    ): List<WarmFeedEntry> {
+        val remaining = warmFeedStore.pruneForAccount(
+            accountKey = accountKey,
+            excludedSeriesIds = excludedIds,
+            maxAgeMs = maxAgeMs,
+            nowMs = nowMs,
+            isValid = isValid
+        )
+        _warmFeedCount.value = remaining.size
+        scheduleWarmFeedFlush()
+        return remaining
+    }
+
     fun clearWarmFeedCache() {
         warmFeedStore.clear()
         _warmFeedCount.value = 0
@@ -412,6 +459,22 @@ class LocalStore(context: Context) {
     }
 
     fun seenSeriesIdsSnapshot(): Set<String> = seenFeedStore.seenIdsSnapshot()
+
+    fun recentSeenSeriesIdsWithinDays(
+        days: Int = 7,
+        nowMs: Long = System.currentTimeMillis()
+    ): Set<String> = seenFeedStore.seenIdsWithin(
+        windowMs = days.coerceAtLeast(1) * 24L * 60L * 60L * 1000L,
+        nowMs = nowMs
+    )
+
+    fun recentSeenCountWithinDays(
+        days: Int = 7,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int = seenFeedStore.countWithin(
+        windowMs = days.coerceAtLeast(1) * 24L * 60L * 60L * 1000L,
+        nowMs = nowMs
+    )
 
     fun recentSeenSeriesIdsSnapshot(limit: Int = 120): Set<String> = seenFeedStore.recentSeenIdsSnapshot(limit)
 

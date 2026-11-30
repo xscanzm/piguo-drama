@@ -76,7 +76,7 @@ internal fun computeRollingPrecacheTargetCount(
 ): Int {
     if (!preloadEnabled) return 0
     if (wifiOnlyPreload && !isWifi) return 0
-    return if (isWifi) 15 else 4
+    return if (isWifi) 5 else 3
 }
 
 internal fun computeFeedLowWaterMark(
@@ -84,9 +84,9 @@ internal fun computeFeedLowWaterMark(
     wifiOnlyPreload: Boolean,
     preloadEnabled: Boolean
 ): Int {
-    if (!preloadEnabled) return 3
-    if (wifiOnlyPreload && !isWifi) return 3
-    return if (isWifi) 10 else 4
+    if (!preloadEnabled) return 2
+    if (wifiOnlyPreload && !isWifi) return 2
+    return if (isWifi) 4 else 3
 }
 
 internal fun computeFullLocalAheadCount(
@@ -96,7 +96,7 @@ internal fun computeFullLocalAheadCount(
 ): Int {
     if (!preloadEnabled) return 0
     if (wifiOnlyPreload && !isWifi) return 0
-    return if (isWifi) 8 else 1
+    return if (isWifi) 2 else 1
 }
 
 internal fun isStreamHeadSufficient(
@@ -901,7 +901,7 @@ class MediaCacheManager(
         val prefs = plan.localStore.feedPreferences.value
         val blockedTags = prefs.dislikedTags.toHashSet()
         val allTags = cand.tags + cand.categoryNames
-        if (sid in plan.localStore.recentSeenSeriesIdsSnapshot(80) ||
+        if (sid in plan.localStore.recentSeenSeriesIdsWithinDays(7) ||
             sid in prefs.dislikedSeriesIds ||
             (blockedTags.isNotEmpty() && allTags.any { it in blockedTags }) ||
             plan.localStore.history.value.any { it.seriesId == sid } ||
@@ -911,7 +911,7 @@ class MediaCacheManager(
         }
         val detail = existingDetail
             ?: api.peekSeriesDetail(sid)
-            ?: runCatching { api.fetchSeriesDetail(sid) }.getOrNull()
+            ?: runCatching { api.fetchSeriesDetail(sid, anonymous = true) }.getOrNull()
         val epIdx = detail?.episodes?.firstOrNull { it.vid == vid }?.index
             ?: cand.initialEpisodeIndex
         plan.localStore.upsertWarmFeedEntry(
@@ -920,7 +920,8 @@ class MediaCacheManager(
                 detail = detail,
                 vid = vid,
                 episodeIndex = epIdx,
-                qualityKey = quality.key
+                qualityKey = quality.key,
+                accountKey = plan.localStore.activeAccountKey()
             )
         )
         return detail
@@ -1007,12 +1008,15 @@ class MediaCacheManager(
             if (activePlan.persistWarmStore && System.currentTimeMillis() - lastPruneAtMs > 5_000L) {
                 lastPruneAtMs = System.currentTimeMillis()
                 val pruneExcluded = buildSet {
-                    addAll(activePlan.localStore.recentSeenSeriesIdsSnapshot(80))
+                    addAll(activePlan.localStore.recentSeenSeriesIdsWithinDays(7))
                     addAll(activePlan.localStore.feedPreferences.value.dislikedSeriesIds)
                     for (h in activePlan.localStore.history.value) add(h.seriesId)
                     for (f in activePlan.localStore.favorites.value) add(f.seriesId)
                 }
-                activePlan.localStore.pruneWarmFeedEntries(pruneExcluded) { entry ->
+                activePlan.localStore.pruneWarmFeedEntriesForAccount(
+                    accountKey = activePlan.localStore.activeAccountKey(),
+                    excludedIds = pruneExcluded
+                ) { entry ->
                     hasLocalFile(entry.vid, entry.qualityKey)
                 }
             }
@@ -1080,7 +1084,7 @@ class MediaCacheManager(
                             var detail = api.peekSeriesDetail(sid)
                             val vid = cand.initialVid.ifBlank {
                                 if (detail == null) {
-                                    detail = runCatching { api.fetchSeriesDetail(sid) }.getOrNull()
+                                    detail = runCatching { api.fetchSeriesDetail(sid, anonymous = true) }.getOrNull()
                                 }
                                 detail?.episodes?.getOrNull((cand.initialEpisodeIndex - 1).coerceAtLeast(0))?.vid
                                     ?: detail?.episodes?.firstOrNull()?.vid
@@ -1173,7 +1177,7 @@ class MediaCacheManager(
                 var detail = api.peekSeriesDetail(sid)
                 val vid = cand.initialVid.ifBlank {
                     if (detail == null) {
-                        detail = runCatching { api.fetchSeriesDetail(sid) }.getOrNull()
+                        detail = runCatching { api.fetchSeriesDetail(sid, anonymous = true) }.getOrNull()
                     }
                     detail?.episodes?.getOrNull((cand.initialEpisodeIndex - 1).coerceAtLeast(0))?.vid
                         ?: detail?.episodes?.firstOrNull()?.vid

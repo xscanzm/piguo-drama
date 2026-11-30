@@ -142,15 +142,26 @@ class AppUpdateAndWarmCacheTest {
     fun feedWarmCacheStorePersistsDedupesEvictsPrunesAndClears() {
         val dir = Files.createTempDirectory("warm_feed_test").toFile()
         try {
+            assertEquals(2, FeedWarmCacheStore.DEFAULT_MAX_ENTRIES)
+            assertEquals(4L * 60L * 60L * 1000L, FeedWarmCacheStore.DEFAULT_TTL_MS)
+
             val file = dir.resolve("warm_feed_cache.json")
             val store = FeedWarmCacheStore(file, maxEntries = 3)
+            val now = 1_700_000_000_000L
 
-            fun entry(sid: String, vid: String, q: String = "auto") = WarmFeedEntry(
+            fun entry(
+                sid: String,
+                vid: String,
+                q: String = "auto",
+                accountKey: String = "u1",
+                cachedAt: Long = now
+            ) = WarmFeedEntry(
                 summary = DramaSummary(seriesId = sid, title = "短剧$sid", initialVid = vid),
                 vid = vid,
                 episodeIndex = 1,
                 qualityKey = q,
-                cachedAt = 1000L
+                cachedAt = cachedAt,
+                accountKey = accountKey
             )
 
             store.upsert(entry("s1", "v1"))
@@ -166,21 +177,29 @@ class AppUpdateAndWarmCacheTest {
                 store.protectedFilenames()
             )
 
-            // Reload from disk
+            // Reload from disk with maxEntries=3 verified
             val reloaded = FeedWarmCacheStore(file, maxEntries = 3)
             assertEquals(3, reloaded.size())
             assertEquals(setOf("s2", "s3", "s4"), reloaded.seriesIdsSnapshot())
 
-            // Prune excludes s2 (already seen) and invalidates s4 (missing file)
-            val remaining = reloaded.prune(excludedSeriesIds = setOf("s2")) { it.summary.seriesId != "s4" }
-            assertEquals(listOf("s3"), remaining.map { it.summary.seriesId })
-            assertEquals(1, reloaded.size())
+            // Account isolation + 4h TTL prune with sufficient capacity to hold test cases
+            val pruneStore = FeedWarmCacheStore(file, maxEntries = 10)
+            pruneStore.upsert(entry("s_legacy", "v_leg", accountKey = "", cachedAt = now))
+            pruneStore.upsert(entry("s_other_acct", "v_oth", accountKey = "u2", cachedAt = now))
+            pruneStore.upsert(entry("s_expired", "v_exp", accountKey = "u1", cachedAt = now - FeedWarmCacheStore.DEFAULT_TTL_MS - 1L))
+            val acctRemaining = pruneStore.pruneForAccount(
+                accountKey = "u1",
+                excludedSeriesIds = setOf("s2"),
+                nowMs = now
+            ) { it.summary.seriesId != "s4" }
+            assertEquals(listOf("s3"), acctRemaining.map { it.summary.seriesId })
+            assertEquals(1, pruneStore.size())
 
             // Remove & clear
-            assertEquals(0, reloaded.remove("s3"))
-            reloaded.upsert(entry("s5", "v5"))
-            reloaded.clear()
-            assertEquals(0, reloaded.size())
+            assertEquals(0, pruneStore.remove("s3"))
+            pruneStore.upsert(entry("s5", "v5"))
+            pruneStore.clear()
+            assertEquals(0, pruneStore.size())
             assertEquals(0, FeedWarmCacheStore(file, maxEntries = 3).size())
         } finally {
             dir.deleteRecursively()

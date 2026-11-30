@@ -500,7 +500,7 @@ fun ProfileScreen(container: AppContainer) {
                 Spacer(Modifier.height(4.dp))
                 val mb = cacheBytes / (1024.0 * 1024.0)
                 Text(
-                    "当前占用 ${"%.1f".format(mb)} MB · 已预缓 $warmFeedCount 部冷启动秒开短剧",
+                    "当前占用 ${"%.1f".format(mb)} MB · 已预缓 $warmFeedCount 部同账号秒开短剧（4 小时内有效）",
                     color = TextSecondary,
                     fontSize = 12.sp
                 )
@@ -547,7 +547,7 @@ fun ProfileScreen(container: AppContainer) {
                         Button(
                             onClick = {
                                 container.localStore.clearDislikes()
-                                container.apiClient.clearDislikedRecFilters()
+                                container.apiClient.resetFeedStateForAccountChange()
                                 container.feedSessionStore.invalidateAll()
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated)
@@ -563,7 +563,7 @@ fun ProfileScreen(container: AppContainer) {
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            "已刷去重 $seenFeedCount 部剧集",
+                            "近 7 天已刷去重 $seenFeedCount 部剧集",
                             color = TextSecondary,
                             fontSize = 12.sp,
                             modifier = Modifier.weight(1f)
@@ -571,7 +571,7 @@ fun ProfileScreen(container: AppContainer) {
                         Button(
                             onClick = {
                                 container.localStore.clearSeenFeed()
-                                container.apiClient.clearSeenRecFilters()
+                                container.apiClient.resetFeedStateForAccountChange()
                                 container.feedSessionStore.invalidateAll()
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated)

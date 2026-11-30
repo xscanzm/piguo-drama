@@ -87,7 +87,8 @@ data class DramaSummary(
     val createTimeSec: Long = 0L,
     val isNewTag: Boolean = false,
     val officialRating: Float? = null,
-    val platformScore: Float? = null
+    val platformScore: Float? = null,
+    val feedEntryId: String = ""
 )
 
 data class GenreItem(
@@ -99,7 +100,9 @@ data class CatalogPageResult(
     val items: List<DramaSummary>,
     val genres: List<GenreItem>,
     val page: Int,
-    val hasMore: Boolean
+    val hasMore: Boolean,
+    val source: String = "web_feed",
+    val retryAfterSec: Int? = null
 )
 
 data class SearchCursor(
@@ -224,6 +227,7 @@ data class AccountProfile(
 data class AuthSession(
     val cookieHeader: String,
     val csrfToken: String = "",
+    val xTtToken: String = "",
     val profile: AccountProfile,
     val deviceId: String = "",
     val iid: String = "",
@@ -252,7 +256,8 @@ data class WarmFeedEntry(
     val vid: String,
     val episodeIndex: Int = 1,
     val qualityKey: String = QualityPreference.AUTO.key,
-    val cachedAt: Long = System.currentTimeMillis()
+    val cachedAt: Long = System.currentTimeMillis(),
+    val accountKey: String = ""
 )
 
 sealed class SmsSendResult {
