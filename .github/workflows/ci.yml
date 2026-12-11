@@ -23,7 +23,9 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run unit tests, Debug & Release builds (incl. DEX register budget checks)
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease -x lintVitalRelease -x lintVitalAnalyzeRelease --no-daemon
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease -x lintVitalRelease -x lintVitalAnalyzeRelease --no-daemon
 
       - name: Verify Release APK size <= 4.0 MiB
         run: |
