@@ -5,6 +5,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +26,10 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,6 +42,8 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -267,6 +275,7 @@ fun DramaQualitySheet(
     episodeDiggs: List<Long> = emptyList(),
     tags: List<String> = emptyList(),
     episodeComments: List<Long> = emptyList(),
+    onJumpToEpisode: ((Int) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -443,7 +452,13 @@ fun DramaQualitySheet(
                     baseDigg = report.baseDigg,
                     cliffEpisode = report.cliffEpisode,
                     cliffDrop = report.cliffDrop,
-                    comments = episodeComments
+                    comments = episodeComments,
+                    onJumpToEpisode = onJumpToEpisode?.let { jump ->
+                        { ep ->
+                            onDismiss()
+                            jump(ep)
+                        }
+                    }
                 )
             }
 
@@ -557,7 +572,8 @@ private fun EpisodeDiggSparklineCard(
     baseDigg: Long = 0L,
     cliffEpisode: Int = -1,
     cliffDrop: Float = 0f,
-    comments: List<Long> = emptyList()
+    comments: List<Long> = emptyList(),
+    onJumpToEpisode: ((Int) -> Unit)? = null
 ) {
     val peakSlice = if (diggs.size >= 4) diggs.drop(2) else diggs
     val peakOffset = if (diggs.size >= 4) 2 else 0
@@ -580,6 +596,8 @@ private fun EpisodeDiggSparklineCard(
         1f
     }
     val showCliff = cliffDrop >= 0.35f && cliffEpisode in 1..diggs.size
+    var selectedIdx by remember(diggs.size) { mutableIntStateOf(-1) }
+    var canvasWidthPx by remember { mutableIntStateOf(1) }
 
     Column(
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -615,6 +633,29 @@ private fun EpisodeDiggSparklineCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(92.dp)
+                .onSizeChanged { canvasWidthPx = it.width.coerceAtLeast(1) }
+                .pointerInput(diggs.size) {
+                    val n = diggs.size
+                    if (n <= 1) return@pointerInput
+                    fun indexForX(x: Float): Int =
+                        ((x / canvasWidthPx.toFloat()).coerceIn(0f, 1f) * (n - 1)).roundToInt().coerceIn(0, n - 1)
+                    detectTapGestures { offset ->
+                        selectedIdx = indexForX(offset.x)
+                    }
+                }
+                .pointerInput(diggs.size) {
+                    val n = diggs.size
+                    if (n <= 1) return@pointerInput
+                    fun indexForX(x: Float): Int =
+                        ((x / canvasWidthPx.toFloat()).coerceIn(0f, 1f) * (n - 1)).roundToInt().coerceIn(0, n - 1)
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset -> selectedIdx = indexForX(offset.x) },
+                        onHorizontalDrag = { change, _ ->
+                            change.consume()
+                            selectedIdx = indexForX(change.position.x)
+                        }
+                    )
+                }
         ) {
             val w = size.width
             val h = size.height
@@ -714,6 +755,58 @@ private fun EpisodeDiggSparklineCard(
                 val cy = yFor(diggs[ci])
                 drawCircle(color = Color.White, radius = 4.5.dp.toPx(), center = Offset(cx, cy))
                 drawCircle(color = accent, radius = 2.5.dp.toPx(), center = Offset(cx, cy))
+            }
+            if (selectedIdx in 0 until n) {
+                val sx = xFor(selectedIdx)
+                val sy = yFor(diggs[selectedIdx])
+                drawLine(
+                    color = Color.White.copy(alpha = 0.55f),
+                    start = Offset(sx, padTop),
+                    end = Offset(sx, h - padBottom),
+                    strokeWidth = 1.dp.toPx()
+                )
+                drawCircle(color = CoralRed, radius = 5.dp.toPx(), center = Offset(sx, sy))
+                drawCircle(color = Color.White, radius = 2.5.dp.toPx(), center = Offset(sx, sy))
+            }
+        }
+
+        if (selectedIdx in diggs.indices) {
+            val epNum = selectedIdx + 1
+            val selDigg = diggs[selectedIdx]
+            val selCmt = if (hasComments) comments.getOrElse(selectedIdx) { 0L } else 0L
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                val detailText = if (hasComments && selCmt > 0L) {
+                    "第${epNum}集 · 赞 ${formatCompactCount(selDigg)} · 评 ${formatCompactCount(selCmt)}"
+                } else {
+                    "第${epNum}集 · 赞 ${formatCompactCount(selDigg)}"
+                }
+                Text(
+                    text = detailText,
+                    color = TextPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f)
+                )
+                if (onJumpToEpisode != null) {
+                    Text(
+                        text = "直达第${epNum}集",
+                        color = CoralRed,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(CoralRed.copy(alpha = 0.16f))
+                            .clickable { onJumpToEpisode(epNum) }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
             }
         }
 

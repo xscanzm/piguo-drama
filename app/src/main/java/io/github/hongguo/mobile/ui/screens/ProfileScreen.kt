@@ -52,8 +52,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -62,7 +64,9 @@ import coil.compose.AsyncImage
 import io.github.hongguo.mobile.AppContainer
 import io.github.hongguo.mobile.BuildConfig
 import io.github.hongguo.mobile.R
+import io.github.hongguo.mobile.core.CrashDiagnostics
 import io.github.hongguo.mobile.core.LATEST_RELEASE_PAGE_URL
+import io.github.hongguo.mobile.core.LocalBackupManager
 import io.github.hongguo.mobile.core.QualityPreference
 import io.github.hongguo.mobile.core.UpdateStatus
 import io.github.hongguo.mobile.ui.components.PhoneLoginSheet
@@ -86,22 +90,16 @@ fun ProfileScreen(container: AppContainer) {
     val authSession by container.localStore.authSession.collectAsState()
     val feedPrefs by container.localStore.feedPreferences.collectAsState()
     val seenFeedCount by container.localStore.seenFeedCount.collectAsState()
-    val warmFeedCount by container.localStore.warmFeedCount.collectAsState()
     val updateStatus by container.updateManager.status.collectAsState()
     val syncing by container.accountManager.syncing.collectAsState()
     val sessionExpired by container.accountManager.sessionExpired.collectAsState()
-    var cacheBytes by remember { mutableLongStateOf(0L) }
     var showQrLogin by remember { mutableStateOf(false) }
     var showPhoneLogin by remember { mutableStateOf(false) }
     var showWebLogin by remember { mutableStateOf(false) }
     var syncToast by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(warmFeedCount) {
-        cacheBytes = withContext(Dispatchers.IO) { container.mediaCache.getCacheSizeBytes() }
-    }
-
     val qualityPref = QualityPreference.entries.firstOrNull { it.key == settings.quality } ?: QualityPreference.AUTO
-    val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+    val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
@@ -320,27 +318,31 @@ fun ProfileScreen(container: AppContainer) {
                 .background(SurfaceDark)
                 .padding(14.dp)
         ) {
-            Text("默认倍速（播放画面长按可临时 2.0x）", color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text("默认倍速（播放画面长按可临时 2.0x / 3.0x）", color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                speeds.forEach { spd ->
-                    val selected = kotlin.math.abs(spd - settings.playbackSpeed) < 0.01f
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (selected) CoralRed else SurfaceElevated)
-                            .clickable { container.localStore.updateSettings { it.copy(playbackSpeed = spd) } }
-                            .padding(vertical = 10.dp, horizontal = 2.dp)
-                    ) {
-                        Text(
-                            text = "${spd}x",
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
-                        )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                speeds.chunked(4).forEach { speedRow ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        speedRow.forEach { spd ->
+                            val selected = kotlin.math.abs(spd - settings.playbackSpeed) < 0.01f
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) CoralRed else SurfaceElevated)
+                                    .clickable { container.localStore.updateSettings { it.copy(playbackSpeed = spd) } }
+                                    .padding(vertical = 10.dp, horizontal = 2.dp)
+                            ) {
+                                Text(
+                                    text = "${spd}x",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -484,43 +486,36 @@ fun ProfileScreen(container: AppContainer) {
                     colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = CoralRed)
                 )
             }
+            ProfileSettingSwitchRow(
+                title = "清屏底部细进度条",
+                subtitle = "清屏沉浸状态下在画面底边显示 1.5dp 细播放进度线",
+                checked = settings.showAutoCleanProgressLine,
+                onCheckedChange = { checked ->
+                    container.localStore.updateSettings { it.copy(showAutoCleanProgressLine = checked) }
+                }
+            )
+            ProfileSettingSwitchRow(
+                title = "自动跳过最后 5 秒片尾",
+                subtitle = "单集时长大于 20 秒且开启连播时提前切至下一集",
+                checked = settings.skipEndingSec > 0,
+                onCheckedChange = { checked ->
+                    container.localStore.updateSettings { it.copy(skipEndingSec = if (checked) 5 else 0) }
+                }
+            )
+            ProfileSettingSwitchRow(
+                title = "切出桌面自动小窗 (Android 12+)",
+                subtitle = "播放中直接上滑返回桌面时自动缩进系统小窗",
+                checked = settings.autoPipOnLeave,
+                onCheckedChange = { checked ->
+                    container.localStore.updateSettings { it.copy(autoPipOnLeave = checked) }
+                }
+            )
         }
 
-        // Cache & feed preferences card
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(SurfaceDark)
-                .padding(14.dp)
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("视频缓冲缓存", color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(4.dp))
-                val mb = cacheBytes / (1024.0 * 1024.0)
-                Text(
-                    "当前占用 ${"%.1f".format(mb)} MB · 已预缓 $warmFeedCount 部同账号秒开短剧（4 小时内有效）",
-                    color = TextSecondary,
-                    fontSize = 12.sp
-                )
-            }
-            Button(
-                onClick = {
-                    scope.launch {
-                        val refreshed = withContext(Dispatchers.IO) {
-                            container.mediaCache.clearAllCache()
-                            container.localStore.clearWarmFeedCache()
-                            container.mediaCache.getCacheSizeBytes()
-                        }
-                        cacheBytes = refreshed
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated)
-            ) {
-                Text("清理", color = TextPrimary)
-            }
-        }
+        ProfileStorageAndBackupSection(
+            container = container,
+            onMessage = { syncToast = it }
+        )
 
         val hasDislikes = feedPrefs.dislikedSeriesIds.isNotEmpty() || feedPrefs.dislikedTags.isNotEmpty()
         if (hasDislikes || seenFeedCount > 0) {
@@ -791,5 +786,217 @@ fun ProfileScreen(container: AppContainer) {
                 syncToast = "官网登录成功，已开启账号推荐流"
             }
         )
+    }
+}
+
+@Composable
+private fun ProfileSettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = TextPrimary, fontSize = 15.sp)
+            Text(subtitle, color = TextSecondary, fontSize = 12.sp)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = CoralRed)
+        )
+    }
+}
+
+@Composable
+private fun ProfileStorageAndBackupSection(
+    container: AppContainer,
+    onMessage: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    val warmFeedCount by container.localStore.warmFeedCount.collectAsState()
+    val offlinePins by container.localStore.offlinePins.collectAsState()
+    var cacheBytes by remember { mutableLongStateOf(0L) }
+    var lastCrashReport by remember { mutableStateOf(CrashDiagnostics.readLastCrash(context)) }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                val payload = LocalBackupManager.exportToJson(container.localStore)
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(payload.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error("无法写入目标文件")
+            }
+            withContext(Dispatchers.Main) {
+                onMessage(
+                    if (res.isSuccess) "已导出设置、历史与追剧备份（不含登录凭据）"
+                    else "导出失败：${res.exceptionOrNull()?.message ?: "未知错误"}"
+                )
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                val raw = context.contentResolver.openInputStream(uri)?.use { input ->
+                    input.readBytes().toString(Charsets.UTF_8)
+                } ?: error("无法读取备份文件")
+                LocalBackupManager.importFromJson(raw, container.localStore)
+            }
+            withContext(Dispatchers.Main) {
+                onMessage(
+                    res.fold(
+                        onSuccess = { summary -> "已恢复 ${summary.historyCount} 条历史 · ${summary.favoritesCount} 部追剧" },
+                        onFailure = { "导入失败：${it.message ?: "格式无效"}" }
+                    )
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(warmFeedCount, offlinePins.size) {
+        cacheBytes = withContext(Dispatchers.IO) { container.mediaCache.getCacheSizeBytes() }
+    }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(SurfaceDark)
+            .padding(14.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("视频缓冲与离线缓存", color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                val mb = cacheBytes / (1024.0 * 1024.0)
+                Text(
+                    "共占用 ${"%.1f".format(mb)} MB · 已预缓 $warmFeedCount 部秒开剧 · 离线固定 ${offlinePins.size} 集",
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = {
+                    scope.launch {
+                        val refreshed = withContext(Dispatchers.IO) {
+                            container.mediaCache.clearAllCache(includeOffline = false)
+                            container.localStore.clearWarmFeedCache()
+                            container.mediaCache.getCacheSizeBytes()
+                        }
+                        cacheBytes = refreshed
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("仅清缓冲（留离线）", color = TextPrimary, fontSize = 12.sp)
+            }
+            OutlinedButton(
+                onClick = {
+                    scope.launch {
+                        val refreshed = withContext(Dispatchers.IO) {
+                            container.mediaCache.clearAllCache(includeOffline = true)
+                            container.localStore.clearOfflinePins()
+                            container.localStore.clearWarmFeedCache()
+                            container.mediaCache.getCacheSizeBytes()
+                        }
+                        cacheBytes = refreshed
+                    }
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("全部清空", color = TextSecondary, fontSize = 12.sp)
+            }
+        }
+    }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(SurfaceDark)
+            .padding(14.dp)
+    ) {
+        Text("本地数据备份与迁移", color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            "导出/导入设置、观看历史、追剧与屏蔽标签 JSON（不含 Cookie 或 Token）",
+            color = TextSecondary,
+            fontSize = 12.sp
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = { exportBackupLauncher.launch("piguo_drama_backup.json") },
+                colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("导出 JSON 备份", color = TextPrimary, fontSize = 12.5.sp)
+            }
+            OutlinedButton(
+                onClick = { importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("恢复 JSON 备份", color = TextPrimary, fontSize = 12.5.sp)
+            }
+        }
+    }
+
+    lastCrashReport?.let { report ->
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(SurfaceDark)
+                .padding(14.dp)
+        ) {
+            Text("检测到上次异常诊断日志（已脱敏）", color = CoralRed, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = report.lineSequence().take(4).joinToString("\n"),
+                color = TextSecondary,
+                fontSize = 11.sp
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(report))
+                        onMessage("已复制脱敏崩溃日志到剪贴板")
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("复制诊断日志", color = TextPrimary, fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        CrashDiagnostics.clearLastCrash(context)
+                        lastCrashReport = null
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("清除", color = TextSecondary, fontSize = 12.sp)
+                }
+            }
+        }
     }
 }

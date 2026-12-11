@@ -4,11 +4,15 @@ package io.github.hongguo.mobile.ui.components
 import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.content.FileProvider
+import io.github.hongguo.mobile.core.openOutputStreamEnsuringParent
+import java.io.File
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -52,6 +56,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -536,6 +541,7 @@ fun QrLoginSheet(
                 )
             }
 
+            val isLegacyAndroid = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -547,10 +553,10 @@ fun QrLoginSheet(
                         scope.launch {
                             val ok = saveQrPngToGallery(context, bytes)
                             savedOnce = ok
-                            saveFeedback = if (ok) {
-                                "二维码已保存到系统相册（Pictures/Hongguo）"
-                            } else {
-                                "保存相册失败，请直接截屏后去扫一扫选图"
+                            saveFeedback = when {
+                                ok && isLegacyAndroid -> "已弹出系统分享，请保存图片或直接发送到红果/抖音扫一扫"
+                                ok -> "二维码已保存到系统相册（Pictures/Hongguo）"
+                                else -> "保存相册失败，请直接截屏后去扫一扫选图"
                             }
                         }
                     },
@@ -559,7 +565,11 @@ fun QrLoginSheet(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
-                        text = if (savedOnce) "已保存相册" else "保存二维码到相册",
+                        text = when {
+                            isLegacyAndroid -> "分享 / 保存二维码"
+                            savedOnce -> "已保存相册"
+                            else -> "保存二维码到相册"
+                        },
                         color = Color.White,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold
@@ -629,7 +639,36 @@ fun QrLoginSheet(
 
 private suspend fun saveQrPngToGallery(context: Context, pngBytes: ByteArray): Boolean =
     withContext(Dispatchers.IO) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@withContext false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return@withContext runCatching {
+                val shareDir = File(context.cacheDir, "shared")
+                shareDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.startsWith("hongguo_qr_") &&
+                        System.currentTimeMillis() - f.lastModified() > 600_000L
+                    ) {
+                        f.delete()
+                    }
+                }
+                val file = File(shareDir, "hongguo_qr_${System.currentTimeMillis()}.png")
+                file.openOutputStreamEnsuringParent().use { out ->
+                    out.write(pngBytes)
+                    out.flush()
+                }
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "image/png"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val chooser = Intent.createChooser(shareIntent, "保存或分享登录二维码").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                withContext(Dispatchers.Main) {
+                    context.startActivity(chooser)
+                }
+                true
+            }.getOrDefault(false)
+        }
         runCatching {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
@@ -752,6 +791,25 @@ fun WebLoginDialog(
         while (true) {
             delay(1200L)
             inspectCookies()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            val wv = webViewRef
+            webViewRef = null
+            if (wv != null) {
+                runCatching {
+                    wv.evaluateJavascript(
+                        "try{if(window.__hgLoginPoll){clearInterval(window.__hgLoginPoll);window.__hgLoginPoll=null;}}catch(e){}",
+                        null
+                    )
+                    wv.stopLoading()
+                    wv.loadUrl("about:blank")
+                    wv.removeAllViews()
+                    wv.destroy()
+                }
+            }
         }
     }
 

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Port of CENC-AES-CTR MP4 sample decryptor & moov box rebuilder from jackotom/hongguo-drama src/native/hongguo.js.
+// Streaming constant-memory CENC-AES-CTR MP4 sample decryptor & moov box rebuilder.
 package io.github.hongguo.mobile.core
 
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -17,6 +18,17 @@ object Mp4CencDecryptor {
     private val CONTAINER_TYPES = setOf("moov", "trak", "mdia", "minf", "stbl", "edts", "dinf", "udta", "meta")
     private val PRUNED_TYPES = setOf("senc", "saio", "saiz", "sgpd", "sbgp")
 
+    private const val MAX_MOOV_BYTES = 32L * 1024L * 1024L
+    private const val MAX_TABLE_ENTRIES = 2_000_000
+    private const val STREAM_BUFFER_SIZE = 64 * 1024
+
+    private data class TopBox(
+        val typ: String,
+        val off: Long,
+        val size: Long,
+        val hdr: Int
+    )
+
     private class Mp4Box(
         val typ: String,
         val off: Int,
@@ -24,6 +36,37 @@ object Mp4CencDecryptor {
         val hdr: Int,
         var children: List<Mp4Box>?
     )
+
+    private data class EncryptedSpan(
+        val offset: Long,
+        val length: Int,
+        val iv16: ByteArray
+    )
+
+    private interface RandomReader {
+        val length: Long
+        fun readAt(offset: Long, dst: ByteArray, dstOff: Int, len: Int)
+    }
+
+    private class ByteArrayReader(private val data: ByteArray) : RandomReader {
+        override val length: Long = data.size.toLong()
+        override fun readAt(offset: Long, dst: ByteArray, dstOff: Int, len: Int) {
+            System.arraycopy(data, offset.toInt(), dst, dstOff, len)
+        }
+    }
+
+    private class RafReader(private val raf: RandomAccessFile) : RandomReader {
+        override val length: Long = raf.length()
+        override fun readAt(offset: Long, dst: ByteArray, dstOff: Int, len: Int) {
+            raf.seek(offset)
+            var done = 0
+            while (done < len) {
+                val n = raf.read(dst, dstOff + done, len - done)
+                if (n <= 0) error("MP4 文件读取意外结束")
+                done += n
+            }
+        }
+    }
 
     private fun readU32(data: ByteArray, off: Int): Long =
         ByteBuffer.wrap(data, off, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
@@ -33,6 +76,35 @@ object Mp4CencDecryptor {
 
     private fun writeU32(data: ByteArray, off: Int, value: Long) {
         ByteBuffer.wrap(data, off, 4).order(ByteOrder.BIG_ENDIAN).putInt(value.toInt())
+    }
+
+    private fun writeU64(data: ByteArray, off: Int, value: Long) {
+        ByteBuffer.wrap(data, off, 8).order(ByteOrder.BIG_ENDIAN).putLong(value)
+    }
+
+    private fun scanTopBoxes(reader: RandomReader): List<TopBox> {
+        val total = reader.length
+        val boxes = ArrayList<TopBox>()
+        val hdrBuf = ByteArray(16)
+        var off = 0L
+        while (off + 8L <= total) {
+            reader.readAt(off, hdrBuf, 0, 8)
+            var size = readU32(hdrBuf, 0)
+            val typ = String(hdrBuf, 4, 4, StandardCharsets.ISO_8859_1)
+            var hdr = 8
+            if (size == 1L) {
+                if (off + 16L > total) break
+                reader.readAt(off + 8L, hdrBuf, 8, 8)
+                size = readU64(hdrBuf, 8)
+                hdr = 16
+            } else if (size == 0L) {
+                size = total - off
+            }
+            if (size < hdr.toLong() || off + size > total) break
+            boxes.add(TopBox(typ, off, size, hdr))
+            off += size
+        }
+        return boxes
     }
 
     private fun parseBoxes(data: ByteArray, start: Int, end: Int): List<Mp4Box> {
@@ -49,7 +121,7 @@ object Mp4CencDecryptor {
             } else if (size == 0L) {
                 size = (end - off).toLong()
             }
-            if (size < hdr || off + size > end) break
+            if (size < hdr || size > (end - off).toLong()) break
             val sz = size.toInt()
             val children = if (typ in CONTAINER_TYPES) parseBoxes(data, off + hdr, off + sz) else null
             boxes.add(Mp4Box(typ, off, sz, hdr, children))
@@ -79,8 +151,135 @@ object Mp4CencDecryptor {
         return Mp4Box(box.typ, box.off, box.size, box.hdr, prunedChildren)
     }
 
-    private fun rebuildMoov(data: ByteArray, moovOff: Int, moovSize: Int, top: List<Mp4Box>): ByteArray {
-        val moovBox = top.firstOrNull { it.typ == "moov" } ?: error("no moov box")
+    private fun extractEncryptedSpans(
+        moovBytes: ByteArray,
+        moovTree: List<Mp4Box>,
+        totalFileLen: Long
+    ): List<EncryptedSpan> {
+        val allBoxes = ArrayList<Mp4Box>()
+        walkBoxes(moovTree, allBoxes)
+        val stbls = allBoxes.filter { it.typ == "stbl" }
+        val spans = ArrayList<EncryptedSpan>()
+
+        for (stbl in stbls) {
+            val children = stbl.children ?: continue
+            val stsz = children.firstOrNull { it.typ == "stsz" } ?: continue
+            val stco = children.firstOrNull { it.typ == "stco" }
+            val co64 = children.firstOrNull { it.typ == "co64" }
+            if (stco == null && co64 == null) continue
+            val stsc = children.firstOrNull { it.typ == "stsc" } ?: continue
+            val senc = children.firstOrNull { it.typ == "senc" } ?: continue
+
+            if (stsz.size < 20) continue
+            val ss = readU32(moovBytes, stsz.off + 12)
+            val nLong = readU32(moovBytes, stsz.off + 16)
+            require(nLong in 0L..MAX_TABLE_ENTRIES.toLong()) { "MP4 stsz 条目数异常: $nLong" }
+            val n = nLong.toInt()
+            if (ss == 0L) {
+                require(20L + nLong * 4L <= stsz.size.toLong()) { "MP4 stsz 数据截断" }
+            }
+            val sizes = IntArray(n) { i ->
+                val rawSz = if (ss == 0L) readU32(moovBytes, stsz.off + 20 + i * 4) else ss
+                require(rawSz in 0L..Int.MAX_VALUE.toLong()) { "MP4 sample 大小异常: $rawSz" }
+                rawSz.toInt()
+            }
+
+            val chunkOffs: LongArray
+            if (stco != null) {
+                if (stco.size < 16) continue
+                val ncLong = readU32(moovBytes, stco.off + 12)
+                require(ncLong in 0L..MAX_TABLE_ENTRIES.toLong() && 16L + ncLong * 4L <= stco.size.toLong()) {
+                    "MP4 stco 数据异常"
+                }
+                val nc = ncLong.toInt()
+                chunkOffs = LongArray(nc) { i -> readU32(moovBytes, stco.off + 16 + i * 4) }
+            } else {
+                val c64 = co64!!
+                if (c64.size < 16) continue
+                val ncLong = readU32(moovBytes, c64.off + 12)
+                require(ncLong in 0L..MAX_TABLE_ENTRIES.toLong() && 16L + ncLong * 8L <= c64.size.toLong()) {
+                    "MP4 co64 数据异常"
+                }
+                val nc = ncLong.toInt()
+                chunkOffs = LongArray(nc) { i -> readU64(moovBytes, c64.off + 16 + i * 8) }
+            }
+            val nc = chunkOffs.size
+
+            if (stsc.size < 16) continue
+            val nsLong = readU32(moovBytes, stsc.off + 12)
+            require(nsLong in 0L..MAX_TABLE_ENTRIES.toLong() && 16L + nsLong * 12L <= stsc.size.toLong()) {
+                "MP4 stsc 数据异常"
+            }
+            val ns = nsLong.toInt()
+            val stscFirst = IntArray(ns)
+            val stscSpc = IntArray(ns)
+            for (i in 0 until ns) {
+                val fc = readU32(moovBytes, stsc.off + 16 + i * 12)
+                val spc = readU32(moovBytes, stsc.off + 20 + i * 12)
+                require(fc in 1L..Int.MAX_VALUE.toLong() && spc in 0L..MAX_TABLE_ENTRIES.toLong()) {
+                    "MP4 stsc 索引异常"
+                }
+                stscFirst[i] = fc.toInt()
+                stscSpc[i] = spc.toInt()
+            }
+
+            if (senc.size < 16) continue
+            val sencFlags = readU32(moovBytes, senc.off + 8) and 0xFFFFFFL
+            if ((sencFlags and 0x02L) != 0L) {
+                throw UnsupportedOperationException("暂不支持 subsample 加密片源")
+            }
+            val scLong = readU32(moovBytes, senc.off + 12)
+            require(scLong in 0L..MAX_TABLE_ENTRIES.toLong()) { "MP4 senc 条目数异常: $scLong" }
+            val sc = scLong.toInt()
+            val sencPayload = senc.size - 16
+            val ivSize = if (sc > 0 && sencPayload >= sc.toLong() * 16L) 16 else 8
+
+            val chunkSpc = IntArray(nc) { 1 }
+            for (i in 0 until ns) {
+                val fc = stscFirst[i]
+                val spc = stscSpc[i]
+                val nxt = if (i + 1 < ns) stscFirst[i + 1] else (nc + 1)
+                for (ci in (fc - 1) until minOf(nxt - 1, nc)) {
+                    if (ci >= 0) chunkSpc[ci] = spc
+                }
+            }
+
+            val sampleOffs = LongArray(n)
+            var si = 0
+            for (ci in 0 until nc) {
+                var off = chunkOffs[ci]
+                val spc = chunkSpc[ci]
+                for (s in 0 until spc) {
+                    if (si >= n) break
+                    sampleOffs[si] = off
+                    off += sizes[si].toLong()
+                    si++
+                }
+            }
+
+            val count = minOf(si, sc)
+            require(count.toLong() * ivSize.toLong() <= sencPayload.toLong()) { "MP4 senc 数据截断" }
+            for (i in 0 until count) {
+                val off = sampleOffs[i]
+                val sz = sizes[i]
+                if (off < 0L || sz <= 0 || off + sz.toLong() > totalFileLen) continue
+                val ivBuf = ByteArray(16)
+                System.arraycopy(moovBytes, senc.off + 16 + i * ivSize, ivBuf, 0, ivSize)
+                spans.add(EncryptedSpan(off, sz, ivBuf))
+            }
+        }
+
+        spans.sortBy { it.offset }
+        return spans
+    }
+
+    private fun rebuildMoov(
+        moovBytes: ByteArray,
+        moovFileOff: Long,
+        moovFileSize: Long,
+        moovTree: List<Mp4Box>
+    ): ByteArray {
+        val moovBox = moovTree.firstOrNull { it.typ == "moov" } ?: error("no moov box")
         val tree = clonePruned(moovBox)
         val all = ArrayList<Mp4Box>()
         walkChildren(tree, all)
@@ -88,22 +287,33 @@ object Mp4CencDecryptor {
         val patches = HashMap<Int, ByteArray>()
         for (b in all) {
             if (b.typ == "stsd") {
+                require(b.size >= 16) { "MP4 stsd 头部截断" }
                 val content = b.off + 8
-                val count = readU32(data, content + 4).toInt()
+                val countLong = readU32(moovBytes, content + 4)
+                require(countLong in 0L..1024L) { "MP4 stsd 条目数异常: $countLong" }
+                val count = countLong.toInt()
                 var p = content + 8
-                val entries = ArrayList<ByteArray>()
+                val stsdEnd = b.off + b.size
+                val entries = ArrayList<ByteArray>(count)
                 for (i in 0 until count) {
-                    val esize = readU32(data, p).toInt()
-                    val etyp = String(data, p + 4, 4, StandardCharsets.ISO_8859_1)
+                    require(p + 8 <= stsdEnd) { "MP4 stsd sample entry 越界" }
+                    val esizeLong = readU32(moovBytes, p)
+                    require(esizeLong in 8L..(stsdEnd - p).toLong()) { "MP4 stsd entry 大小异常" }
+                    val esize = esizeLong.toInt()
+                    val etyp = String(moovBytes, p + 4, 4, StandardCharsets.ISO_8859_1)
                     if (etyp == "encv" || etyp == "enca") {
                         val hdrSize = if (etyp == "encv") 78 else 28
-                        val children = parseBoxes(data, p + 8 + hdrSize, p + esize)
+                        require(8 + hdrSize <= esize) { "MP4 加密 sample entry 截断" }
+                        val children = parseBoxes(moovBytes, p + 8 + hdrSize, p + esize)
                         var newType = "mp4a"
                         if (etyp == "encv") {
                             val sinf = children.firstOrNull { it.typ == "sinf" }
-                            val frma = sinf?.let { parseBoxes(data, it.off + it.hdr, it.off + it.size).firstOrNull { c -> c.typ == "frma" } }
+                            val frma = sinf?.let {
+                                parseBoxes(moovBytes, it.off + it.hdr, it.off + it.size)
+                                    .firstOrNull { c -> c.typ == "frma" }
+                            }
                             val original = if (frma != null && frma.size == frma.hdr + 4) {
-                                String(data, frma.off + frma.hdr, 4, StandardCharsets.ISO_8859_1)
+                                String(moovBytes, frma.off + frma.hdr, 4, StandardCharsets.ISO_8859_1)
                             } else null
                             val hasAvc = children.any { it.typ == "avcC" }
                             val hasHevc = children.any { it.typ == "hvcC" }
@@ -117,11 +327,11 @@ object Mp4CencDecryptor {
                         val entry = ByteArray(8 + hdrSize)
                         val typeBytes = newType.toByteArray(StandardCharsets.ISO_8859_1)
                         System.arraycopy(typeBytes, 0, entry, 4, 4)
-                        System.arraycopy(data, p + 8, entry, 8, hdrSize)
+                        System.arraycopy(moovBytes, p + 8, entry, 8, hdrSize)
                         val extraBos = ByteArrayOutputStream()
                         for (child in children) {
                             if (child.typ != "sinf") {
-                                extraBos.write(data, child.off, child.size)
+                                extraBos.write(moovBytes, child.off, child.size)
                             }
                         }
                         val extra = extraBos.toByteArray()
@@ -129,12 +339,12 @@ object Mp4CencDecryptor {
                         writeU32(fullEntry, 0, fullEntry.size.toLong())
                         entries.add(fullEntry)
                     } else {
-                        entries.add(data.copyOfRange(p, p + esize))
+                        entries.add(moovBytes.copyOfRange(p, p + esize))
                     }
                     p += esize
                 }
                 val stsdHdr = ByteArray(16)
-                System.arraycopy(data, b.off, stsdHdr, 0, 16)
+                System.arraycopy(moovBytes, b.off, stsdHdr, 0, 16)
                 writeU32(stsdHdr, 12, entries.size.toLong())
                 val fullStsd = ByteHelpers.concat(stsdHdr, *entries.toTypedArray())
                 writeU32(fullStsd, 0, fullStsd.size.toLong())
@@ -143,11 +353,11 @@ object Mp4CencDecryptor {
         }
 
         fun serialize(box: Mp4Box): ByteArray {
-            val ch = box.children ?: return patches[box.off] ?: data.copyOfRange(box.off, box.off + box.size)
+            val ch = box.children ?: return patches[box.off] ?: moovBytes.copyOfRange(box.off, box.off + box.size)
             val bos = ByteArrayOutputStream()
             for (c in ch) bos.write(serialize(c))
             val body = bos.toByteArray()
-            val hdrb = data.copyOfRange(box.off, box.off + box.hdr)
+            val hdrb = moovBytes.copyOfRange(box.off, box.off + box.hdr)
             if (box.hdr == 8) {
                 writeU32(hdrb, 0, (8 + body.size).toLong())
             } else {
@@ -158,14 +368,27 @@ object Mp4CencDecryptor {
         }
 
         val first = serialize(tree)
-        val delta = moovSize - first.size
+        val delta = moovFileSize - first.size.toLong()
+        val moovEnd = moovFileOff + moovFileSize
         for (b in all) {
-            if (b.typ == "stco") {
-                val nc = readU32(data, b.off + 12).toInt()
-                for (i in 0 until nc) {
-                    val v = readU32(data, b.off + 16 + i * 4)
-                    if (v >= moovOff + moovSize) {
-                        writeU32(data, b.off + 16 + i * 4, v - delta)
+            if (b.typ == "stco" && b.size >= 16) {
+                val nc = readU32(moovBytes, b.off + 12).toInt()
+                if (16L + nc.toLong() * 4L <= b.size.toLong()) {
+                    for (i in 0 until nc) {
+                        val v = readU32(moovBytes, b.off + 16 + i * 4)
+                        if (v >= moovEnd && v >= delta) {
+                            writeU32(moovBytes, b.off + 16 + i * 4, v - delta)
+                        }
+                    }
+                }
+            } else if (b.typ == "co64" && b.size >= 16) {
+                val nc = readU32(moovBytes, b.off + 12).toInt()
+                if (16L + nc.toLong() * 8L <= b.size.toLong()) {
+                    for (i in 0 until nc) {
+                        val v = readU64(moovBytes, b.off + 16 + i * 8)
+                        if (v >= moovEnd && v >= delta) {
+                            writeU64(moovBytes, b.off + 16 + i * 8, v - delta)
+                        }
                     }
                 }
             }
@@ -173,110 +396,99 @@ object Mp4CencDecryptor {
         return serialize(tree)
     }
 
-    private fun decryptAndWrite(data: ByteArray, key16: ByteArray, out: OutputStream) {
-        val total = data.size
-        val top = parseBoxes(data, 0, total)
-        val moov = top.firstOrNull { it.typ == "moov" } ?: error("no moov box found in MP4")
+    private fun copyPlainRange(
+        reader: RandomReader,
+        out: OutputStream,
+        start: Long,
+        end: Long,
+        buf: ByteArray
+    ) {
+        var pos = start
+        while (pos < end) {
+            val chunk = minOf(buf.size.toLong(), end - pos).toInt()
+            reader.readAt(pos, buf, 0, chunk)
+            out.write(buf, 0, chunk)
+            pos += chunk.toLong()
+        }
+    }
 
-        val allBoxes = ArrayList<Mp4Box>()
-        walkBoxes(top, allBoxes)
-        val stbls = allBoxes.filter { it.typ == "stbl" }
+    private fun decryptStreamed(reader: RandomReader, key16: ByteArray, out: OutputStream) {
+        val total = reader.length
+        val topBoxes = scanTopBoxes(reader)
+        val moovBox = topBoxes.firstOrNull { it.typ == "moov" } ?: error("no moov box found in MP4")
+        require(moovBox.size in 16L..MAX_MOOV_BYTES) { "MP4 moov 大小异常: ${moovBox.size}" }
+
+        val moovBytes = ByteArray(moovBox.size.toInt())
+        reader.readAt(moovBox.off, moovBytes, 0, moovBytes.size)
+        val moovTree = parseBoxes(moovBytes, 0, moovBytes.size)
+        val spans = extractEncryptedSpans(moovBytes, moovTree, total)
+        val newMoov = rebuildMoov(moovBytes, moovBox.off, moovBox.size, moovTree)
 
         val cipher = Cipher.getInstance("AES/CTR/NoPadding")
         val keySpec = SecretKeySpec(key16, "AES")
-        val ivBuf = ByteArray(16)
+        val inBuf = ByteArray(STREAM_BUFFER_SIZE)
+        val outBuf = ByteArray(STREAM_BUFFER_SIZE + 32)
+        var spanIdx = 0
 
-        for (stbl in stbls) {
-            val children = stbl.children ?: continue
-            val stsz = children.firstOrNull { it.typ == "stsz" } ?: continue
-            val stco = children.firstOrNull { it.typ == "stco" } ?: continue
-            val stsc = children.firstOrNull { it.typ == "stsc" } ?: continue
-            val senc = children.firstOrNull { it.typ == "senc" } ?: continue
-
-            val ss = readU32(data, stsz.off + 12).toInt()
-            val n = readU32(data, stsz.off + 16).toInt()
-            val sizes = IntArray(n) { i ->
-                if (ss == 0) readU32(data, stsz.off + 20 + i * 4).toInt() else ss
-            }
-
-            val nc = readU32(data, stco.off + 12).toInt()
-            val chunkOffs = IntArray(nc) { i -> readU32(data, stco.off + 16 + i * 4).toInt() }
-
-            val ns = readU32(data, stsc.off + 12).toInt()
-            val stscFirst = IntArray(ns)
-            val stscSpc = IntArray(ns)
-            for (i in 0 until ns) {
-                stscFirst[i] = readU32(data, stsc.off + 16 + i * 12).toInt()
-                stscSpc[i] = readU32(data, stsc.off + 20 + i * 12).toInt()
-            }
-
-            val sc = readU32(data, senc.off + 12).toInt()
-            val chunkSpc = IntArray(nc) { 1 }
-            for (i in 0 until ns) {
-                val fc = stscFirst[i]
-                val spc = stscSpc[i]
-                val nxt = if (i + 1 < ns) stscFirst[i + 1] else (nc + 1)
-                for (ci in (fc - 1) until minOf(nxt - 1, nc)) {
-                    if (ci >= 0) chunkSpc[ci] = spc
-                }
-            }
-
-            val sampleOffs = IntArray(n)
-            var si = 0
-            for (ci in 0 until nc) {
-                var off = chunkOffs[ci]
-                val spc = chunkSpc[ci]
-                for (s in 0 until spc) {
-                    if (si >= n) break
-                    sampleOffs[si] = off
-                    off += sizes[si]
-                    si++
-                }
-            }
-
-            val count = minOf(si, sc)
-            for (i in 0 until count) {
-                val off = sampleOffs[i]
-                val sz = sizes[i]
-                if (off < 0 || sz <= 0 || off + sz > total) continue
-                System.arraycopy(data, senc.off + 16 + i * 8, ivBuf, 0, 8)
-                ivBuf.fill(0, 8, 16)
-                cipher.init(Cipher.DECRYPT_MODE, keySpec, IvParameterSpec(ivBuf))
-                val plain = cipher.doFinal(data, off, sz)
-                System.arraycopy(plain, 0, data, off, sz)
-            }
-        }
-
-        val newMoov = rebuildMoov(data, moov.off, moov.size, top)
-        var off = 0
-        while (off < total) {
-            var size = readU32(data, off)
-            val typ = String(data, off + 4, 4, StandardCharsets.ISO_8859_1)
-            if (size == 1L) {
-                size = readU64(data, off + 8)
-            } else if (size == 0L) {
-                size = (total - off).toLong()
-            }
-            if (size <= 0 || off + size > total) break
-            if (typ == "moov") {
+        for (box in topBoxes) {
+            if (box.typ == "moov") {
                 out.write(newMoov)
-            } else {
-                out.write(data, off, size.toInt())
+                val boxEnd = box.off + box.size
+                while (spanIdx < spans.size && spans[spanIdx].offset < boxEnd) {
+                    spanIdx++
+                }
+                continue
             }
-            off += size.toInt()
+
+            var cursor = box.off
+            val boxEnd = box.off + box.size
+            while (spanIdx < spans.size && spans[spanIdx].offset < boxEnd) {
+                val span = spans[spanIdx]
+                if (span.offset + span.length.toLong() <= cursor) {
+                    spanIdx++
+                    continue
+                }
+                val effectiveStart = maxOf(cursor, span.offset)
+                if (effectiveStart > cursor) {
+                    copyPlainRange(reader, out, cursor, effectiveStart, inBuf)
+                    cursor = effectiveStart
+                }
+                val effectiveEnd = minOf(boxEnd, span.offset + span.length.toLong())
+                if (effectiveStart == span.offset && effectiveEnd == span.offset + span.length.toLong()) {
+                    cipher.init(Cipher.DECRYPT_MODE, keySpec, IvParameterSpec(span.iv16))
+                    var rem = span.length
+                    var readPos = effectiveStart
+                    while (rem > 0) {
+                        val chunk = minOf(inBuf.size, rem)
+                        reader.readAt(readPos, inBuf, 0, chunk)
+                        val produced = cipher.update(inBuf, 0, chunk, outBuf, 0)
+                        if (produced > 0) out.write(outBuf, 0, produced)
+                        readPos += chunk.toLong()
+                        rem -= chunk
+                    }
+                    val tail = cipher.doFinal(outBuf, 0)
+                    if (tail > 0) out.write(outBuf, 0, tail)
+                    cursor = effectiveEnd
+                }
+                spanIdx++
+            }
+            if (cursor < boxEnd) {
+                copyPlainRange(reader, out, cursor, boxEnd, inBuf)
+            }
         }
     }
 
     fun decryptBytes(data: ByteArray, key16: ByteArray): ByteArray {
         val out = ByteArrayOutputStream(data.size)
-        decryptAndWrite(data, key16, out)
+        decryptStreamed(ByteArrayReader(data), key16, out)
         return out.toByteArray()
     }
 
     fun decryptFile(inputFile: File, outputFile: File, key16: ByteArray) {
-        val raw = inputFile.readBytes()
-        BufferedOutputStream(outputFile.openOutputStreamEnsuringParent(), 64 * 1024).use { out ->
-            decryptAndWrite(raw, key16, out)
+        RandomAccessFile(inputFile, "r").use { raf ->
+            BufferedOutputStream(outputFile.openOutputStreamEnsuringParent(), STREAM_BUFFER_SIZE).use { out ->
+                decryptStreamed(RafReader(raf), key16, out)
+            }
         }
     }
 }

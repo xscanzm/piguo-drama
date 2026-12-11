@@ -22,16 +22,23 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.PlayCircleOutline
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -78,6 +85,7 @@ private enum class LibraryFilter(val label: String) {
     COMPLETED("已看完")
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryScreen(
     container: AppContainer,
@@ -90,13 +98,38 @@ fun LibraryScreen(
     val syncing by container.accountManager.syncing.collectAsState()
     var tabIdx by remember { mutableIntStateOf(0) }
     var statusFilter by remember { mutableStateOf(LibraryFilter.ALL) }
+    var localSearchQuery by remember { mutableStateOf("") }
+    var refreshing by remember { mutableStateOf(false) }
     var showClearHistoryDialog by remember { mutableStateOf(false) }
     var undoTarget by remember { mutableStateOf<LibraryUndoTarget?>(null) }
     var undoSeq by remember { mutableIntStateOf(0) }
 
+    suspend fun runFavoriteUpdateCheck(forceAll: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val sixHoursMs = 6L * 3600_000L
+        val due = container.localStore.favorites.value
+            .filter { forceAll || (now - it.lastCheckedAtMs) > sixHoursMs }
+            .take(15)
+        for (fav in due) {
+            runCatching {
+                val d = container.apiClient.fetchSeriesDetail(fav.seriesId, anonymous = true)
+                if (d.episodes.isNotEmpty()) {
+                    container.localStore.markFavoriteUpdateChecked(fav.seriesId, d.episodes.size)
+                }
+            }
+            delay(250L)
+        }
+    }
+
     LaunchedEffect(authSession?.profile?.userId) {
         if (authSession != null) {
             container.accountManager.syncCloudLibrary()
+        }
+    }
+
+    LaunchedEffect(tabIdx, favorites.size) {
+        if (tabIdx == 1 && favorites.isNotEmpty()) {
+            runFavoriteUpdateCheck(forceAll = false)
         }
     }
 
@@ -199,24 +232,89 @@ fun LibraryScreen(
                 }
             }
 
-            if (tabIdx == 0) {
-                val filteredHistory = remember(history, statusFilter) {
-                    when (statusFilter) {
-                        LibraryFilter.ALL -> history
-                        LibraryFilter.WATCHING -> history.filter { !isHistoryCompleted(it) }
-                        LibraryFilter.COMPLETED -> history.filter { isHistoryCompleted(it) }
+            val showLocalSearch = (if (tabIdx == 0) history.size else favorites.size) > 5
+            if (showLocalSearch) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp)
+                        .padding(bottom = 10.dp)
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(SurfaceDark)
+                        .padding(horizontal = 12.dp)
+                ) {
+                    Icon(Icons.Default.Search, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        if (localSearchQuery.isEmpty()) {
+                            Text("筛选当前列表剧名...", color = TextSecondary, fontSize = 12.5.sp)
+                        }
+                        BasicTextField(
+                            value = localSearchQuery,
+                            onValueChange = { localSearchQuery = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = TextPrimary, fontSize = 12.5.sp),
+                            cursorBrush = SolidColor(CoralRed),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (localSearchQuery.isNotEmpty()) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "清除筛选",
+                            tint = TextSecondary,
+                            modifier = Modifier
+                                .size(16.dp)
+                                .clickable { localSearchQuery = "" }
+                        )
                     }
                 }
-                if (filteredHistory.isEmpty()) {
-                    val emptyMsg = when {
-                        history.isEmpty() -> "还没有观看记录，去首页刷一刷短剧吧"
-                        statusFilter == LibraryFilter.COMPLETED -> "暂无已看完的剧集"
-                        else -> "暂无未看完的剧集"
+            }
+
+            PullToRefreshBox(
+                isRefreshing = refreshing,
+                onRefresh = {
+                    scope.launch {
+                        refreshing = true
+                        runCatching {
+                            if (authSession != null) {
+                                container.accountManager.syncCloudLibrary()
+                            }
+                            if (tabIdx == 1) {
+                                runFavoriteUpdateCheck(forceAll = true)
+                            }
+                        }
+                        refreshing = false
                     }
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(emptyMsg, color = TextSecondary, fontSize = 14.sp)
+                },
+                modifier = Modifier.fillMaxSize()
+            ) {
+                if (tabIdx == 0) {
+                    val queryTrim = localSearchQuery.trim().lowercase()
+                    val filteredHistory = remember(history, statusFilter, queryTrim) {
+                        history.filter { entry ->
+                            val statusOk = when (statusFilter) {
+                                LibraryFilter.ALL -> true
+                                LibraryFilter.WATCHING -> !isHistoryCompleted(entry)
+                                LibraryFilter.COMPLETED -> isHistoryCompleted(entry)
+                            }
+                            val queryOk = queryTrim.isEmpty() || entry.title.lowercase().contains(queryTrim)
+                            statusOk && queryOk
+                        }
                     }
-                } else {
+                    if (filteredHistory.isEmpty()) {
+                        val emptyMsg = when {
+                            history.isEmpty() -> "还没有观看记录，去首页刷一刷短剧吧"
+                            queryTrim.isNotEmpty() -> "未匹配到「${localSearchQuery.trim()}」"
+                            statusFilter == LibraryFilter.COMPLETED -> "暂无已看完的剧集"
+                            else -> "暂无未看完的剧集"
+                        }
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text(emptyMsg, color = TextSecondary, fontSize = 14.sp)
+                        }
+                    } else {
                     LazyColumn(
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -316,22 +414,23 @@ fun LibraryScreen(
                 }
             } else {
                 val historyMap = remember(history) { history.associateBy { it.seriesId } }
-                val filteredFavorites = remember(favorites, historyMap, statusFilter) {
-                    when (statusFilter) {
-                        LibraryFilter.ALL -> favorites
-                        LibraryFilter.WATCHING -> favorites.filter { fav ->
-                            val hist = historyMap[fav.seriesId]
-                            hist == null || !isHistoryCompleted(hist)
+                val queryTrim = localSearchQuery.trim().lowercase()
+                val filteredFavorites = remember(favorites, historyMap, statusFilter, queryTrim) {
+                    favorites.filter { fav ->
+                        val hist = historyMap[fav.seriesId]
+                        val statusOk = when (statusFilter) {
+                            LibraryFilter.ALL -> true
+                            LibraryFilter.WATCHING -> hist == null || !isHistoryCompleted(hist)
+                            LibraryFilter.COMPLETED -> hist != null && isHistoryCompleted(hist)
                         }
-                        LibraryFilter.COMPLETED -> favorites.filter { fav ->
-                            val hist = historyMap[fav.seriesId]
-                            hist != null && isHistoryCompleted(hist)
-                        }
+                        val queryOk = queryTrim.isEmpty() || fav.title.lowercase().contains(queryTrim)
+                        statusOk && queryOk
                     }
                 }
                 if (filteredFavorites.isEmpty()) {
                     val emptyMsg = when {
                         favorites.isEmpty() -> "还没有追剧收藏，点击播放页「追剧」即可收藏"
+                        queryTrim.isNotEmpty() -> "未匹配到「${localSearchQuery.trim()}」"
                         statusFilter == LibraryFilter.COMPLETED -> "暂无已看完的追剧"
                         else -> "暂无未看完的追剧"
                     }
@@ -354,6 +453,7 @@ fun LibraryScreen(
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(SurfaceDark)
                                     .clickable {
+                                        container.localStore.clearFavoriteNewBadge(fav.seriesId)
                                         onOpenSeriesPlayer(
                                             fav.seriesId,
                                             hist?.lastEpisodeIndex ?: 1,
@@ -393,6 +493,19 @@ fun LibraryScreen(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false)
                                         )
+                                        if (fav.hasNewUpdate) {
+                                            val delta = (fav.totalEpisodes - fav.lastKnownEpisodes).coerceAtLeast(1)
+                                            Text(
+                                                text = "新更 +${delta}集",
+                                                color = CoralRed,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(CoralRed.copy(alpha = 0.18f))
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
                                         if (completed) {
                                             Text(
                                                 text = "已看完",
@@ -420,6 +533,7 @@ fun LibraryScreen(
                                     )
                                 }
                                 IconButton(onClick = {
+                                    container.localStore.clearFavoriteNewBadge(fav.seriesId)
                                     onOpenSeriesPlayer(fav.seriesId, hist?.lastEpisodeIndex ?: 1, hist?.positionMs ?: 0L)
                                 }) {
                                     Icon(
@@ -448,6 +562,7 @@ fun LibraryScreen(
                         }
                     }
                 }
+            }
             }
         }
 

@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -23,6 +24,7 @@ import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class QrCodeSession(
     val token: String,
@@ -54,9 +56,26 @@ class AccountManager(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         private const val QR_QUERY =
             "next=https%3A%2F%2Fhongguoduanju.com%2F&aid=513755&passport_jssdk_type=normal&passport_jssdk_version=3.4.10&account_sdk_source=web"
+        private val OFFICIAL_AUTH_DOMAINS = listOf(
+            "hongguoduanju.com",
+            "fqnovel.com",
+            "snssdk.com",
+            "bytedance.com",
+            "douyin.com",
+            "toutiao.com",
+            "zijieapi.com",
+            "bytegoofy.com",
+            "amemv.com"
+        )
+    }
+
+    private fun isAllowedAuthHost(url: okhttp3.HttpUrl?): Boolean {
+        val host = url?.host?.lowercase() ?: return false
+        return OFFICIAL_AUTH_DOMAINS.any { domain -> host == domain || host.endsWith(".$domain") }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val syncingGuard = AtomicBoolean(false)
     private val _syncing = MutableStateFlow(false)
     val syncing: StateFlow<Boolean> = _syncing.asStateFlow()
 
@@ -477,9 +496,10 @@ class AccountManager(
             .build()
         var currentUrl = startUrl
         repeat(6) {
-            if (currentUrl.isBlank()) return
+            val parsed = currentUrl.toHttpUrlOrNull() ?: return
+            if (!isAllowedAuthHost(parsed)) return
             val req = Request.Builder()
-                .url(currentUrl)
+                .url(parsed)
                 .header("User-Agent", DESKTOP_UA)
                 .header("Referer", "$WEB_BASE/")
                 .apply {
@@ -493,7 +513,9 @@ class AccountManager(
                 resp.header("x-tt-token")?.takeIf { it.isNotBlank() }?.let { qrXTtToken = it.trim() }
                 val loc = resp.header("Location")?.trim().orEmpty()
                 if (resp.code in 300..399 && loc.isNotEmpty()) {
-                    currentUrl = resp.request.url.resolve(loc)?.toString().orEmpty()
+                    val resolved = resp.request.url.resolve(loc) ?: return
+                    if (!isAllowedAuthHost(resolved)) return
+                    currentUrl = resolved.toString()
                 } else {
                     return
                 }
@@ -610,8 +632,10 @@ class AccountManager(
         _sessionExpired.value = false
         smsCookieMap.clear()
         qrCookieMap.clear()
+        smsCsrfToken = ""
         smsXTtToken = ""
         qrXTtToken = ""
+        lastProgressUploadMs.clear()
         initialSyncDeferred = null
         apiClient.resetFeedStateForAccountChange()
         withContext(Dispatchers.Main) {
@@ -638,7 +662,7 @@ class AccountManager(
 
     suspend fun syncCloudLibrary(): Boolean = withContext(Dispatchers.IO) {
         val session = localStore.authSession.value ?: return@withContext false
-        if (_syncing.value) return@withContext false
+        if (!syncingGuard.compareAndSet(false, true)) return@withContext false
         _syncing.value = true
         try {
             verifySessionHealth()
@@ -712,60 +736,71 @@ class AccountManager(
                 }
             }
 
-            // 2. Sync favorites/bookshelf (best-effort)
+            // 2. Sync favorites/bookshelf across pages (best-effort, up to 5 pages x 50)
             runCatching {
-                val signed = LegacySigner.signedAppRequest(
-                    apiPath = "/reading/bookapi/bookshelf/video/list/v",
-                    values = linkedMapOf("offset" to "0", "limit" to "50"),
-                    identity = identity,
-                    host = "api5-normal-sinfonlineb.fqnovel.com",
-                    cookieHeader = session.cookieHeader,
-                    xTtToken = session.xTtToken.takeIf { it.isNotBlank() }
-                )
-                val req = Request.Builder().url(signed.url).apply {
-                    signed.headers.forEach { (k, v) -> header(k, v) }
-                    get()
-                }.build()
-                httpClient.newCall(req).execute().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
-                    if (resp.isSuccessful && raw.isNotBlank()) {
-                        val json = JSONObject(raw)
-                        if (json.optInt("code", -1) == 0) {
-                            val d = json.optJSONObject("data")
-                            val arr = d?.optJSONArray("video_list")
-                                ?: d?.optJSONArray("data_list")
-                                ?: d?.optJSONArray("books")
-                                ?: JSONArray()
-                            val favs = ArrayList<FavoriteEntry>()
-                            for (i in 0 until arr.length()) {
-                                val row = arr.optJSONObject(i) ?: continue
-                                val sid = row.optString("series_id")
-                                    .ifEmpty { row.optString("book_id_str") }
-                                    .ifEmpty { row.opt("book_id")?.toString().orEmpty() }
-                                    .trim()
-                                if (!Regex("^\\d{1,30}$").matches(sid)) continue
-                                val title = row.optString("series_title")
-                                    .ifEmpty { row.optString("series_name") }
-                                    .ifEmpty { row.optString("book_name") }
-                                    .ifEmpty { row.optString("title") }
-                                if (title.isBlank()) continue
-                                favs.add(
-                                    FavoriteEntry(
-                                        seriesId = sid,
-                                        title = title,
-                                        cover = row.optString("series_cover").ifEmpty { row.optString("cover") },
-                                        totalEpisodes = row.optInt("episode_cnt", 0),
-                                        description = row.optString("series_intro", "")
+                val allFavs = ArrayList<FavoriteEntry>()
+                val seenSids = HashSet<String>()
+                var offset = 0
+                repeat(5) {
+                    val signed = LegacySigner.signedAppRequest(
+                        apiPath = "/reading/bookapi/bookshelf/video/list/v",
+                        values = linkedMapOf("offset" to offset.toString(), "limit" to "50"),
+                        identity = identity,
+                        host = "api5-normal-sinfonlineb.fqnovel.com",
+                        cookieHeader = session.cookieHeader,
+                        xTtToken = session.xTtToken.takeIf { it.isNotBlank() }
+                    )
+                    val req = Request.Builder().url(signed.url).apply {
+                        signed.headers.forEach { (k, v) -> header(k, v) }
+                        get()
+                    }.build()
+                    var pageCount = 0
+                    httpClient.newCall(req).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (resp.isSuccessful && raw.isNotBlank()) {
+                            val json = JSONObject(raw)
+                            if (json.optInt("code", -1) == 0) {
+                                val d = json.optJSONObject("data")
+                                val arr = d?.optJSONArray("video_list")
+                                    ?: d?.optJSONArray("data_list")
+                                    ?: d?.optJSONArray("books")
+                                    ?: JSONArray()
+                                pageCount = arr.length()
+                                for (i in 0 until arr.length()) {
+                                    val row = arr.optJSONObject(i) ?: continue
+                                    val sid = row.optString("series_id")
+                                        .ifEmpty { row.optString("book_id_str") }
+                                        .ifEmpty { row.opt("book_id")?.toString().orEmpty() }
+                                        .trim()
+                                    if (!Regex("^\\d{1,30}$").matches(sid) || !seenSids.add(sid)) continue
+                                    val title = row.optString("series_title")
+                                        .ifEmpty { row.optString("series_name") }
+                                        .ifEmpty { row.optString("book_name") }
+                                        .ifEmpty { row.optString("title") }
+                                    if (title.isBlank()) continue
+                                    allFavs.add(
+                                        FavoriteEntry(
+                                            seriesId = sid,
+                                            title = title,
+                                            cover = row.optString("series_cover").ifEmpty { row.optString("cover") },
+                                            totalEpisodes = row.optInt("episode_cnt", 0),
+                                            description = row.optString("series_intro", "")
+                                        )
                                     )
-                                )
+                                }
                             }
-                            localStore.mergeRemoteFavorites(favs)
                         }
                     }
+                    if (pageCount < 50) return@repeat
+                    offset += pageCount
+                }
+                if (allFavs.isNotEmpty()) {
+                    localStore.mergeRemoteFavorites(allFavs)
                 }
             }
             true
         } finally {
+            syncingGuard.set(false)
             _syncing.value = false
         }
     }
@@ -774,13 +809,16 @@ class AccountManager(
         seriesId: String,
         vid: String,
         episodeIndex: Int,
-        positionMs: Long
+        positionMs: Long,
+        force: Boolean = false
     ) {
         val session = localStore.authSession.value ?: return
         if (positionMs < 3000L || vid.isBlank()) return
         val now = System.currentTimeMillis()
-        val prev = lastProgressUploadMs[seriesId] ?: 0L
-        if (now - prev < 10_000L) return
+        if (!force) {
+            val prev = lastProgressUploadMs[seriesId] ?: 0L
+            if (now - prev < 10_000L) return
+        }
         lastProgressUploadMs[seriesId] = now
 
         scope.launch {

@@ -42,11 +42,10 @@ class DeviceRegistrar(
 
     init {
         val sourceFile = identityFile
-        if (sourceFile != null && sourceFile.exists()) {
+        if (sourceFile != null) {
             runCatching {
-                val loaded = json.decodeFromString<DeviceIdentity>(
-                    sourceFile.readText(StandardCharsets.UTF_8)
-                )
+                val raw = SafeAtomicFile(sourceFile).readTextOrNull() ?: return@runCatching
+                val loaded = json.decodeFromString<DeviceIdentity>(raw)
                 if (isValidId(loaded.deviceId) && isValidId(loaded.iid) && loaded.cdid.isNotBlank()) {
                     cachedIdentity = loaded
                 }
@@ -62,13 +61,7 @@ class DeviceRegistrar(
     private fun persistIdentity(identity: DeviceIdentity) {
         val target = identityFile ?: return
         runCatching {
-            target.parentFile?.mkdirs()
-            val tmp = File(target.parentFile, "${target.name}.tmp")
-            tmp.writeText(json.encodeToString(identity), StandardCharsets.UTF_8)
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
+            SafeAtomicFile(target).writeText(json.encodeToString(identity))
         }
     }
 

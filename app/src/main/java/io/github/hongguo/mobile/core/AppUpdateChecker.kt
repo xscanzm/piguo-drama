@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.hongguo.mobile.core
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -179,9 +185,14 @@ object AppUpdateChecker {
             .readTimeout(6, TimeUnit.SECONDS)
             .callTimeout(8, TimeUnit.SECONDS)
             .build()
-        var lastError: Exception? = null
+        val redirectClient = httpClient.newBuilder()
+            .followRedirects(false)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(7, TimeUnit.SECONDS)
+            .build()
 
-        runCatching {
+        suspend fun queryDirectApi(): AppUpdateInfo {
             val req = Request.Builder()
                 .url(LATEST_RELEASE_API_URL)
                 .header("Accept", "application/vnd.github+json")
@@ -191,23 +202,13 @@ object AppUpdateChecker {
             apiClient.newCall(req).execute().use { resp ->
                 if (resp.code == 200) {
                     val body = resp.body?.string().orEmpty()
-                    val parsed = parseGithubReleaseJson(body)
-                    if (parsed != null) return@withContext parsed
-                    error("版本信息解析失败")
-                } else {
-                    error("GitHub 接口返回 HTTP ${resp.code}")
+                    return parseGithubReleaseJson(body) ?: error("版本信息解析失败")
                 }
+                error("GitHub 接口返回 HTTP ${resp.code}")
             }
-        }.onFailure { if (it is Exception) lastError = it }
+        }
 
-        // Fallback via /releases/latest HTTP 302 redirect Location header (no API rate limit)
-        runCatching {
-            val redirectClient = httpClient.newBuilder()
-                .followRedirects(false)
-                .connectTimeout(5, TimeUnit.SECONDS)
-                .readTimeout(6, TimeUnit.SECONDS)
-                .callTimeout(7, TimeUnit.SECONDS)
-                .build()
+        suspend fun queryRedirect302(): AppUpdateInfo {
             val req = Request.Builder()
                 .url(LATEST_RELEASE_PAGE_URL)
                 .header("User-Agent", "PiguoDrama-Android")
@@ -215,38 +216,81 @@ object AppUpdateChecker {
                 .build()
             redirectClient.newCall(req).execute().use { resp ->
                 val loc = resp.header("Location").orEmpty()
-                val parsed = parseRedirectLocationToRelease(loc)
-                if (parsed != null) return@withContext parsed
-                error("跳转定位最新版本失败 (HTTP ${resp.code})")
+                return parseRedirectLocationToRelease(loc) ?: error("跳转定位最新版本失败 (HTTP ${resp.code})")
             }
-        }.onFailure { if (it is Exception) lastError = it }
-
-        // Mirror fallbacks for restricted networks where GitHub direct times out
-        for ((_, prefix) in GITHUB_MIRROR_CHANNELS) {
-            runCatching {
-                val mirrorClient = httpClient.newBuilder()
-                    .followRedirects(false)
-                    .connectTimeout(5, TimeUnit.SECONDS)
-                    .readTimeout(6, TimeUnit.SECONDS)
-                    .callTimeout(7, TimeUnit.SECONDS)
-                    .build()
-                val req = Request.Builder()
-                    .url("$prefix$LATEST_RELEASE_PAGE_URL")
-                    .header("User-Agent", "PiguoDrama-Android")
-                    .get()
-                    .build()
-                mirrorClient.newCall(req).execute().use { resp ->
-                    val loc = resp.header("Location").orEmpty()
-                    parseTagFromHtmlOrUrl(loc)?.let { return@withContext it }
-                    if (resp.code in 200..299) {
-                        val html = resp.body?.string().orEmpty().take(128_000)
-                        parseTagFromHtmlOrUrl(html)?.let { return@withContext it }
-                    }
-                    error("镜像检查版本失败 (HTTP ${resp.code})")
-                }
-            }.onFailure { if (it is Exception) lastError = it }
         }
 
-        throw (lastError ?: IllegalStateException("检查更新失败，请检查网络连接"))
+        suspend fun queryMirror(prefix: String): AppUpdateInfo {
+            val req = Request.Builder()
+                .url("$prefix$LATEST_RELEASE_PAGE_URL")
+                .header("User-Agent", "PiguoDrama-Android")
+                .get()
+                .build()
+            redirectClient.newCall(req).execute().use { resp ->
+                val loc = resp.header("Location").orEmpty()
+                parseTagFromHtmlOrUrl(loc)?.let { return it }
+                if (resp.code in 200..299) {
+                    val html = resp.body?.string().orEmpty().take(128_000)
+                    parseTagFromHtmlOrUrl(html)?.let { return it }
+                }
+                error("镜像检查版本失败 (HTTP ${resp.code})")
+            }
+        }
+
+        var lastError: Exception? = null
+        coroutineScope {
+            val directTask = async {
+                try {
+                    Result.success(queryDirectApi())
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Result.failure(e)
+                }
+            }
+            val fastDirect = withTimeoutOrNull(2_500L) { directTask.await() }
+            if (fastDirect != null) {
+                fastDirect.getOrNull()?.let { return@coroutineScope it }
+                fastDirect.exceptionOrNull()?.let { if (it is Exception) lastError = it }
+            }
+
+            // Direct failed or exceeded 2.5s: race 302 redirect + mirrors concurrently alongside any still-running directTask
+            val racers = ArrayList<Deferred<Result<AppUpdateInfo>>>()
+            if (fastDirect == null) racers.add(directTask)
+            racers.add(async {
+                try {
+                    Result.success(queryRedirect302())
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Result.failure(e)
+                }
+            })
+            for ((_, prefix) in GITHUB_MIRROR_CHANNELS) {
+                racers.add(async {
+                    try {
+                        Result.success(queryMirror(prefix))
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        Result.failure(e)
+                    }
+                })
+            }
+
+            val pending = racers.toMutableList()
+            while (pending.isNotEmpty()) {
+                val (finishedTask, res) = select {
+                    for (task in pending) {
+                        task.onAwait { task to it }
+                    }
+                }
+                pending.remove(finishedTask)
+                val info = res.getOrNull()
+                if (info != null) {
+                    pending.forEach { it.cancel() }
+                    return@coroutineScope info
+                }
+                res.exceptionOrNull()?.let { if (it is Exception) lastError = it }
+            }
+            throw (lastError ?: IllegalStateException("检查更新失败，请检查网络连接"))
+        }
     }
 }

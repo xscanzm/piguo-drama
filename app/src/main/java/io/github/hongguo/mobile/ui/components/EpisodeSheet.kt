@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.hongguo.mobile.ui.components
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,12 +28,14 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -42,14 +49,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import io.github.hongguo.mobile.core.DramaDetail
 import io.github.hongguo.mobile.core.DramaQualityEvaluator.formatCompactCount
 import io.github.hongguo.mobile.core.QualityPreference
 import io.github.hongguo.mobile.core.SeriesSeasonItem
+import io.github.hongguo.mobile.player.OfflineBatchProgress
 import io.github.hongguo.mobile.player.SleepTimerManager
 import io.github.hongguo.mobile.player.SleepTimerMode
 import io.github.hongguo.mobile.player.SleepTimerState
@@ -67,6 +77,10 @@ fun EpisodePickerSheet(
     watchedUpToEpisode: Int = 0,
     seasons: List<SeriesSeasonItem> = emptyList(),
     onSwitchSeason: ((String) -> Unit)? = null,
+    cachedEpisodeVids: Set<String> = emptySet(),
+    offlineBatchStatus: OfflineBatchProgress? = null,
+    onCacheNextEpisodes: ((Int) -> Unit)? = null,
+    onCancelOfflineBatch: (() -> Unit)? = null,
     onSelectEpisode: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -278,13 +292,77 @@ fun EpisodePickerSheet(
                 }
             }
 
+            if (offlineBatchStatus?.active == true) {
+                Spacer(Modifier.height(10.dp))
+                val batchTotal = offlineBatchStatus.total.coerceAtLeast(1)
+                val progress = (offlineBatchStatus.completed.toFloat() / batchTotal.toFloat()).coerceIn(0f, 1f)
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(SurfaceElevated)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "正在离线缓存 ${offlineBatchStatus.completed}/${offlineBatchStatus.total} 集",
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (onCancelOfflineBatch != null) {
+                            Text(
+                                text = "取消",
+                                color = CoralRed,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { onCancelOfflineBatch() }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        color = CoralRed,
+                        trackColor = Color.White.copy(alpha = 0.12f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                    )
+                }
+            } else if (onCacheNextEpisodes != null) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("离线缓存", color = TextSecondary, fontSize = 11.5.sp)
+                    listOf(5, 10).forEach { count ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SurfaceElevated)
+                                .clickable { onCacheNextEpisodes(count) }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("后 $count 集", color = TextPrimary, fontSize = 11.5.sp)
+                        }
+                    }
+                }
+            }
+
             Spacer(Modifier.height(14.dp))
             val startIdx = (selectedRange * pageSize).coerceIn(0, total)
             val endIdx = minOf(startIdx + pageSize, total)
             val slice = if (startIdx < endIdx) detail.episodes.subList(startIdx, endIdx) else emptyList()
 
             LazyVerticalGrid(
-                columns = GridCells.Fixed(5),
+                columns = GridCells.Adaptive(58.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 12.dp),
@@ -295,6 +373,7 @@ fun EpisodePickerSheet(
                 items(slice, key = { it.vid }) { ep ->
                     val isCurrent = ep.index == currentEpisodeIndex
                     val isHot = ep.index in hotEpisodeIndices
+                    val isCached = ep.vid in cachedEpisodeVids
                     val isWatched = watchedUpToEpisode > 0 && ep.index < watchedUpToEpisode && !isCurrent
                     val tileBg = when {
                         isCurrent -> CoralRed
@@ -322,6 +401,16 @@ fun EpisodePickerSheet(
                                 onDismiss()
                             }
                     ) {
+                        if (isCached) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(4.dp)
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF4ADE80))
+                            )
+                        }
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -371,13 +460,21 @@ fun SpeedQualitySheet(
     onSelectSleepTimer: (SleepTimerMode) -> Unit = {},
     backgroundAudioPlay: Boolean = false,
     onToggleBackgroundAudio: (Boolean) -> Unit = {},
+    skipEndingSec: Int = 0,
+    onToggleSkipEnding: ((Int) -> Unit)? = null,
     onEnterPip: (() -> Unit)? = null,
     onSelectSpeed: (Float) -> Unit,
     onSelectQuality: (QualityPreference) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+    val context = LocalContext.current
+    val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val notifLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        onToggleBackgroundAudio(true)
+    }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -393,31 +490,35 @@ fun SpeedQualitySheet(
         ) {
             Text("播放倍速", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(10.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                speeds.forEach { spd ->
-                    val selected = kotlin.math.abs(spd - currentSpeed) < 0.01f
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(40.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (selected) CoralRed else SurfaceElevated)
-                            .clickable {
-                                onSelectSpeed(spd)
-                                onDismiss()
-                            }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                speeds.chunked(4).forEach { speedRow ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = "${spd}x",
-                            color = Color.White,
-                            fontSize = 12.5.sp,
-                            maxLines = 1,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
-                        )
+                        speedRow.forEach { spd ->
+                            val selected = kotlin.math.abs(spd - currentSpeed) < 0.01f
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(40.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) CoralRed else SurfaceElevated)
+                                    .clickable {
+                                        onSelectSpeed(spd)
+                                        onDismiss()
+                                    }
+                            ) {
+                                Text(
+                                    text = "${spd}x",
+                                    color = Color.White,
+                                    fontSize = 12.5.sp,
+                                    maxLines = 1,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -575,7 +676,19 @@ fun SpeedQualitySheet(
                         .clip(RoundedCornerShape(10.dp))
                         .background(if (backgroundAudioPlay) CoralRed.copy(alpha = 0.2f) else SurfaceElevated)
                         .border(1.dp, if (backgroundAudioPlay) CoralRed else Color.Transparent, RoundedCornerShape(10.dp))
-                        .clickable { onToggleBackgroundAudio(!backgroundAudioPlay) }
+                        .clickable {
+                            if (!backgroundAudioPlay && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.POST_NOTIFICATIONS
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (!granted) {
+                                    notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    return@clickable
+                                }
+                            }
+                            onToggleBackgroundAudio(!backgroundAudioPlay)
+                        }
                         .padding(vertical = 10.dp)
                 ) {
                     Text(
@@ -583,6 +696,27 @@ fun SpeedQualitySheet(
                         color = if (backgroundAudioPlay) CoralRed else TextPrimary,
                         fontSize = 13.sp,
                         fontWeight = if (backgroundAudioPlay) FontWeight.SemiBold else FontWeight.Normal
+                    )
+                }
+            }
+            if (onToggleSkipEnding != null) {
+                Spacer(Modifier.height(8.dp))
+                val skipOn = skipEndingSec > 0
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (skipOn) CoralRed.copy(alpha = 0.2f) else SurfaceElevated)
+                        .border(1.dp, if (skipOn) CoralRed else Color.Transparent, RoundedCornerShape(10.dp))
+                        .clickable { onToggleSkipEnding(if (skipOn) 0 else 5) }
+                        .padding(vertical = 10.dp)
+                ) {
+                    Text(
+                        text = if (skipOn) "跳过片尾 ${skipEndingSec} 秒：开" else "跳过片尾 5 秒：关",
+                        color = if (skipOn) CoralRed else TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = if (skipOn) FontWeight.SemiBold else FontWeight.Normal
                     )
                 }
             }

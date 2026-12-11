@@ -11,6 +11,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 
 /**
@@ -18,13 +19,15 @@ import androidx.media3.exoplayer.ExoPlayer
  * to reduce hardware decoder allocation churn during rapid episode swiping.
  */
 @OptIn(UnstableApi::class)
-class ExoPlayerPool(private val maxPoolSize: Int = 3) {
+class ExoPlayerPool(private val maxPoolSize: Int = 2) {
     private val available = ArrayDeque<ExoPlayer>()
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     fun acquire(context: Context): ExoPlayer {
         val pooled = synchronized(available) { available.removeFirstOrNull() }
         if (pooled != null) return pooled
 
+        val appCtx = context.applicationContext
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -37,13 +40,18 @@ class ExoPlayerPool(private val maxPoolSize: Int = 3) {
                 500,
                 1_000
             )
+            .setBackBuffer(15_000, true)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
-        return ExoPlayer.Builder(context.applicationContext)
+        val renderersFactory = DefaultRenderersFactory(appCtx)
+            .setEnableDecoderFallback(true)
+
+        return ExoPlayer.Builder(appCtx, renderersFactory)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
             .apply {
                 repeatMode = Player.REPEAT_MODE_OFF
@@ -51,6 +59,14 @@ class ExoPlayerPool(private val maxPoolSize: Int = 3) {
     }
 
     fun release(player: ExoPlayer) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { releaseOnMain(player) }
+        } else {
+            releaseOnMain(player)
+        }
+    }
+
+    private fun releaseOnMain(player: ExoPlayer) {
         val resetOk = runCatching {
             player.playWhenReady = false
             player.stop()
@@ -87,7 +103,7 @@ class ExoPlayerPool(private val maxPoolSize: Int = 3) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             toRelease.forEach { runCatching { it.release() } }
         } else {
-            Handler(Looper.getMainLooper()).post {
+            mainHandler.post {
                 toRelease.forEach { runCatching { it.release() } }
             }
         }

@@ -59,7 +59,7 @@ object DramaQualityEvaluator {
         val totalDigg = diggs.sum()
         if (totalDigg <= 0L) return null
 
-        val ageDaysRaw = if (input.createTimeSec > 0L) {
+        val ageDaysRaw = if (input.createTimeSec > 0L && input.createTimeSec <= input.nowSec) {
             maxOf(1.0, (input.nowSec - input.createTimeSec) / 86400.0)
         } else {
             null
@@ -126,10 +126,11 @@ object DramaQualityEvaluator {
         val sStab = 100.0 - linScore(cv, 0.25, 0.90)
         val sRet = 0.50 * sMid + 0.25 * sEnd + 0.15 * sCliff + 0.10 * sStab
 
+        val hasFollowBase = input.followedCount > 0L
         val followedSafe = input.followedCount.coerceAtLeast(1L).toDouble()
         val avgDigg = totalDigg.toDouble() / n.toDouble()
-        val density = avgDigg / followedSafe
-        val sDen = linScore(density, 0.008, 0.030)
+        val density = if (hasFollowBase) avgDigg / followedSafe else 0.0
+        val sDen = if (hasFollowBase) linScore(density, 0.008, 0.030) else 50.0
 
         val comments = if (input.episodeComments.size == n) {
             input.episodeComments.map { it.coerceAtLeast(0L) }
@@ -138,8 +139,8 @@ object DramaQualityEvaluator {
         }
         val totalCmt = comments.sum()
         val hasComments = comments.size == n && totalCmt > 0L
-        val commentPerFollow = if (hasComments) (totalCmt.toDouble() / n.toDouble()) / followedSafe else 0.0
-        val sInter = if (hasComments) {
+        val commentPerFollow = if (hasComments && hasFollowBase) (totalCmt.toDouble() / n.toDouble()) / followedSafe else 0.0
+        val sInter = if (hasComments && hasFollowBase) {
             val sCmt = logScore(commentPerFollow, 0.0002, 0.003)
             0.7 * sDen + 0.3 * sCmt
         } else {

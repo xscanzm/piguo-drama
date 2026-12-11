@@ -34,7 +34,9 @@ internal fun Context.buildPipParams(
     videoWidth: Int,
     videoHeight: Int,
     isPlaying: Boolean,
-    canSkipNext: Boolean
+    canSkipPrev: Boolean = false,
+    canSkipNext: Boolean = false,
+    autoEnter: Boolean = false
 ): PictureInPictureParams {
     val ratio = if (videoWidth > 0 && videoHeight > 0) {
         val raw = (videoWidth.toFloat() / videoHeight.toFloat()).coerceIn(0.45f, 2.35f)
@@ -42,7 +44,23 @@ internal fun Context.buildPipParams(
     } else {
         Rational(9, 16)
     }
-    val actions = ArrayList<RemoteAction>(2)
+    val actions = ArrayList<RemoteAction>(3)
+    if (canSkipPrev) {
+        val prevIntent = PendingIntent.getBroadcast(
+            this,
+            200,
+            Intent(PlaybackControlBus.ACTION_PIP_PREV).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        actions.add(
+            RemoteAction(
+                Icon.createWithResource(this, R.drawable.ic_notif_prev),
+                "上一集",
+                "上一集",
+                prevIntent
+            )
+        )
+    }
     val toggleIntent = PendingIntent.getBroadcast(
         this,
         201,
@@ -74,23 +92,34 @@ internal fun Context.buildPipParams(
             )
         )
     }
-    return PictureInPictureParams.Builder()
+    val builder = PictureInPictureParams.Builder()
         .setAspectRatio(ratio)
         .setActions(actions)
-        .build()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        builder.setAutoEnterEnabled(autoEnter)
+        builder.setSeamlessResizeEnabled(true)
+    }
+    return builder.build()
 }
 
 internal fun Context.enterPipMode(
     videoWidth: Int,
     videoHeight: Int,
     isPlaying: Boolean = true,
+    canSkipPrev: Boolean = false,
     canSkipNext: Boolean = false
 ): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
     val activity = findActivity() ?: return false
     return runCatching {
         activity.enterPictureInPictureMode(
-            buildPipParams(videoWidth, videoHeight, isPlaying, canSkipNext)
+            buildPipParams(
+                videoWidth = videoWidth,
+                videoHeight = videoHeight,
+                isPlaying = isPlaying,
+                canSkipPrev = canSkipPrev,
+                canSkipNext = canSkipNext
+            )
         )
     }.getOrDefault(false)
 }
@@ -99,14 +128,24 @@ internal fun Context.updatePipParams(
     videoWidth: Int,
     videoHeight: Int,
     isPlaying: Boolean,
-    canSkipNext: Boolean
+    canSkipPrev: Boolean = false,
+    canSkipNext: Boolean = false,
+    autoEnter: Boolean = false,
+    allowWhenNotInPip: Boolean = false
 ) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     val activity = findActivity() ?: return
-    if (!activity.isInPictureInPictureMode) return
+    if (!allowWhenNotInPip && !activity.isInPictureInPictureMode) return
     runCatching {
         activity.setPictureInPictureParams(
-            buildPipParams(videoWidth, videoHeight, isPlaying, canSkipNext)
+            buildPipParams(
+                videoWidth = videoWidth,
+                videoHeight = videoHeight,
+                isPlaying = isPlaying,
+                canSkipPrev = canSkipPrev,
+                canSkipNext = canSkipNext,
+                autoEnter = autoEnter
+            )
         )
     }
 }

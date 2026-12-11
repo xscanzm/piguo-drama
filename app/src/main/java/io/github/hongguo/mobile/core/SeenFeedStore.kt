@@ -33,33 +33,59 @@ fun resolveHomeFeedEndedAction(
 }
 
 class SeenFeedStore(
-    private val file: File?,
-    private val maxEntries: Int = DEFAULT_MAX_ENTRIES
+    private var file: File?,
+    private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
+    deferLoad: Boolean = false
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val entries = LinkedHashMap<String, SeenFeedEntry>()
     private val lock = Any()
     @Volatile
     private var dirty = false
+    @Volatile
+    private var loaded = false
 
     init {
-        val sourceFile = file
-        if (sourceFile != null && sourceFile.exists()) {
-            runCatching {
-                val list = json.decodeFromString<List<SeenFeedEntry>>(
-                    sourceFile.readText(StandardCharsets.UTF_8)
-                )
-                val limit = maxEntries.coerceAtLeast(1)
-                val valid = list
-                    .filter { it.seriesId.isNotBlank() }
-                    .sortedBy { it.seenAt }
-                val startIdx = (valid.size - limit).coerceAtLeast(0)
-                for (i in startIdx until valid.size) {
-                    val item = valid[i]
-                    val cleanId = item.seriesId.trim()
-                    entries[cleanId] = item.copy(seriesId = cleanId)
-                }
+        if (!deferLoad) {
+            ensureLoaded()
+        }
+    }
+
+    fun ensureLoaded() {
+        if (loaded) return
+        synchronized(lock) {
+            if (loaded) return
+            loadFromCurrentFileLocked()
+            loaded = true
+        }
+    }
+
+    private fun loadFromCurrentFileLocked() {
+        val sourceFile = file ?: return
+        val raw = SafeAtomicFile(sourceFile).readTextOrNull() ?: return
+        runCatching {
+            val list = json.decodeFromString<List<SeenFeedEntry>>(raw)
+            val limit = maxEntries.coerceAtLeast(1)
+            val valid = list
+                .filter { it.seriesId.isNotBlank() }
+                .sortedBy { it.seenAt }
+            val startIdx = (valid.size - limit).coerceAtLeast(0)
+            for (i in startIdx until valid.size) {
+                val item = valid[i]
+                val cleanId = item.seriesId.trim()
+                entries[cleanId] = item.copy(seriesId = cleanId)
             }
+        }
+    }
+
+    fun switchFile(nextFile: File?) {
+        flush()
+        synchronized(lock) {
+            file = nextFile
+            entries.clear()
+            dirty = false
+            loadFromCurrentFileLocked()
+            loaded = true
         }
     }
 
@@ -68,6 +94,7 @@ class SeenFeedStore(
         recFilterInfo: String = "",
         nowMs: Long = System.currentTimeMillis()
     ): Int {
+        ensureLoaded()
         val cleanId = seriesId.trim()
         if (cleanId.isEmpty()) return size()
         val limit = maxEntries.coerceAtLeast(1)
@@ -91,37 +118,50 @@ class SeenFeedStore(
         }
     }
 
-    fun seenIdsSnapshot(): Set<String> = synchronized(lock) {
-        entries.keys.toHashSet()
+    fun seenIdsSnapshot(): Set<String> {
+        ensureLoaded()
+        return synchronized(lock) {
+            entries.keys.toHashSet()
+        }
     }
 
     fun seenIdsWithin(
         windowMs: Long = RECENT_SEEN_WINDOW_MS,
         nowMs: Long = System.currentTimeMillis()
-    ): Set<String> = synchronized(lock) {
-        val cutoff = nowMs - windowMs.coerceAtLeast(0L)
-        entries.values.asSequence()
-            .filter { it.seenAt >= cutoff }
-            .map { it.seriesId }
-            .toHashSet()
+    ): Set<String> {
+        ensureLoaded()
+        return synchronized(lock) {
+            val cutoff = nowMs - windowMs.coerceAtLeast(0L)
+            entries.values.asSequence()
+                .filter { it.seenAt >= cutoff }
+                .map { it.seriesId }
+                .toHashSet()
+        }
     }
 
     fun countWithin(
         windowMs: Long = RECENT_SEEN_WINDOW_MS,
         nowMs: Long = System.currentTimeMillis()
-    ): Int = synchronized(lock) {
-        val cutoff = nowMs - windowMs.coerceAtLeast(0L)
-        entries.values.count { it.seenAt >= cutoff }
+    ): Int {
+        ensureLoaded()
+        return synchronized(lock) {
+            val cutoff = nowMs - windowMs.coerceAtLeast(0L)
+            entries.values.count { it.seenAt >= cutoff }
+        }
     }
 
-    fun recentSeenIdsSnapshot(limit: Int): Set<String> = synchronized(lock) {
-        if (limit <= 0 || entries.isEmpty()) return@synchronized emptySet()
-        val keys = entries.keys.toList()
-        val fromIndex = (keys.size - limit).coerceAtLeast(0)
-        keys.subList(fromIndex, keys.size).toHashSet()
+    fun recentSeenIdsSnapshot(limit: Int): Set<String> {
+        ensureLoaded()
+        return synchronized(lock) {
+            if (limit <= 0 || entries.isEmpty()) return@synchronized emptySet()
+            val keys = entries.keys.toList()
+            val fromIndex = (keys.size - limit).coerceAtLeast(0)
+            keys.subList(fromIndex, keys.size).toHashSet()
+        }
     }
 
     fun recentRecFilters(limit: Int): List<String> {
+        ensureLoaded()
         val cap = limit.coerceAtLeast(0)
         if (cap == 0) return emptyList()
         return synchronized(lock) {
@@ -139,9 +179,13 @@ class SeenFeedStore(
         }
     }
 
-    fun size(): Int = synchronized(lock) { entries.size }
+    fun size(): Int {
+        ensureLoaded()
+        return synchronized(lock) { entries.size }
+    }
 
     fun clear() {
+        ensureLoaded()
         synchronized(lock) {
             entries.clear()
             dirty = true
@@ -151,18 +195,12 @@ class SeenFeedStore(
     fun flush() {
         val target = file ?: return
         val snapshot = synchronized(lock) {
-            if (!dirty) return
+            if (!loaded || !dirty) return
             dirty = false
             entries.values.toList()
         }
         runCatching {
-            target.parentFile?.mkdirs()
-            val tmp = File(target.parentFile, "${target.name}.tmp")
-            tmp.writeText(json.encodeToString(snapshot), StandardCharsets.UTF_8)
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
+            SafeAtomicFile(target).writeText(json.encodeToString(snapshot))
         }
     }
 

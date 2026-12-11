@@ -6,7 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
+import androidx.lifecycle.Lifecycle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -45,6 +47,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,6 +66,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import io.github.hongguo.mobile.core.isEligibleForAutoResume
+import io.github.hongguo.mobile.core.isHistoryCompleted
 import io.github.hongguo.mobile.player.PlaybackControlBus
 import io.github.hongguo.mobile.player.PlaybackForegroundService
 import io.github.hongguo.mobile.player.PlaybackRemoteCommand
@@ -85,6 +89,7 @@ class MainActivity : ComponentActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val bus = (application as? HongguoApp)?.container?.playbackControlBus ?: return
             when (intent?.action) {
+                PlaybackControlBus.ACTION_PIP_PREV -> bus.emitCommand(PlaybackRemoteCommand.PREVIOUS_EPISODE)
                 PlaybackControlBus.ACTION_PIP_TOGGLE_PLAY -> bus.emitCommand(PlaybackRemoteCommand.TOGGLE_PLAY_PAUSE)
                 PlaybackControlBus.ACTION_PIP_NEXT -> bus.emitCommand(PlaybackRemoteCommand.NEXT_EPISODE)
             }
@@ -98,6 +103,7 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
         val filter = IntentFilter().apply {
+            addAction(PlaybackControlBus.ACTION_PIP_PREV)
             addAction(PlaybackControlBus.ACTION_PIP_TOGGLE_PLAY)
             addAction(PlaybackControlBus.ACTION_PIP_NEXT)
         }
@@ -139,7 +145,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        (application as HongguoApp).container.isInPipMode.value = isInPictureInPictureMode
+        val container = (application as HongguoApp).container
+        container.isInPipMode.value = isInPictureInPictureMode
+        if (!isInPictureInPictureMode &&
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+            !container.localStore.settings.value.backgroundAudioPlay
+        ) {
+            container.playbackControlBus.emitCommand(PlaybackRemoteCommand.PAUSE)
+        }
     }
 }
 
@@ -162,10 +175,15 @@ private fun HongguoRootApp(container: AppContainer) {
     val playbackMeta by container.playbackControlBus.meta.collectAsState()
     val updateStatus by container.updateManager.status.collectAsState()
     val showUpdateDialog by container.updateManager.dialogVisible.collectAsState()
-    val initialResume = remember {
-        val saved = container.localStore.resumePlayback.value
-        val enabled = container.localStore.settings.value.autoResumeOnLaunch
-        if (isEligibleForAutoResume(saved, enabled)) saved else null
+    var autoResumeConsumed by rememberSaveable { mutableStateOf(false) }
+    val initialResume = remember(autoResumeConsumed) {
+        if (autoResumeConsumed) {
+            null
+        } else {
+            val saved = container.localStore.resumePlayback.value
+            val enabled = container.localStore.settings.value.autoResumeOnLaunch
+            if (isEligibleForAutoResume(saved, enabled)) saved else null
+        }
     }
     var pendingAutoResume by remember { mutableStateOf(initialResume) }
     var feedFullscreen by remember { mutableStateOf(false) }
@@ -180,13 +198,39 @@ private fun HongguoRootApp(container: AppContainer) {
         PlaybackForegroundService.sync(context, settings.backgroundAudioPlay, playbackMeta)
     }
 
-    LaunchedEffect(inPip, playbackMeta.isPlaying, playbackMeta.canSkipNext, playbackMeta.videoWidth, playbackMeta.videoHeight) {
-        if (inPip) {
+    LaunchedEffect(
+        inPip,
+        settings.autoPipOnLeave,
+        playbackMeta.active,
+        playbackMeta.isPlaying,
+        playbackMeta.canSkipPrev,
+        playbackMeta.canSkipNext,
+        playbackMeta.videoWidth,
+        playbackMeta.videoHeight
+    ) {
+        val autoEnter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            settings.autoPipOnLeave &&
+            playbackMeta.active &&
+            playbackMeta.isPlaying
+        if (inPip || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && playbackMeta.active)) {
             context.updatePipParams(
                 videoWidth = playbackMeta.videoWidth,
                 videoHeight = playbackMeta.videoHeight,
                 isPlaying = playbackMeta.isPlaying,
-                canSkipNext = playbackMeta.canSkipNext
+                canSkipPrev = playbackMeta.canSkipPrev,
+                canSkipNext = playbackMeta.canSkipNext,
+                autoEnter = autoEnter,
+                allowWhenNotInPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            context.updatePipParams(
+                videoWidth = playbackMeta.videoWidth,
+                videoHeight = playbackMeta.videoHeight,
+                isPlaying = false,
+                canSkipPrev = false,
+                canSkipNext = false,
+                autoEnter = false,
+                allowWhenNotInPip = true
             )
         }
     }
@@ -220,11 +264,12 @@ private fun HongguoRootApp(container: AppContainer) {
 
     LaunchedEffect(Unit) {
         val resume = pendingAutoResume
-        if (resume != null) {
-            navController.navigate(
-                "player/${resume.seriesId}?episode=${resume.episodeIndex}&pos=${resume.positionMs}&resumed=true"
-            )
+        if (resume != null && !autoResumeConsumed) {
+            autoResumeConsumed = true
             pendingAutoResume = null
+            navController.navigate(
+                "player/${resume.seriesId}?episode=${resume.episodeIndex}&pos=${resume.positionMs}&resumed=true&restarted=false"
+            )
         }
         kotlinx.coroutines.delay(2_500L)
         container.updateManager.checkForUpdates(silent = true)
@@ -239,12 +284,13 @@ private fun HongguoRootApp(container: AppContainer) {
         val hist = if (episodeIndex == 1 && positionMs == 0L) {
             container.localStore.getLastWatchEntry(seriesId)
         } else null
-        val ep = hist?.lastEpisodeIndex ?: episodeIndex
-        val pos = hist?.positionMs ?: positionMs
-        val route = "player/$seriesId?episode=$ep&pos=$pos&resumed=false"
+        val completedRestart = hist != null && isHistoryCompleted(hist)
+        val ep = if (completedRestart) 1 else (hist?.lastEpisodeIndex ?: episodeIndex)
+        val pos = if (completedRestart) 0L else (hist?.positionMs ?: positionMs)
+        val route = "player/$seriesId?episode=$ep&pos=$pos&resumed=false&restarted=$completedRestart"
         if (replaceCurrent) {
             navController.navigate(route) {
-                popUpTo("player/{seriesId}?episode={episode}&pos={pos}&resumed={resumed}") { inclusive = true }
+                popUpTo("player/{seriesId}?episode={episode}&pos={pos}&resumed={resumed}&restarted={restarted}") { inclusive = true }
             }
         } else {
             navController.navigate(route)
@@ -331,24 +377,27 @@ private fun HongguoRootApp(container: AppContainer) {
                     ProfileScreen(container = container)
                 }
                 composable(
-                    route = "player/{seriesId}?episode={episode}&pos={pos}&resumed={resumed}",
+                    route = "player/{seriesId}?episode={episode}&pos={pos}&resumed={resumed}&restarted={restarted}",
                     arguments = listOf(
                         navArgument("seriesId") { type = NavType.StringType },
                         navArgument("episode") { type = NavType.IntType; defaultValue = 1 },
                         navArgument("pos") { type = NavType.LongType; defaultValue = 0L },
-                        navArgument("resumed") { type = NavType.BoolType; defaultValue = false }
+                        navArgument("resumed") { type = NavType.BoolType; defaultValue = false },
+                        navArgument("restarted") { type = NavType.BoolType; defaultValue = false }
                     )
                 ) { entry ->
                     val seriesId = entry.arguments?.getString("seriesId") ?: return@composable
                     val ep = entry.arguments?.getInt("episode") ?: 1
                     val pos = entry.arguments?.getLong("pos") ?: 0L
                     val resumed = entry.arguments?.getBoolean("resumed") ?: false
+                    val restarted = entry.arguments?.getBoolean("restarted") ?: false
                     DramaSeriesPlayerScreen(
                         container = container,
                         seriesId = seriesId,
                         initialEpisodeIndex = ep,
                         initialPositionMs = pos,
                         autoResumed = resumed,
+                        autoRestarted = restarted,
                         onBack = { navController.popBackStack() },
                         onSwitchSeries = { targetId -> openSeriesPlayer(targetId, replaceCurrent = true) },
                         onSearchAll = { kw -> openTheaterSearch(kw) }

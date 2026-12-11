@@ -9,10 +9,8 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import io.github.hongguo.mobile.R
 import androidx.annotation.OptIn
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,31 +20,19 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -54,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -66,21 +53,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -103,8 +86,10 @@ import io.github.hongguo.mobile.core.computeFullscreenButtonPlacement
 import io.github.hongguo.mobile.core.computeVideoViewportSize
 import io.github.hongguo.mobile.core.friendlyPlaybackError
 import io.github.hongguo.mobile.player.ExoPlayerPool
+import io.github.hongguo.mobile.player.HandedOffPlayer
 import io.github.hongguo.mobile.player.MediaCacheManager
 import io.github.hongguo.mobile.player.PlaybackRemoteCommand
+import io.github.hongguo.mobile.player.PlayerHandoffSlot
 import io.github.hongguo.mobile.player.ResolvedMediaSource
 import io.github.hongguo.mobile.ui.theme.CoralRed
 import kotlinx.coroutines.delay
@@ -149,6 +134,66 @@ internal fun shouldShowEpisodeSwitchBadge(
 ): Boolean {
     if (isInPipMode || !hasPlayableMedia || topControlsVisible || !episodeChangePulseVisible) return false
     return totalEpisodes > 0 && currentEpisodeIndex >= 1
+}
+
+@Stable
+private class PlayerUiState(
+    initialHandoff: HandedOffPlayer?,
+    initialSleepTriggerCount: Int
+) {
+    var consumedHandoffSource by mutableStateOf(initialHandoff?.mediaSource)
+    var isPlaying by mutableStateOf(initialHandoff?.isPlaying ?: false)
+    var isUserPaused by mutableStateOf(false)
+    var isBuffering by mutableStateOf(false)
+    var showMidBuffering by mutableStateOf(false)
+    var showSlowNetworkHint by mutableStateOf(false)
+    var isLongPressing by mutableStateOf(false)
+    var localScreenLocked by mutableStateOf(false)
+    var lockHintVisible by mutableStateOf(false)
+    var localFullscreenHudVisible by mutableStateOf(true)
+    var fullscreenHudPulse by mutableIntStateOf(0)
+    var playerError by mutableStateOf<String?>(null)
+    var currentPosMs by mutableLongStateOf(initialHandoff?.positionMs ?: 0L)
+    var bufferedPosMs by mutableLongStateOf(0L)
+    var durationMs by mutableLongStateOf(initialHandoff?.durationMs ?: 0L)
+    var fallbackResumePosMs by mutableLongStateOf(0L)
+    var seekUiLockUntilMs by mutableLongStateOf(0L)
+    var isScrubbing by mutableStateOf(false)
+    var scrubFraction by mutableFloatStateOf(0f)
+    var firstFrameRendered by mutableStateOf(initialHandoff != null)
+    var videoWidth by mutableIntStateOf(initialHandoff?.videoWidth ?: 0)
+    var videoHeight by mutableIntStateOf(initialHandoff?.videoHeight ?: 0)
+    var videoPixelRatio by mutableFloatStateOf(1f)
+    var fallbackIndex by mutableIntStateOf(0)
+    var gestureHudState by mutableStateOf(GestureHudState())
+    var playerViewRef: PlayerView? = null
+    var lastHandledSleepTrigger: Int = initialSleepTriggerCount
+    var showEpisodeBadgePulse by mutableStateOf(false)
+}
+
+@Stable
+private class PlayerLatestProps {
+    var mediaSource: ResolvedMediaSource? = null
+    var activeSource: ResolvedMediaSource? = null
+    var isActive: Boolean = false
+    var isScreenLocked: Boolean = false
+    var fullscreenHudVisible: Boolean = true
+    var onFullscreenHudVisibleChange: ((Boolean) -> Unit)? = null
+    var onFullscreenLockedChange: ((Boolean) -> Unit)? = null
+    var onFlushProgress: () -> Unit = {}
+    var backgroundAudio: Boolean = false
+    var inPip: Boolean = false
+    var onVideoAspect: (Int, Int) -> Unit = { _, _ -> }
+    var onEnded: () -> Unit = {}
+    var onProgressUpdate: (Long, Long) -> Unit = { _, _ -> }
+    var canAutoRecover: Boolean = false
+    var onAutoRecover: (() -> Unit)? = null
+    var onRevealHudTransient: () -> Unit = {}
+    var onPlaybackPlayingChange: (Boolean) -> Unit = {}
+    var onUserPausedChange: (Boolean) -> Unit = {}
+    var onQuickDowngrade: (() -> Unit)? = null
+    var topControlsVisible: Boolean = false
+    var controlsVisibleInFullscreen: Boolean = false
 }
 
 @OptIn(UnstableApi::class)
@@ -196,6 +241,13 @@ fun VerticalDramaPlayer(
     onUserPausedChange: (Boolean) -> Unit = {},
     canDowngradeQuality: Boolean = false,
     onQuickDowngradeQuality: (() -> Unit)? = null,
+    sleepVolumeMultiplier: Float = 1.0f,
+    skipEndingSec: Int = 0,
+    showAutoCleanProgressLine: Boolean = true,
+    playerHandoff: PlayerHandoffSlot? = null,
+    handoffSeriesId: String = "",
+    onRevealHudTransient: () -> Unit = {},
+    onRegisterHandoffProvider: (((() -> HandedOffPlayer?)?) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -205,85 +257,95 @@ fun VerticalDramaPlayer(
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
 
-    var isPlaying by remember { mutableStateOf(false) }
-    var isUserPaused by remember { mutableStateOf(false) }
-    var isBuffering by remember { mutableStateOf(false) }
-    var showMidBuffering by remember { mutableStateOf(false) }
-    var showSlowNetworkHint by remember { mutableStateOf(false) }
-    var isLongPressing by remember { mutableStateOf(false) }
-    var localScreenLocked by remember(isFullscreen) { mutableStateOf(false) }
-    var lockHintVisible by remember(isFullscreen) { mutableStateOf(false) }
-    var localFullscreenHudVisible by remember(isFullscreen) { mutableStateOf(true) }
-    val isScreenLocked = isFullscreenLocked ?: localScreenLocked
-    val effectiveFullscreenHudVisible = fullscreenHudVisible ?: localFullscreenHudVisible
-    var fullscreenHudPulse by remember { mutableIntStateOf(0) }
-    var playerError by remember { mutableStateOf<String?>(null) }
-    var currentPosMs by remember { mutableLongStateOf(0L) }
-    var bufferedPosMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember { mutableLongStateOf(0L) }
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubFraction by remember { mutableFloatStateOf(0f) }
-    var firstFrameRendered by remember { mutableStateOf(false) }
-    var videoWidth by remember { mutableIntStateOf(0) }
-    var videoHeight by remember { mutableIntStateOf(0) }
-    var videoPixelRatio by remember { mutableFloatStateOf(1f) }
-    var fallbackIndex by remember(mediaSource) { mutableIntStateOf(0) }
-    var gestureHudText by remember { mutableStateOf<String?>(null) }
-    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
-    var lastHandledSleepTrigger by remember { mutableIntStateOf(sleepTriggerCount) }
+    val initialHandoff = remember(context) {
+        if (isActive && handoffSeriesId.isNotEmpty()) {
+            playerHandoff?.takeIfMatch(handoffSeriesId, currentEpisodeIndex)
+        } else null
+    }
+    val ui = remember(context) { PlayerUiState(initialHandoff, sleepTriggerCount) }
+    val latest = remember { PlayerLatestProps() }
 
-    val latestMediaSource by rememberUpdatedState(mediaSource)
-    val latestIsActive by rememberUpdatedState(isActive)
-    val latestIsUserPaused by rememberUpdatedState(isUserPaused)
-    val latestIsScreenLocked by rememberUpdatedState(isScreenLocked)
-    val latestFullscreenHudVisible by rememberUpdatedState(effectiveFullscreenHudVisible)
-    val latestOnFullscreenHudVisibleChange by rememberUpdatedState(onFullscreenHudVisibleChange)
-    val latestOnFullscreenLockedChange by rememberUpdatedState(onFullscreenLockedChange)
-    val latestPlayerError by rememberUpdatedState(playerError)
-    val latestFlushProgress by rememberUpdatedState(onFlushProgress)
-    val latestBackgroundAudio by rememberUpdatedState(backgroundAudioPlay)
-    val latestInPip by rememberUpdatedState(isInPipMode)
-    val latestOnVideoAspect by rememberUpdatedState(onVideoAspectKnown)
-    val latestOnEnded by rememberUpdatedState(onEnded)
-    val latestOnProgressUpdate by rememberUpdatedState(onProgressUpdate)
-    val latestCanAutoRecover by rememberUpdatedState(canAutoRecover)
-    val latestOnAutoRecover by rememberUpdatedState(onAutoRecover)
-    val latestOnPlaybackPlayingChange by rememberUpdatedState(onPlaybackPlayingChange)
-    val latestOnUserPausedChange by rememberUpdatedState(onUserPausedChange)
-    val latestOnQuickDowngrade by rememberUpdatedState(onQuickDowngradeQuality)
-    val latestTopControlsVisible by rememberUpdatedState(topControlsVisible)
-    var showEpisodeBadgePulse by remember { mutableStateOf(false) }
-    val canShowEpisodeBadge = !isInPipMode && totalEpisodes > 0 && currentEpisodeIndex >= 1 && mediaSource != null && playerError == null
+    remember(isFullscreen) {
+        ui.localScreenLocked = false
+        ui.lockHintVisible = false
+        ui.localFullscreenHudVisible = true
+        Unit
+    }
+    remember(mediaSource) {
+        ui.fallbackResumePosMs = 0L
+        ui.fallbackIndex = 0
+        Unit
+    }
+
+    val isScreenLocked = isFullscreenLocked ?: ui.localScreenLocked
+    val effectiveFullscreenHudVisible = fullscreenHudVisible ?: ui.localFullscreenHudVisible
+    val activeSource = remember(mediaSource, ui.fallbackIndex) {
+        if (mediaSource == null) null
+        else if (ui.fallbackIndex == 0) mediaSource
+        else mediaSource.fallbackSources.getOrNull(ui.fallbackIndex - 1)
+    }
+    val controlsVisibleInFullscreen = shouldShowFullscreenControls(
+        isInPipMode = isInPipMode,
+        isFullscreen = isFullscreen,
+        isScreenLocked = isScreenLocked,
+        fullscreenHudVisible = effectiveFullscreenHudVisible,
+        isUserPaused = ui.isUserPaused,
+        isScrubbing = ui.isScrubbing,
+        hasError = ui.playerError != null || errorMessage != null
+    )
+    latest.mediaSource = mediaSource
+    latest.activeSource = activeSource
+    latest.isActive = isActive
+    latest.isScreenLocked = isScreenLocked
+    latest.fullscreenHudVisible = effectiveFullscreenHudVisible
+    latest.onFullscreenHudVisibleChange = onFullscreenHudVisibleChange
+    latest.onFullscreenLockedChange = onFullscreenLockedChange
+    latest.onFlushProgress = onFlushProgress
+    latest.backgroundAudio = backgroundAudioPlay
+    latest.inPip = isInPipMode
+    latest.onVideoAspect = onVideoAspectKnown
+    latest.onEnded = onEnded
+    latest.onProgressUpdate = onProgressUpdate
+    latest.canAutoRecover = canAutoRecover
+    latest.onAutoRecover = onAutoRecover
+    latest.onRevealHudTransient = onRevealHudTransient
+    latest.onPlaybackPlayingChange = onPlaybackPlayingChange
+    latest.onUserPausedChange = onUserPausedChange
+    latest.onQuickDowngrade = onQuickDowngradeQuality
+    latest.topControlsVisible = topControlsVisible
+    latest.controlsVisibleInFullscreen = controlsVisibleInFullscreen
+
+    val canShowEpisodeBadge = !isInPipMode && totalEpisodes > 0 && currentEpisodeIndex >= 1 && mediaSource != null && ui.playerError == null
 
     LaunchedEffect(topControlsVisible) {
         if (topControlsVisible) {
-            showEpisodeBadgePulse = false
+            ui.showEpisodeBadgePulse = false
         }
     }
     LaunchedEffect(isActive, currentEpisodeIndex, totalEpisodes, canShowEpisodeBadge) {
-        if (isActive && canShowEpisodeBadge && !latestTopControlsVisible) {
-            showEpisodeBadgePulse = true
+        if (isActive && canShowEpisodeBadge && !latest.topControlsVisible) {
+            ui.showEpisodeBadgePulse = true
             delay(10_000L)
-            showEpisodeBadgePulse = false
+            ui.showEpisodeBadgePulse = false
         } else {
-            showEpisodeBadgePulse = false
+            ui.showEpisodeBadgePulse = false
         }
     }
 
     fun updateFullscreenHudVisible(visible: Boolean) {
-        val cb = latestOnFullscreenHudVisibleChange
-        if (cb != null) cb(visible) else localFullscreenHudVisible = visible
+        val cb = latest.onFullscreenHudVisibleChange
+        if (cb != null) cb(visible) else ui.localFullscreenHudVisible = visible
     }
 
     fun updateScreenLocked(locked: Boolean) {
-        val cb = latestOnFullscreenLockedChange
-        if (cb != null) cb(locked) else localScreenLocked = locked
+        val cb = latest.onFullscreenLockedChange
+        if (cb != null) cb(locked) else ui.localScreenLocked = locked
     }
 
-    LaunchedEffect(lockHintVisible, isScreenLocked) {
-        if (lockHintVisible && isScreenLocked) {
+    LaunchedEffect(ui.lockHintVisible, isScreenLocked) {
+        if (ui.lockHintVisible && isScreenLocked) {
             delay(3000L)
-            lockHintVisible = false
+            ui.lockHintVisible = false
         }
     }
 
@@ -291,57 +353,77 @@ fun VerticalDramaPlayer(
         isActive,
         isFullscreen,
         effectiveFullscreenHudVisible,
-        isPlaying,
-        isUserPaused,
-        isScrubbing,
+        ui.isPlaying,
+        ui.isUserPaused,
+        ui.isScrubbing,
         isScreenLocked,
-        fullscreenHudPulse
+        ui.fullscreenHudPulse
     ) {
-        if (isActive && isFullscreen && effectiveFullscreenHudVisible && isPlaying && !isUserPaused && !isScrubbing && !isScreenLocked) {
+        if (isActive && isFullscreen && effectiveFullscreenHudVisible && ui.isPlaying && !ui.isUserPaused && !ui.isScrubbing && !isScreenLocked) {
             delay(3500L)
             updateFullscreenHudVisible(false)
         }
     }
 
-    LaunchedEffect(mediaSource, isBuffering, isUserPaused, playerError, firstFrameRendered) {
-        if (mediaSource != null && isBuffering && !isUserPaused && playerError == null && firstFrameRendered) {
+    LaunchedEffect(mediaSource, ui.isBuffering, ui.isUserPaused, ui.playerError, ui.firstFrameRendered) {
+        if (mediaSource != null && ui.isBuffering && !ui.isUserPaused && ui.playerError == null && ui.firstFrameRendered) {
             delay(300L)
-            showMidBuffering = true
+            ui.showMidBuffering = true
         } else {
-            showMidBuffering = false
+            ui.showMidBuffering = false
         }
     }
 
-    LaunchedEffect(mediaSource, isBuffering, isUserPaused, playerError, canDowngradeQuality) {
-        if (mediaSource != null && isBuffering && !isUserPaused && playerError == null && canDowngradeQuality && latestOnQuickDowngrade != null) {
+    LaunchedEffect(mediaSource, ui.isBuffering, ui.isUserPaused, ui.playerError, canDowngradeQuality) {
+        if (mediaSource != null && ui.isBuffering && !ui.isUserPaused && ui.playerError == null && canDowngradeQuality && latest.onQuickDowngrade != null) {
             delay(5_000L)
-            showSlowNetworkHint = true
+            ui.showSlowNetworkHint = true
         } else {
-            showSlowNetworkHint = false
+            ui.showSlowNetworkHint = false
         }
     }
 
-    LaunchedEffect(isUserPaused, isActive) {
-        latestOnUserPausedChange(isActive && isUserPaused)
+    LaunchedEffect(ui.isUserPaused, isActive) {
+        latest.onUserPausedChange(isActive && ui.isUserPaused)
     }
 
-    val activeSource = remember(mediaSource, fallbackIndex) {
-        if (mediaSource == null) null
-        else if (fallbackIndex == 0) mediaSource
-        else mediaSource.fallbackSources.getOrNull(fallbackIndex - 1)
+    val isLandscapeVideo = (ui.videoWidth * ui.videoPixelRatio) > ui.videoHeight && ui.videoHeight > 0
+
+    val exoPlayer = remember(context) { initialHandoff?.player ?: playerPool.acquire(context) }
+
+    DisposableEffect(isActive, exoPlayer, handoffSeriesId, currentEpisodeIndex) {
+        if (isActive && onRegisterHandoffProvider != null && handoffSeriesId.isNotEmpty()) {
+            onRegisterHandoffProvider {
+                val ms = latest.activeSource
+                if (ms != null && ui.playerError == null) {
+                    HandedOffPlayer(
+                        seriesId = handoffSeriesId,
+                        episodeIndex = currentEpisodeIndex,
+                        player = exoPlayer,
+                        mediaSource = ms,
+                        positionMs = exoPlayer.currentPosition.coerceAtLeast(ui.currentPosMs),
+                        durationMs = ui.durationMs.coerceAtLeast(exoPlayer.duration.coerceAtLeast(0L)),
+                        videoWidth = ui.videoWidth,
+                        videoHeight = ui.videoHeight,
+                        isPlaying = exoPlayer.isPlaying
+                    )
+                } else {
+                    null
+                }
+            }
+        }
+        onDispose {
+            if (isActive) onRegisterHandoffProvider?.invoke(null)
+        }
     }
-    val latestActiveSource by rememberUpdatedState(activeSource)
-
-    val isLandscapeVideo = (videoWidth * videoPixelRatio) > videoHeight && videoHeight > 0
-
-    val exoPlayer = remember(context) { playerPool.acquire(context) }
 
     LaunchedEffect(replayTrigger) {
         if (replayTrigger > 0 && activeSource != null) {
-            playerError = null
-            isUserPaused = false
+            ui.playerError = null
+            ui.isUserPaused = false
             exoPlayer.seekTo(0L)
-            currentPosMs = 0L
+            ui.currentPosMs = 0L
+            ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
             exoPlayer.playWhenReady = isActive
             if (isActive) exoPlayer.play()
         }
@@ -349,56 +431,109 @@ fun VerticalDramaPlayer(
 
     LaunchedEffect(remoteCommandTrigger) {
         val cmd = remoteCommandTrigger?.second ?: return@LaunchedEffect
-        if (!isActive || activeSource == null || playerError != null) return@LaunchedEffect
+        if (!isActive || activeSource == null || ui.playerError != null) return@LaunchedEffect
         when (cmd) {
             PlaybackRemoteCommand.PLAY -> {
-                isUserPaused = false
+                if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                    exoPlayer.seekTo(0L)
+                    ui.currentPosMs = 0L
+                }
+                ui.isUserPaused = false
                 exoPlayer.playWhenReady = true
                 exoPlayer.play()
             }
             PlaybackRemoteCommand.PAUSE, PlaybackRemoteCommand.STOP -> {
-                isUserPaused = true
+                ui.isUserPaused = true
                 exoPlayer.playWhenReady = false
-                latestFlushProgress()
+                latest.onFlushProgress()
             }
             PlaybackRemoteCommand.TOGGLE_PLAY_PAUSE -> {
-                isUserPaused = !isUserPaused
-                exoPlayer.playWhenReady = !isUserPaused
-                if (isUserPaused) latestFlushProgress() else exoPlayer.play()
+                if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                    exoPlayer.seekTo(0L)
+                    ui.currentPosMs = 0L
+                    ui.isUserPaused = false
+                    exoPlayer.playWhenReady = true
+                    exoPlayer.play()
+                } else {
+                    ui.isUserPaused = !ui.isUserPaused
+                    exoPlayer.playWhenReady = !ui.isUserPaused
+                    if (ui.isUserPaused) latest.onFlushProgress() else exoPlayer.play()
+                }
             }
-            PlaybackRemoteCommand.NEXT_EPISODE -> Unit
+            is PlaybackRemoteCommand.SeekTo -> {
+                val dur = ui.durationMs.coerceAtLeast(exoPlayer.duration.coerceAtLeast(0L))
+                val target = if (dur > 0L) cmd.positionMs.coerceIn(0L, dur) else cmd.positionMs.coerceAtLeast(0L)
+                exoPlayer.seekTo(target)
+                ui.currentPosMs = target
+                ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
+                latest.onFlushProgress()
+            }
+            PlaybackRemoteCommand.NEXT_EPISODE, PlaybackRemoteCommand.PREVIOUS_EPISODE -> Unit
         }
     }
 
     LaunchedEffect(sleepTriggerCount) {
-        if (sleepTriggerCount > lastHandledSleepTrigger) {
-            lastHandledSleepTrigger = sleepTriggerCount
+        if (sleepTriggerCount > ui.lastHandledSleepTrigger) {
+            ui.lastHandledSleepTrigger = sleepTriggerCount
             if (isActive && mediaSource != null) {
-                isUserPaused = true
+                ui.isUserPaused = true
                 exoPlayer.playWhenReady = false
-                latestFlushProgress()
+                latest.onFlushProgress()
             }
+        }
+    }
+
+    LaunchedEffect(sleepVolumeMultiplier, exoPlayer) {
+        if (playerHandoff?.owns(exoPlayer) != true) {
+            exoPlayer.volume = sleepVolumeMultiplier.coerceIn(0f, 1f)
         }
     }
 
     LaunchedEffect(activeSource) {
         if (activeSource == null) {
+            if (playerHandoff?.owns(exoPlayer) == true) return@LaunchedEffect
             exoPlayer.stop()
             exoPlayer.clearMediaItems()
-            firstFrameRendered = false
-            videoWidth = 0
-            videoHeight = 0
-            videoPixelRatio = 1f
-            playerError = null
+            ui.firstFrameRendered = false
+            ui.videoWidth = 0
+            ui.videoHeight = 0
+            ui.videoPixelRatio = 1f
+            ui.playerError = null
             return@LaunchedEffect
         }
-        playerError = null
-        firstFrameRendered = false
-        videoWidth = 0
-        videoHeight = 0
-        videoPixelRatio = 1f
-        isUserPaused = false
-        bufferedPosMs = 0L
+        val handoffMatched = ui.consumedHandoffSource != null &&
+            (ui.consumedHandoffSource === activeSource || ui.consumedHandoffSource?.uri == activeSource.uri)
+        if (handoffMatched) {
+            ui.consumedHandoffSource = null
+            ui.playerError = null
+            ui.isUserPaused = false
+            val realDur = exoPlayer.duration
+            if (realDur > 0L) ui.durationMs = realDur
+            if (exoPlayer.videoSize.width > 0 && exoPlayer.videoSize.height > 0) {
+                val sz = exoPlayer.videoSize
+                val rotated = sz.unappliedRotationDegrees == 90 || sz.unappliedRotationDegrees == 270
+                val effW = if (rotated) sz.height else sz.width
+                val effH = if (rotated) sz.width else sz.height
+                ui.videoWidth = effW
+                ui.videoHeight = effH
+                latest.onVideoAspect(effW, effH)
+            }
+            exoPlayer.playWhenReady = isActive
+            if (isActive && !exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_READY) {
+                exoPlayer.play()
+            }
+            return@LaunchedEffect
+        }
+        ui.consumedHandoffSource = null
+        ui.playerError = null
+        if (ui.fallbackIndex == 0) {
+            ui.firstFrameRendered = false
+            ui.videoWidth = 0
+            ui.videoHeight = 0
+            ui.videoPixelRatio = 1f
+        }
+        ui.isUserPaused = false
+        ui.bufferedPosMs = 0L
 
         val dataSourceFactory = mediaCache.createPlaybackDataSourceFactory(activeSource)
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
@@ -411,45 +546,60 @@ fun VerticalDramaPlayer(
             }
             .build()
         exoPlayer.setMediaSource(mediaSourceFactory.createMediaSource(item))
-        if (initialPositionMs > 1000L) {
-            exoPlayer.seekTo(initialPositionMs)
+        val targetSeekMs = when {
+            ui.fallbackIndex > 0 && ui.fallbackResumePosMs > 1000L -> ui.fallbackResumePosMs
+            ui.fallbackIndex == 0 && initialPositionMs > 1000L -> initialPositionMs
+            else -> 0L
+        }
+        if (targetSeekMs > 1000L) {
+            exoPlayer.seekTo(targetSeekMs)
+            ui.currentPosMs = targetSeekMs
+            ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
         }
         exoPlayer.prepare()
         exoPlayer.playWhenReady = isActive
     }
 
-    LaunchedEffect(isActive, isUserPaused, activeSource) {
+    LaunchedEffect(isActive, ui.isUserPaused, activeSource) {
+        if (playerHandoff?.owns(exoPlayer) == true) return@LaunchedEffect
         if (activeSource != null) {
-            if (isActive && !isUserPaused && playerError == null && exoPlayer.playbackState == Player.STATE_IDLE) {
+            if (isActive && !ui.isUserPaused && ui.playerError == null && exoPlayer.playbackState == Player.STATE_IDLE) {
                 exoPlayer.prepare()
             }
-            exoPlayer.playWhenReady = isActive && !isUserPaused
+            exoPlayer.playWhenReady = isActive && !ui.isUserPaused
         }
         if (!isActive) {
-            isLongPressing = false
+            ui.isLongPressing = false
             onLongPressSpeedChange(false)
-            latestOnPlaybackPlayingChange(false)
-            latestFlushProgress()
+            latest.onPlaybackPlayingChange(false)
+            latest.onFlushProgress()
         }
     }
 
-    LaunchedEffect(playbackSpeed, isLongPressing) {
-        val targetSpeed = if (isLongPressing) 2.0f else playbackSpeed
-        exoPlayer.playbackParameters = PlaybackParameters(targetSpeed)
+    val longPressSpeedTarget = if (playbackSpeed >= 2.0f) 3.0f else 2.0f
+    LaunchedEffect(playbackSpeed, ui.isLongPressing) {
+        if (playerHandoff?.owns(exoPlayer) != true) {
+            val targetSpeed = if (ui.isLongPressing) longPressSpeedTarget else playbackSpeed
+            exoPlayer.playbackParameters = PlaybackParameters(targetSpeed)
+        }
     }
 
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
-                if (latestIsActive) {
-                    latestOnPlaybackPlayingChange(playing)
+                ui.isPlaying = playing
+                if (latest.isActive) {
+                    latest.onPlaybackPlayingChange(playing)
                 }
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
-                    isUserPaused = true
+                if (!playWhenReady && (
+                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
+                            reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+                        )
+                ) {
+                    ui.isUserPaused = true
                 }
             }
 
@@ -458,48 +608,54 @@ fun VerticalDramaPlayer(
                     val rotated = size.unappliedRotationDegrees == 90 || size.unappliedRotationDegrees == 270
                     val effW = if (rotated) size.height else size.width
                     val effH = if (rotated) size.width else size.height
-                    videoWidth = effW
-                    videoHeight = effH
-                    videoPixelRatio = if (size.pixelWidthHeightRatio > 0f) size.pixelWidthHeightRatio else 1f
-                    latestOnVideoAspect(effW, effH)
+                    ui.videoWidth = effW
+                    ui.videoHeight = effH
+                    ui.videoPixelRatio = if (size.pixelWidthHeightRatio > 0f) size.pixelWidthHeightRatio else 1f
+                    latest.onVideoAspect(effW, effH)
                 }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                isBuffering = playbackState == Player.STATE_BUFFERING
+                ui.isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
-                    durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                    ui.durationMs = exoPlayer.duration.coerceAtLeast(0L)
                 } else if (playbackState == Player.STATE_ENDED) {
                     val endedDur = exoPlayer.duration.coerceAtLeast(0L)
-                    latestOnProgressUpdate(endedDur, endedDur)
-                    latestFlushProgress()
-                    latestOnEnded()
+                    latest.onProgressUpdate(endedDur, endedDur)
+                    latest.onFlushProgress()
+                    latest.onEnded()
                 }
             }
 
             override fun onRenderedFirstFrame() {
-                firstFrameRendered = true
+                ui.firstFrameRendered = true
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                val maxFallbacks = latestMediaSource?.fallbackSources?.size ?: 0
-                if (fallbackIndex < maxFallbacks) {
-                    fallbackIndex += 1
-                } else if (latestCanAutoRecover && latestOnAutoRecover != null) {
-                    latestOnAutoRecover?.invoke()
+                val maxFallbacks = latest.mediaSource?.fallbackSources?.size ?: 0
+                if (ui.fallbackIndex < maxFallbacks) {
+                    ui.fallbackResumePosMs = maxOf(
+                        ui.fallbackResumePosMs,
+                        exoPlayer.currentPosition.coerceAtLeast(ui.currentPosMs)
+                    )
+                    ui.fallbackIndex += 1
+                } else if (latest.canAutoRecover && latest.onAutoRecover != null) {
+                    latest.onAutoRecover?.invoke()
                 } else {
-                    playerError = friendlyPlaybackError(error.errorCode, error.errorCodeName)
+                    ui.playerError = friendlyPlaybackError(error.errorCode, error.errorCodeName)
                 }
             }
         }
         exoPlayer.addListener(listener)
         onDispose {
-            latestOnUserPausedChange(false)
-            latestOnPlaybackPlayingChange(false)
-            latestFlushProgress()
-            playerViewRef?.player = null
+            latest.onUserPausedChange(false)
+            latest.onPlaybackPlayingChange(false)
+            latest.onFlushProgress()
+            ui.playerViewRef?.player = null
             exoPlayer.removeListener(listener)
-            playerPool.release(exoPlayer)
+            if (playerHandoff?.owns(exoPlayer) != true) {
+                playerPool.release(exoPlayer)
+            }
         }
     }
 
@@ -507,21 +663,24 @@ fun VerticalDramaPlayer(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
-                    latestFlushProgress()
+                    latest.onFlushProgress()
                 }
                 Lifecycle.Event.ON_STOP -> {
-                    latestFlushProgress()
-                    if (!latestBackgroundAudio && !latestInPip) {
+                    latest.onFlushProgress()
+                    if (!latest.backgroundAudio && !latest.inPip && playerHandoff?.owns(exoPlayer) != true) {
                         exoPlayer.pause()
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> {
-                    if (latestIsActive &&
-                        !latestIsUserPaused &&
-                        latestActiveSource != null &&
-                        latestPlayerError == null &&
-                        exoPlayer.playbackState != Player.STATE_ENDED
+                    if (latest.isActive &&
+                        !ui.isUserPaused &&
+                        latest.activeSource != null &&
+                        ui.playerError == null
                     ) {
+                        if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                            exoPlayer.seekTo(0L)
+                            ui.currentPosMs = 0L
+                        }
                         exoPlayer.play()
                     }
                 }
@@ -532,31 +691,37 @@ fun VerticalDramaPlayer(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(isActive, exoPlayer, activeSource) {
+    LaunchedEffect(isActive, exoPlayer, activeSource, skipEndingSec) {
         var ticks = 0
+        var skipEndingTriggered = false
         while (isActive && activeSource != null) {
-            if (!isScrubbing) {
-                currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                bufferedPosMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
+            if (!ui.isScrubbing) {
+                if (System.currentTimeMillis() >= ui.seekUiLockUntilMs) {
+                    ui.currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                }
+                ui.bufferedPosMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
                 val dur = exoPlayer.duration
-                if (dur > 0L) durationMs = dur
-                if (++ticks % 4 == 0 && currentPosMs > 0L) {
-                    latestOnProgressUpdate(currentPosMs, durationMs)
+                if (dur > 0L) ui.durationMs = dur
+                if (++ticks % 4 == 0 && ui.currentPosMs > 0L) {
+                    latest.onProgressUpdate(ui.currentPosMs, ui.durationMs)
+                }
+                if (!skipEndingTriggered &&
+                    skipEndingSec > 0 &&
+                    ui.durationMs > 20_000L &&
+                    ui.isPlaying &&
+                    exoPlayer.playbackState == Player.STATE_READY &&
+                    (ui.durationMs - ui.currentPosMs) in 0L..(skipEndingSec * 1000L)
+                ) {
+                    skipEndingTriggered = true
+                    latest.onProgressUpdate(ui.durationMs, ui.durationMs)
+                    latest.onFlushProgress()
+                    latest.onEnded()
                 }
             }
             delay(250L)
         }
     }
 
-    val controlsVisibleInFullscreen = shouldShowFullscreenControls(
-        isInPipMode = isInPipMode,
-        isFullscreen = isFullscreen,
-        isScreenLocked = isScreenLocked,
-        fullscreenHudVisible = effectiveFullscreenHudVisible,
-        isUserPaused = isUserPaused,
-        isScrubbing = isScrubbing,
-        hasError = playerError != null || errorMessage != null
-    )
     LaunchedEffect(isActive, controlsVisibleInFullscreen, isFullscreen) {
         if (isActive) {
             onControlsVisibilityChange(controlsVisibleInFullscreen)
@@ -565,11 +730,7 @@ fun VerticalDramaPlayer(
 
     val cropToFill = fitModeFill && !isLandscapeVideo && !isFullscreen
     val desiredResizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-    val shouldKeepScreenOn = isActive && (isPlaying || (isBuffering && !isUserPaused)) && playerError == null
-
-    val latestControlsVisible by rememberUpdatedState(controlsVisibleInFullscreen)
-    val latestDurationMs by rememberUpdatedState(durationMs)
-    val latestCurrentPosMs by rememberUpdatedState(currentPosMs)
+    val shouldKeepScreenOn = isActive && (ui.isPlaying || (ui.isBuffering && !ui.isUserPaused)) && ui.playerError == null
 
     BoxWithConstraints(
         modifier = modifier
@@ -578,42 +739,56 @@ fun VerticalDramaPlayer(
             .clipToBounds()
             .pointerInput(mediaSource, isActive, isFullscreen, isInPipMode) {
                 detectTapGestures(
-                    onTap = {
+                    onTap = { tapOffset ->
                         if (isInPipMode) return@detectTapGestures
-                        if (isFullscreen && latestIsScreenLocked) {
-                            lockHintVisible = !lockHintVisible
+                        if (isFullscreen && latest.isScreenLocked) {
+                            ui.lockHintVisible = !ui.lockHintVisible
                             return@detectTapGestures
                         }
                         if (isFullscreen) {
-                            val nextHud = !latestFullscreenHudVisible
+                            val nextHud = !latest.fullscreenHudVisible
                             updateFullscreenHudVisible(nextHud)
-                            if (nextHud) fullscreenHudPulse++
+                            if (nextHud) ui.fullscreenHudPulse++
                             onTapScreen()
                             return@detectTapGestures
                         }
-                        if (mediaSource != null && playerError == null) {
-                            isUserPaused = !isUserPaused
-                            exoPlayer.playWhenReady = !isUserPaused
-                            if (isUserPaused) latestFlushProgress()
+                        val topRevealZonePx = with(density) { (topSafeClearanceDp + 56.dp).toPx() }
+                        if (!latest.topControlsVisible && tapOffset.y <= topRevealZonePx) {
+                            latest.onRevealHudTransient()
+                            return@detectTapGestures
+                        }
+                        if (mediaSource != null && ui.playerError == null) {
+                            if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                                exoPlayer.seekTo(0L)
+                                ui.currentPosMs = 0L
+                                ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
+                                ui.isUserPaused = false
+                                exoPlayer.playWhenReady = true
+                                exoPlayer.play()
+                            } else {
+                                ui.isUserPaused = !ui.isUserPaused
+                                exoPlayer.playWhenReady = !ui.isUserPaused
+                                if (ui.isUserPaused) latest.onFlushProgress()
+                            }
                         }
                         onTapScreen()
                     },
                     onDoubleTap = if (isFullscreen) {
                         {
-                            if (!isInPipMode && !latestIsScreenLocked && mediaSource != null && playerError == null) {
-                                isUserPaused = !isUserPaused
-                                exoPlayer.playWhenReady = !isUserPaused
-                                if (isUserPaused) latestFlushProgress()
+                            if (!isInPipMode && !latest.isScreenLocked && mediaSource != null && ui.playerError == null) {
+                                ui.isUserPaused = !ui.isUserPaused
+                                exoPlayer.playWhenReady = !ui.isUserPaused
+                                if (ui.isUserPaused) latest.onFlushProgress()
                                 updateFullscreenHudVisible(true)
-                                fullscreenHudPulse++
+                                ui.fullscreenHudPulse++
                             }
                         }
                     } else null,
                     onLongPress = {
-                        if (isFullscreen && latestIsScreenLocked) return@detectTapGestures
+                        if (isFullscreen && latest.isScreenLocked) return@detectTapGestures
                         if (mediaSource != null && isActive) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            isLongPressing = true
+                            ui.isLongPressing = true
                             onLongPressSpeedChange(true)
                         }
                     },
@@ -621,8 +796,8 @@ fun VerticalDramaPlayer(
                         try {
                             awaitRelease()
                         } finally {
-                            if (isLongPressing) {
-                                isLongPressing = false
+                            if (ui.isLongPressing) {
+                                ui.isLongPressing = false
                                 onLongPressSpeedChange(false)
                             }
                         }
@@ -636,236 +811,96 @@ fun VerticalDramaPlayer(
         val boxWpx = with(density) { containerW.toPx() }.coerceAtLeast(1f)
         val boxHpx = with(density) { containerH.toPx() }.coerceAtLeast(1f)
 
-        val playerViewModifier = if (videoWidth > 0 && videoHeight > 0) {
-            val vp = computeVideoViewportSize(
-                containerW = boxWpx,
-                containerH = boxHpx,
-                videoW = videoWidth,
-                videoH = videoHeight,
-                pixelRatio = videoPixelRatio,
-                cropToFill = cropToFill
-            )
-            val boxW = with(density) { vp.widthPx.toDp() }
-            val boxH = with(density) { vp.heightPx.toDp() }
-            Modifier
-                .align(Alignment.Center)
-                .requiredSize(boxW, boxH)
-        } else {
-            Modifier.fillMaxSize()
-        }
+        PlayerVideoSurface(
+            mediaSource = mediaSource,
+            exoPlayer = exoPlayer,
+            videoWidth = ui.videoWidth,
+            videoHeight = ui.videoHeight,
+            videoPixelRatio = ui.videoPixelRatio,
+            boxWpx = boxWpx,
+            boxHpx = boxHpx,
+            cropToFill = cropToFill,
+            desiredResizeMode = desiredResizeMode,
+            shouldKeepScreenOn = shouldKeepScreenOn,
+            onPlayerViewRef = { ui.playerViewRef = it }
+        )
 
-        if (mediaSource != null) {
-            val layoutKey = Triple(videoWidth, videoHeight, cropToFill)
-            AndroidView(
-                factory = { ctx ->
-                    val pv = LayoutInflater.from(ctx).inflate(R.layout.player_texture_view, null, false) as PlayerView
-                    pv.apply {
-                        playerViewRef = this
-                        useController = false
-                        resizeMode = desiredResizeMode
-                        keepScreenOn = shouldKeepScreenOn
-                        tag = layoutKey
-                        layoutParams = FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                        player = exoPlayer
-                    }
+        if (!isFullscreen && !isScreenLocked && !isInPipMode && mediaSource != null && ui.playerError == null && ui.durationMs > 0L) {
+            PortraitSeekGestureLayer(
+                mediaSource = mediaSource,
+                boxWpx = boxWpx,
+                boxHpx = boxHpx,
+                latestCurrentPosMs = ui.currentPosMs,
+                latestDurationMs = ui.durationMs,
+                onScrubFractionChange = { f ->
+                    ui.isScrubbing = true
+                    ui.scrubFraction = f
                 },
-                update = { view ->
-                    playerViewRef = view
-                    if (view.player !== exoPlayer) view.player = exoPlayer
-                    var needRelayout = view.tag != layoutKey
-                    if (needRelayout) {
-                        view.tag = layoutKey
-                    }
-                    if (view.resizeMode != desiredResizeMode) {
-                        view.resizeMode = desiredResizeMode
-                        needRelayout = true
-                    }
-                    if (needRelayout) {
-                        view.requestLayout()
-                    }
-                    if (view.keepScreenOn != shouldKeepScreenOn) view.keepScreenOn = shouldKeepScreenOn
+                onHudStateChange = { ui.gestureHudState = it },
+                onCommitSeek = { targetMs ->
+                    exoPlayer.seekTo(targetMs)
+                    ui.currentPosMs = targetMs
+                    ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
+                    ui.isScrubbing = false
                 },
-                modifier = playerViewModifier
+                onCancelSeek = {
+                    if (ui.isScrubbing) ui.isScrubbing = false
+                }
             )
         }
 
-        // Portrait horizontal drag-to-seek gesture (never blocks vertical pager or bottom seekbar)
-        if (!isFullscreen && !isScreenLocked && !isInPipMode && mediaSource != null && playerError == null && durationMs > 0L) {
-            val portraitBottomSeekZonePx = with(density) { 44.dp.toPx() }
+        if (isFullscreen && !isScreenLocked && !isInPipMode && mediaSource != null && ui.playerError == null) {
+            FullscreenGestureLayer(
+                mediaSource = mediaSource,
+                boxWpx = boxWpx,
+                boxHpx = boxHpx,
+                audioManager = audioManager,
+                latestControlsVisible = latest.controlsVisibleInFullscreen,
+                latestCurrentPosMs = ui.currentPosMs,
+                latestDurationMs = ui.durationMs,
+                onScrubFractionChange = { f ->
+                    ui.isScrubbing = true
+                    ui.scrubFraction = f
+                },
+                onHudStateChange = { ui.gestureHudState = it },
+                onCommitSeek = { targetMs ->
+                    exoPlayer.seekTo(targetMs)
+                    ui.currentPosMs = targetMs
+                    ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
+                    ui.isScrubbing = false
+                },
+                onCancelSeek = {
+                    if (ui.isScrubbing) ui.isScrubbing = false
+                }
+            )
+        }
+
+        val coverAlpha by animateFloatAsState(
+            targetValue = if (ui.firstFrameRendered) 0f else 1f,
+            animationSpec = tween(durationMillis = 160),
+            label = "coverFade"
+        )
+        if (coverAlpha > 0.01f && coverUrl.isNotEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(isFullscreen, mediaSource, boxWpx, boxHpx) {
-                        var totalDx = 0f
-                        var seekBaseMs = 0L
-                        var seekTargetMs = 0L
-                        var ignoreDrag = false
-
-                        detectHorizontalDragGestures(
-                            onDragStart = { startOffset ->
-                                ignoreDrag = startOffset.y > (boxHpx - portraitBottomSeekZonePx)
-                                totalDx = 0f
-                                if (!ignoreDrag) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    seekBaseMs = latestCurrentPosMs
-                                    seekTargetMs = seekBaseMs
-                                }
-                            },
-                            onHorizontalDrag = { change, dragAmount ->
-                                if (ignoreDrag) return@detectHorizontalDragGestures
-                                change.consume()
-                                totalDx += dragAmount
-                                val dur = latestDurationMs.coerceAtLeast(1L)
-                                val spanMs = minOf(dur.coerceAtLeast(15_000L), 90_000L)
-                                val deltaMs = ((totalDx / boxWpx) * spanMs).toLong()
-                                seekTargetMs = (seekBaseMs + deltaMs).coerceIn(0L, dur)
-                                isScrubbing = true
-                                scrubFraction = (seekTargetMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                                val sign = if (seekTargetMs >= seekBaseMs) "+" else "-"
-                                val diffSec = abs(seekTargetMs - seekBaseMs) / 1000L
-                                gestureHudText = "${formatDuration(seekTargetMs)} / ${formatDuration(dur)} ($sign${diffSec}s)"
-                            },
-                            onDragEnd = {
-                                if (!ignoreDrag) {
-                                    exoPlayer.seekTo(seekTargetMs)
-                                    currentPosMs = seekTargetMs
-                                    isScrubbing = false
-                                }
-                                gestureHudText = null
-                            },
-                            onDragCancel = {
-                                if (!ignoreDrag) {
-                                    isScrubbing = false
-                                }
-                                gestureHudText = null
-                            }
-                        )
-                    }
-            )
+                    .graphicsLayer { alpha = coverAlpha }
+            ) {
+                AsyncImage(
+                    model = coverUrl,
+                    contentDescription = null,
+                    contentScale = if (cropToFill) ContentScale.Crop else ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.28f))
+                )
+            }
         }
 
-        // Fullscreen drag gesture overlay: horizontal seek / left brightness / right volume
-        if (isFullscreen && !isScreenLocked && !isInPipMode && mediaSource != null && playerError == null) {
-            val bottomSeekZonePx = with(density) { 56.dp.toPx() }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(isFullscreen, mediaSource, boxWpx, boxHpx) {
-                        var mode = FullscreenGestureMode.NONE
-                        var totalDx = 0f
-                        var seekBaseMs = 0L
-                        var seekTargetMs = 0L
-                        var brightnessVal = 0.5f
-                        var volumeFloat = 0f
-                        var maxVol = 15
-                        var ignoreGesture = false
-
-                        detectDragGestures(
-                            onDragStart = { startOffset ->
-                                mode = FullscreenGestureMode.NONE
-                                totalDx = 0f
-                                ignoreGesture = latestControlsVisible && startOffset.y > (boxHpx - bottomSeekZonePx)
-                                if (!ignoreGesture) {
-                                    seekBaseMs = latestCurrentPosMs
-                                    seekTargetMs = seekBaseMs
-                                    val act = context.findActivity()
-                                    val curB = act?.window?.attributes?.screenBrightness ?: -1f
-                                    brightnessVal = if (curB >= 0f) {
-                                        curB.coerceIn(0.05f, 1.0f)
-                                    } else {
-                                        val sysB = runCatching {
-                                            Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
-                                        }.getOrDefault(128)
-                                        (sysB / 255f).coerceIn(0.05f, 1.0f)
-                                    }
-                                    maxVol = (audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15).coerceAtLeast(1)
-                                    volumeFloat = (audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0).toFloat()
-                                }
-                            },
-                            onDrag = { change, dragAmount ->
-                                if (ignoreGesture) return@detectDragGestures
-                                change.consume()
-                                if (mode == FullscreenGestureMode.NONE) {
-                                    if (abs(dragAmount.x) + abs(dragAmount.y) < 3f) return@detectDragGestures
-                                    mode = when {
-                                        abs(dragAmount.x) > abs(dragAmount.y) -> FullscreenGestureMode.SEEK
-                                        change.position.x < boxWpx * 0.5f -> FullscreenGestureMode.BRIGHTNESS
-                                        else -> FullscreenGestureMode.VOLUME
-                                    }
-                                }
-                                when (mode) {
-                                    FullscreenGestureMode.SEEK -> {
-                                        totalDx += dragAmount.x
-                                        val dur = latestDurationMs.coerceAtLeast(1L)
-                                        val spanMs = minOf(dur.coerceAtLeast(15_000L), 90_000L)
-                                        val deltaMs = ((totalDx / boxWpx) * spanMs).toLong()
-                                        seekTargetMs = (seekBaseMs + deltaMs).coerceIn(0L, dur)
-                                        isScrubbing = true
-                                        scrubFraction = (seekTargetMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                                        val sign = if (seekTargetMs >= seekBaseMs) "+" else "-"
-                                        val diffSec = abs(seekTargetMs - seekBaseMs) / 1000L
-                                        gestureHudText = "${formatDuration(seekTargetMs)} / ${formatDuration(dur)} ($sign${diffSec}s)"
-                                    }
-                                    FullscreenGestureMode.BRIGHTNESS -> {
-                                        brightnessVal = (brightnessVal - (dragAmount.y / boxHpx)).coerceIn(0.05f, 1.0f)
-                                        context.findActivity()?.window?.let { win ->
-                                            val attrs = win.attributes
-                                            attrs.screenBrightness = brightnessVal
-                                            win.attributes = attrs
-                                        }
-                                        gestureHudText = "亮度 ${(brightnessVal * 100f).roundToInt()}%"
-                                    }
-                                    FullscreenGestureMode.VOLUME -> {
-                                        volumeFloat = (volumeFloat - (dragAmount.y / boxHpx) * maxVol).coerceIn(0f, maxVol.toFloat())
-                                        val targetInt = volumeFloat.roundToInt()
-                                        val curInt = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: targetInt
-                                        if (targetInt != curInt) {
-                                            audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, targetInt, 0)
-                                        }
-                                        gestureHudText = "音量 ${((volumeFloat / maxVol.toFloat()) * 100f).roundToInt()}%"
-                                    }
-                                    FullscreenGestureMode.NONE -> {}
-                                }
-                            },
-                            onDragEnd = {
-                                if (!ignoreGesture && mode == FullscreenGestureMode.SEEK) {
-                                    exoPlayer.seekTo(seekTargetMs)
-                                    currentPosMs = seekTargetMs
-                                    isScrubbing = false
-                                }
-                                mode = FullscreenGestureMode.NONE
-                                gestureHudText = null
-                            },
-                            onDragCancel = {
-                                if (mode == FullscreenGestureMode.SEEK) {
-                                    isScrubbing = false
-                                }
-                                mode = FullscreenGestureMode.NONE
-                                gestureHudText = null
-                            }
-                        )
-                    }
-            )
-        }
-
-        if (!firstFrameRendered && coverUrl.isNotEmpty()) {
-            AsyncImage(
-                model = coverUrl,
-                contentDescription = null,
-                contentScale = if (cropToFill) ContentScale.Crop else ContentScale.Fit,
-                modifier = Modifier.fillMaxSize()
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.28f))
-            )
-        }
-
-        if (isLoading || (mediaSource != null && isBuffering && !firstFrameRendered && playerError == null) || showMidBuffering) {
+        if (isLoading || (mediaSource != null && ui.isBuffering && !ui.firstFrameRendered && ui.playerError == null) || ui.showMidBuffering) {
             CircularProgressIndicator(
                 color = CoralRed,
                 strokeWidth = 3.dp,
@@ -875,7 +910,7 @@ fun VerticalDramaPlayer(
             )
         }
 
-        if (!isInPipMode && showSlowNetworkHint && latestOnQuickDowngrade != null && playerError == null) {
+        if (!isInPipMode && ui.showSlowNetworkHint && latest.onQuickDowngrade != null && ui.playerError == null) {
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -884,8 +919,8 @@ fun VerticalDramaPlayer(
                     .background(Color.Black.copy(alpha = 0.78f))
                     .border(0.8.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(18.dp))
                     .clickable {
-                        showSlowNetworkHint = false
-                        latestOnQuickDowngrade?.invoke()
+                        ui.showSlowNetworkHint = false
+                        latest.onQuickDowngrade?.invoke()
                     }
                     .padding(horizontal = 14.dp, vertical = 7.dp)
             ) {
@@ -898,66 +933,42 @@ fun VerticalDramaPlayer(
             }
         }
 
-        if (isFullscreen) {
-            AnimatedVisibility(
-                visible = !isInPipMode && !isScreenLocked && controlsVisibleInFullscreen && !isLoading && playerError == null && mediaSource != null,
-                enter = fadeIn(),
-                exit = fadeOut(),
-                modifier = Modifier.align(Alignment.Center)
-            ) {
-                val showPlay = isUserPaused || !isPlaying
-                Box(
-                    modifier = Modifier
-                        .size(64.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.48f))
-                        .clickable {
-                            isUserPaused = !showPlay
-                            exoPlayer.playWhenReady = showPlay
-                            if (!showPlay) latestFlushProgress()
-                            fullscreenHudPulse++
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (showPlay) Icons.Default.PlayArrow else Icons.Default.Pause,
-                        contentDescription = if (showPlay) "播放" else "暂停",
-                        tint = Color.White.copy(alpha = 0.94f),
-                        modifier = Modifier.size(38.dp)
-                    )
-                }
-            }
+        val showCenterOverlay = if (isFullscreen) {
+            !isInPipMode && !isScreenLocked && controlsVisibleInFullscreen && !isLoading && ui.playerError == null && mediaSource != null
         } else {
-            AnimatedVisibility(
-                visible = !isInPipMode && isUserPaused && !isLoading && playerError == null && mediaSource != null,
-                enter = fadeIn(),
-                exit = fadeOut(),
-                modifier = Modifier.align(Alignment.Center)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(64.dp)
-                        .background(Color.Black.copy(alpha = 0.45f), CircleShape),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = "播放",
-                        tint = Color.White.copy(alpha = 0.92f),
-                        modifier = Modifier.size(42.dp)
-                    )
-                }
-            }
+            !isInPipMode && ui.isUserPaused && !isLoading && ui.playerError == null && mediaSource != null
         }
+        val showPlay = ui.isUserPaused || !ui.isPlaying
+        PlayerCenterPlayPauseOverlay(
+            isFullscreen = isFullscreen,
+            visible = showCenterOverlay,
+            showPlayIcon = showPlay,
+            onToggleFullscreenPlay = {
+                if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                    exoPlayer.seekTo(0L)
+                    ui.currentPosMs = 0L
+                    ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
+                    ui.isUserPaused = false
+                    exoPlayer.playWhenReady = true
+                    exoPlayer.play()
+                } else {
+                    ui.isUserPaused = !showPlay
+                    exoPlayer.playWhenReady = showPlay
+                    if (!showPlay) latest.onFlushProgress()
+                }
+                ui.fullscreenHudPulse++
+            },
+            modifier = Modifier.align(Alignment.Center)
+        )
 
         // "全屏观看" button placed without colliding with top bar or bottom overlay at any resolution
-        if (!isInPipMode && isLandscapeVideo && !isFullscreen && showFullscreenHint && mediaSource != null && playerError == null) {
+        if (!isInPipMode && isLandscapeVideo && !isFullscreen && showFullscreenHint && mediaSource != null && ui.playerError == null) {
             val fitViewport = computeVideoViewportSize(
                 containerW = boxWpx,
                 containerH = boxHpx,
-                videoW = videoWidth,
-                videoH = videoHeight,
-                pixelRatio = videoPixelRatio,
+                videoW = ui.videoWidth,
+                videoH = ui.videoHeight,
+                pixelRatio = ui.videoPixelRatio,
                 cropToFill = false
             )
             val videoRenderedHDp = with(density) { fitViewport.heightPx.toDp() }
@@ -1017,7 +1028,7 @@ fun VerticalDramaPlayer(
 
         // Fullscreen anti-misoperation lock / unlock button
         val showLockBtn = !isInPipMode && isFullscreen && (
-            (isScreenLocked && lockHintVisible) || (!isScreenLocked && controlsVisibleInFullscreen)
+            (isScreenLocked && ui.lockHintVisible) || (!isScreenLocked && controlsVisibleInFullscreen)
             )
         if (showLockBtn) {
             IconButton(
@@ -1025,13 +1036,13 @@ fun VerticalDramaPlayer(
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     if (isScreenLocked) {
                         updateScreenLocked(false)
-                        lockHintVisible = false
+                        ui.lockHintVisible = false
                         updateFullscreenHudVisible(true)
-                        fullscreenHudPulse++
+                        ui.fullscreenHudPulse++
                     } else {
                         updateScreenLocked(true)
-                        lockHintVisible = true
-                        isUserPaused = false
+                        ui.lockHintVisible = true
+                        ui.isUserPaused = false
                         exoPlayer.playWhenReady = true
                     }
                 },
@@ -1053,319 +1064,378 @@ fun VerticalDramaPlayer(
             }
         }
 
-        if (!isInPipMode && !gestureHudText.isNullOrBlank()) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 16.dp, vertical = 9.dp)
-            ) {
-                Text(
-                    text = gestureHudText.orEmpty(),
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
+        if (!isInPipMode) {
+            PlayerGestureHud(
+                state = ui.gestureHudState,
+                modifier = Modifier.align(Alignment.Center)
+            )
         }
 
-        AnimatedVisibility(
-            visible = !isInPipMode && isLongPressing,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = if (isFullscreen) 24.dp else 84.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(20.dp))
-                    .padding(horizontal = 14.dp, vertical = 7.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.FastForward,
-                    contentDescription = null,
-                    tint = CoralRed,
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    text = "倍速播放中 2.0x",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        }
+        PlayerLongPressSpeedBadge(
+            visible = !isInPipMode && ui.isLongPressing,
+            isFullscreen = isFullscreen,
+            speedMultiplier = longPressSpeedTarget,
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
 
-        val displayErr = playerError ?: errorMessage
+        val displayErr = ui.playerError ?: errorMessage
         if (displayErr != null && !isLoading) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(horizontal = 32.dp)
-                    .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(16.dp))
-                    .padding(20.dp)
-            ) {
-                Text(
-                    text = displayErr,
-                    color = Color.White,
-                    fontSize = 14.sp,
-                    textAlign = TextAlign.Center
-                )
-                Button(
-                    onClick = onRetry,
-                    colors = ButtonDefaults.buttonColors(containerColor = CoralRed)
-                ) {
-                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.size(6.dp))
-                    Text("重新加载")
-                }
-            }
+            PlayerErrorCard(
+                displayErr = displayErr,
+                onRetry = onRetry,
+                modifier = Modifier.align(Alignment.Center)
+            )
         }
 
         val showEpisodeBadge = shouldShowEpisodeSwitchBadge(
             isInPipMode = isInPipMode,
             totalEpisodes = totalEpisodes,
             currentEpisodeIndex = currentEpisodeIndex,
-            hasPlayableMedia = mediaSource != null && playerError == null,
+            hasPlayableMedia = mediaSource != null && ui.playerError == null,
             topControlsVisible = topControlsVisible,
-            episodeChangePulseVisible = showEpisodeBadgePulse
+            episodeChangePulseVisible = ui.showEpisodeBadgePulse
         )
-        AnimatedVisibility(
+        PlayerEpisodeSwitchBadge(
             visible = showEpisodeBadge,
-            enter = fadeIn(tween(220)),
-            exit = fadeOut(tween(450)),
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .then(if (!isFullscreen) Modifier.statusBarsPadding() else Modifier)
-                .padding(
-                    start = if (isFullscreen) 24.dp else 14.dp,
-                    top = if (isFullscreen) 14.dp else 12.dp
-                )
-        ) {
-            val safeTotal = totalEpisodes.coerceAtLeast(1)
-            val safeEp = currentEpisodeIndex.coerceIn(1, safeTotal)
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color.Black.copy(alpha = 0.34f))
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
-            ) {
-                Text(
-                    text = "第${safeEp}/${safeTotal}集",
-                    style = TextStyle(
-                        color = Color.White.copy(alpha = 0.76f),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        fontFeatureSettings = "tnum",
-                        shadow = Shadow(
-                            color = Color.Black.copy(alpha = 0.55f),
-                            offset = Offset(0f, 1f),
-                            blurRadius = 2f
-                        )
-                    ),
-                    maxLines = 1
-                )
-            }
-        }
+            isFullscreen = isFullscreen,
+            currentEpisodeIndex = currentEpisodeIndex,
+            totalEpisodes = totalEpisodes,
+            modifier = Modifier.align(Alignment.TopStart)
+        )
 
-        if (shouldShowEpisodeSeekBar(
-                isInPipMode = isInPipMode,
-                showSeekBar = showSeekBar,
-                durationMs = durationMs,
-                controlsVisibleInFullscreen = controlsVisibleInFullscreen,
-                isScrubbing = isScrubbing
-            )
-        ) {
-            val fraction = if (isScrubbing) scrubFraction else (currentPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-            val bufferedFraction = (bufferedPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        val showFullSeekBar = shouldShowEpisodeSeekBar(
+            isInPipMode = isInPipMode,
+            showSeekBar = showSeekBar,
+            durationMs = ui.durationMs,
+            controlsVisibleInFullscreen = controlsVisibleInFullscreen,
+            isScrubbing = ui.isScrubbing
+        )
+        if (showFullSeekBar) {
+            val fraction = if (ui.isScrubbing) ui.scrubFraction else (ui.currentPosMs.toFloat() / ui.durationMs.toFloat()).coerceIn(0f, 1f)
+            val bufferedFraction = (ui.bufferedPosMs.toFloat() / ui.durationMs.toFloat()).coerceIn(0f, 1f)
             ThinVideoProgressBar(
                 fraction = fraction,
                 bufferedFraction = bufferedFraction,
                 touchEnabled = !isScreenLocked,
-                isScrubbing = isScrubbing,
-                showTimeBar = isUserPaused || isFullscreen,
-                currentMs = if (isScrubbing) (scrubFraction * durationMs).toLong() else currentPosMs,
-                durationMs = durationMs,
+                isScrubbing = ui.isScrubbing,
+                showTimeBar = ui.isUserPaused || isFullscreen,
+                currentMs = if (ui.isScrubbing) (ui.scrubFraction * ui.durationMs).toLong() else ui.currentPosMs,
+                durationMs = ui.durationMs,
                 onScrubStart = { f ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    isScrubbing = true
-                    scrubFraction = f
-                    fullscreenHudPulse++
+                    ui.isScrubbing = true
+                    ui.scrubFraction = f
+                    ui.fullscreenHudPulse++
                 },
                 onScrubChange = { f ->
-                    scrubFraction = f
+                    ui.scrubFraction = f
                 },
                 onScrubEnd = { f ->
-                    val targetMs = (f * durationMs).toLong()
+                    val targetMs = (f * ui.durationMs).toLong()
                     exoPlayer.seekTo(targetMs)
-                    currentPosMs = targetMs
-                    isScrubbing = false
-                    fullscreenHudPulse++
+                    ui.currentPosMs = targetMs
+                    ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
+                    ui.isScrubbing = false
+                    ui.fullscreenHudPulse++
                 },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .padding(horizontal = if (isFullscreen) 24.dp else 12.dp, vertical = if (isFullscreen) 10.dp else 4.dp)
             )
+        } else if (!isInPipMode && showAutoCleanProgressLine && !isFullscreen && ui.durationMs > 0L) {
+            PlayerAutoCleanProgressLine(
+                fraction = (ui.currentPosMs.toFloat() / ui.durationMs.toFloat()).coerceIn(0f, 1f),
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
         }
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.PlayerVideoSurface(
+    mediaSource: ResolvedMediaSource?,
+    exoPlayer: ExoPlayer,
+    videoWidth: Int,
+    videoHeight: Int,
+    videoPixelRatio: Float,
+    boxWpx: Float,
+    boxHpx: Float,
+    cropToFill: Boolean,
+    desiredResizeMode: Int,
+    shouldKeepScreenOn: Boolean,
+    onPlayerViewRef: (PlayerView) -> Unit
+) {
+    val density = LocalDensity.current
+    val playerViewModifier = if (videoWidth > 0 && videoHeight > 0) {
+        val vp = computeVideoViewportSize(
+            containerW = boxWpx,
+            containerH = boxHpx,
+            videoW = videoWidth,
+            videoH = videoHeight,
+            pixelRatio = videoPixelRatio,
+            cropToFill = cropToFill
+        )
+        val boxW = with(density) { vp.widthPx.toDp() }
+        val boxH = with(density) { vp.heightPx.toDp() }
+        Modifier
+            .align(Alignment.Center)
+            .requiredSize(boxW, boxH)
+    } else {
+        Modifier.fillMaxSize()
+    }
+    if (mediaSource != null) {
+        val layoutKey = Triple(videoWidth, videoHeight, cropToFill)
+        AndroidView(
+            factory = { ctx ->
+                val pv = LayoutInflater.from(ctx).inflate(R.layout.player_texture_view, null, false) as PlayerView
+                pv.apply {
+                    onPlayerViewRef(this)
+                    useController = false
+                    resizeMode = desiredResizeMode
+                    keepScreenOn = shouldKeepScreenOn
+                    tag = layoutKey
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    player = exoPlayer
+                }
+            },
+            update = { view ->
+                onPlayerViewRef(view)
+                if (view.player !== exoPlayer) view.player = exoPlayer
+                var needRelayout = view.tag != layoutKey
+                if (needRelayout) view.tag = layoutKey
+                if (view.resizeMode != desiredResizeMode) {
+                    view.resizeMode = desiredResizeMode
+                    needRelayout = true
+                }
+                if (needRelayout) view.requestLayout()
+                if (view.keepScreenOn != shouldKeepScreenOn) view.keepScreenOn = shouldKeepScreenOn
+            },
+            modifier = playerViewModifier
+        )
     }
 }
 
 @Composable
-private fun ThinVideoProgressBar(
-    fraction: Float,
-    bufferedFraction: Float,
-    touchEnabled: Boolean = true,
-    isScrubbing: Boolean,
-    showTimeBar: Boolean = false,
-    currentMs: Long,
-    durationMs: Long,
-    onScrubStart: (Float) -> Unit,
-    onScrubChange: (Float) -> Unit,
-    onScrubEnd: (Float) -> Unit,
-    modifier: Modifier = Modifier
+private fun PortraitSeekGestureLayer(
+    mediaSource: ResolvedMediaSource?,
+    boxWpx: Float,
+    boxHpx: Float,
+    latestCurrentPosMs: Long,
+    latestDurationMs: Long,
+    onScrubFractionChange: (Float) -> Unit,
+    onHudStateChange: (GestureHudState) -> Unit,
+    onCommitSeek: (Long) -> Unit,
+    onCancelSeek: () -> Unit
 ) {
-    var widthPx by remember { mutableIntStateOf(1) }
-    var dragFraction by remember { mutableFloatStateOf(fraction) }
     val density = LocalDensity.current
-    val latestOnScrubStart by rememberUpdatedState(onScrubStart)
-    val latestOnScrubChange by rememberUpdatedState(onScrubChange)
-    val latestOnScrubEnd by rememberUpdatedState(onScrubEnd)
+    val haptic = LocalHapticFeedback.current
+    val curPosState by rememberUpdatedState(latestCurrentPosMs)
+    val durState by rememberUpdatedState(latestDurationMs)
+    val portraitBottomSeekZonePx = with(density) { 44.dp.toPx() }
+    val portraitEdgeExclPx = with(density) { 28.dp.toPx() }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(mediaSource, boxWpx, boxHpx) {
+                var totalDx = 0f
+                var totalDy = 0f
+                var seekBaseMs = 0L
+                var seekTargetMs = 0L
+                var ignoreDrag = false
+                var angleLocked = false
 
-    Column(modifier = modifier) {
-        if (isScrubbing) {
-            Text(
-                text = "${formatDuration(currentMs)} / ${formatDuration(durationMs)}",
-                color = Color.White,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .background(Color.Black.copy(alpha = 0.68f), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
-            )
-            Spacer(Modifier.height(8.dp))
-        } else if (showTimeBar) {
-            Row(
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 2.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = formatDuration(currentMs),
-                    color = Color.White.copy(alpha = 0.88f),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium
-                )
-                Text(
-                    text = formatDuration(durationMs),
-                    color = Color.White.copy(alpha = 0.72f),
-                    fontSize = 11.sp
-                )
-            }
-        }
-
-        val trackHeight = if (isScrubbing) 4.dp else 2.5.dp
-        val thumbSize = if (isScrubbing) 11.dp else 6.dp
-        val thumbHalfPx = with(density) { (thumbSize / 2).toPx() }
-        val touchContainerModifier = Modifier
-            .fillMaxWidth()
-            .height(if (touchEnabled) 30.dp else 12.dp)
-            .onSizeChanged { widthPx = it.width.coerceAtLeast(1) }
-            .let { base ->
-                if (!touchEnabled) {
-                    base
-                } else {
-                    base
-                        .pointerInput(Unit) {
-                            detectTapGestures { offset ->
-                                val f = (offset.x / widthPx.toFloat()).coerceIn(0f, 1f)
-                                latestOnScrubEnd(f)
+                detectHorizontalDragGestures(
+                    onDragStart = { startOffset ->
+                        ignoreDrag = startOffset.y > (boxHpx - portraitBottomSeekZonePx) ||
+                            startOffset.x < portraitEdgeExclPx ||
+                            startOffset.x > (boxWpx - portraitEdgeExclPx)
+                        totalDx = 0f
+                        totalDy = 0f
+                        angleLocked = false
+                        if (!ignoreDrag) {
+                            seekBaseMs = curPosState
+                            seekTargetMs = seekBaseMs
+                        }
+                    },
+                    onHorizontalDrag = { change, dragAmount ->
+                        if (ignoreDrag) return@detectHorizontalDragGestures
+                        val dy = change.positionChange().y
+                        totalDx += dragAmount
+                        totalDy += dy
+                        if (!angleLocked) {
+                            if (abs(totalDx) + abs(totalDy) < 10f) return@detectHorizontalDragGestures
+                            if (abs(totalDx) <= abs(totalDy) * 1.4f) {
+                                ignoreDrag = true
+                                return@detectHorizontalDragGestures
                             }
+                            angleLocked = true
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
-                        .pointerInput(Unit) {
-                            detectHorizontalDragGestures(
-                                onDragStart = { offset ->
-                                    dragFraction = (offset.x / widthPx.toFloat()).coerceIn(0f, 1f)
-                                    latestOnScrubStart(dragFraction)
-                                },
-                                onHorizontalDrag = { change, _ ->
-                                    change.consume()
-                                    dragFraction = (change.position.x / widthPx.toFloat()).coerceIn(0f, 1f)
-                                    latestOnScrubChange(dragFraction)
-                                },
-                                onDragEnd = { latestOnScrubEnd(dragFraction) },
-                                onDragCancel = { latestOnScrubEnd(dragFraction) }
+                        change.consume()
+                        val dur = durState.coerceAtLeast(1L)
+                        val spanMs = minOf(dur.coerceAtLeast(15_000L), 90_000L)
+                        val deltaMs = ((totalDx / boxWpx) * spanMs).toLong()
+                        seekTargetMs = (seekBaseMs + deltaMs).coerceIn(0L, dur)
+                        onScrubFractionChange((seekTargetMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f))
+                        val sign = if (seekTargetMs >= seekBaseMs) "+" else "-"
+                        val diffSec = abs(seekTargetMs - seekBaseMs) / 1000L
+                        onHudStateChange(
+                            GestureHudState(
+                                kind = GestureHudKind.SEEK,
+                                text = "${formatDuration(seekTargetMs)} / ${formatDuration(dur)} ($sign${diffSec}s)"
                             )
-                        }
-                }
-            }
-
-        val playedColor = if (isScrubbing) {
-            Color(0xFFF0F2F6).copy(alpha = 0.90f)
-        } else {
-            Color(0xFFE0E4EC).copy(alpha = 0.74f)
-        }
-
-        Box(
-            contentAlignment = Alignment.BottomStart,
-            modifier = touchContainerModifier
-        ) {
-            Box(
-                contentAlignment = Alignment.CenterStart,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(12.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(trackHeight)
-                        .clip(RoundedCornerShape(trackHeight))
-                        .background(Color(0xFF0A0A0D).copy(alpha = 0.44f))
-                        .border(0.5.dp, Color.Black.copy(alpha = 0.20f), RoundedCornerShape(trackHeight))
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color.White.copy(alpha = 0.18f))
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(bufferedFraction.coerceIn(0f, 1f))
-                            .height(trackHeight)
-                            .background(Color.White.copy(alpha = 0.30f))
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(fraction.coerceIn(0f, 1f))
-                            .height(trackHeight)
-                            .background(playedColor)
-                    )
-                }
-                val thumbOffsetX = ((widthPx * fraction.coerceIn(0f, 1f)) - thumbHalfPx)
-                    .coerceIn(0f, (widthPx - thumbHalfPx * 2).coerceAtLeast(0f))
-                Box(
-                    modifier = Modifier
-                        .offset { IntOffset(thumbOffsetX.roundToInt(), 0) }
-                        .size(thumbSize)
-                        .clip(CircleShape)
-                        .background(if (isScrubbing) Color.White.copy(alpha = 0.96f) else Color(0xFFE8EBF2).copy(alpha = 0.85f))
+                        )
+                    },
+                    onDragEnd = {
+                        if (!ignoreDrag && angleLocked) onCommitSeek(seekTargetMs) else onCancelSeek()
+                        onHudStateChange(GestureHudState())
+                    },
+                    onDragCancel = {
+                        onCancelSeek()
+                        onHudStateChange(GestureHudState())
+                    }
                 )
             }
-        }
-    }
+    )
 }
 
-fun formatDuration(ms: Long): String {
-    val totalSec = (ms / 1000L).coerceAtLeast(0L)
-    val min = totalSec / 60L
-    val sec = totalSec % 60L
-    return "%02d:%02d".format(min, sec)
+@Composable
+private fun FullscreenGestureLayer(
+    mediaSource: ResolvedMediaSource?,
+    boxWpx: Float,
+    boxHpx: Float,
+    audioManager: AudioManager?,
+    latestControlsVisible: Boolean,
+    latestCurrentPosMs: Long,
+    latestDurationMs: Long,
+    onScrubFractionChange: (Float) -> Unit,
+    onHudStateChange: (GestureHudState) -> Unit,
+    onCommitSeek: (Long) -> Unit,
+    onCancelSeek: () -> Unit
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val controlsState by rememberUpdatedState(latestControlsVisible)
+    val curPosState by rememberUpdatedState(latestCurrentPosMs)
+    val durState by rememberUpdatedState(latestDurationMs)
+    val bottomSeekZonePx = with(density) { 56.dp.toPx() }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(mediaSource, boxWpx, boxHpx) {
+                var mode = FullscreenGestureMode.NONE
+                var totalDx = 0f
+                var seekBaseMs = 0L
+                var seekTargetMs = 0L
+                var brightnessVal = 0.5f
+                var volumeFloat = 0f
+                var maxVol = 15
+                var ignoreGesture = false
+
+                detectDragGestures(
+                    onDragStart = { startOffset ->
+                        mode = FullscreenGestureMode.NONE
+                        totalDx = 0f
+                        ignoreGesture = controlsState && startOffset.y > (boxHpx - bottomSeekZonePx)
+                        if (!ignoreGesture) {
+                            seekBaseMs = curPosState
+                            seekTargetMs = seekBaseMs
+                            val act = context.findActivity()
+                            val curB = act?.window?.attributes?.screenBrightness ?: -1f
+                            brightnessVal = if (curB >= 0f) {
+                                curB.coerceIn(0.05f, 1.0f)
+                            } else {
+                                val sysB = runCatching {
+                                    Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+                                }.getOrDefault(128)
+                                (sysB / 255f).coerceIn(0.05f, 1.0f)
+                            }
+                            maxVol = (audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15).coerceAtLeast(1)
+                            volumeFloat = (audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0).toFloat()
+                        }
+                    },
+                    onDrag = { change, dragAmount ->
+                        if (ignoreGesture) return@detectDragGestures
+                        change.consume()
+                        if (mode == FullscreenGestureMode.NONE) {
+                            if (abs(dragAmount.x) + abs(dragAmount.y) < 3f) return@detectDragGestures
+                            mode = when {
+                                abs(dragAmount.x) > abs(dragAmount.y) -> FullscreenGestureMode.SEEK
+                                change.position.x < boxWpx * 0.5f -> FullscreenGestureMode.BRIGHTNESS
+                                else -> FullscreenGestureMode.VOLUME
+                            }
+                        }
+                        when (mode) {
+                            FullscreenGestureMode.SEEK -> {
+                                totalDx += dragAmount.x
+                                val dur = durState.coerceAtLeast(1L)
+                                val spanMs = minOf(dur.coerceAtLeast(15_000L), 90_000L)
+                                val deltaMs = ((totalDx / boxWpx) * spanMs).toLong()
+                                seekTargetMs = (seekBaseMs + deltaMs).coerceIn(0L, dur)
+                                onScrubFractionChange((seekTargetMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f))
+                                val sign = if (seekTargetMs >= seekBaseMs) "+" else "-"
+                                val diffSec = abs(seekTargetMs - seekBaseMs) / 1000L
+                                onHudStateChange(
+                                    GestureHudState(
+                                        kind = GestureHudKind.SEEK,
+                                        text = "${formatDuration(seekTargetMs)} / ${formatDuration(dur)} ($sign${diffSec}s)"
+                                    )
+                                )
+                            }
+                            FullscreenGestureMode.BRIGHTNESS -> {
+                                brightnessVal = (brightnessVal - (dragAmount.y / boxHpx)).coerceIn(0.05f, 1.0f)
+                                context.findActivity()?.window?.let { win ->
+                                    val attrs = win.attributes
+                                    attrs.screenBrightness = brightnessVal
+                                    win.attributes = attrs
+                                }
+                                onHudStateChange(
+                                    GestureHudState(
+                                        kind = GestureHudKind.BRIGHTNESS,
+                                        text = "${(brightnessVal * 100f).roundToInt()}%",
+                                        progress = brightnessVal
+                                    )
+                                )
+                            }
+                            FullscreenGestureMode.VOLUME -> {
+                                volumeFloat = (volumeFloat - (dragAmount.y / boxHpx) * maxVol).coerceIn(0f, maxVol.toFloat())
+                                val targetInt = volumeFloat.roundToInt()
+                                val curInt = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: targetInt
+                                if (targetInt != curInt) {
+                                    audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, targetInt, 0)
+                                }
+                                val pct = (volumeFloat / maxVol.toFloat()).coerceIn(0f, 1f)
+                                onHudStateChange(
+                                    GestureHudState(
+                                        kind = GestureHudKind.VOLUME,
+                                        text = "${(pct * 100f).roundToInt()}%",
+                                        progress = pct
+                                    )
+                                )
+                            }
+                            FullscreenGestureMode.NONE -> {}
+                        }
+                    },
+                    onDragEnd = {
+                        if (!ignoreGesture && mode == FullscreenGestureMode.SEEK) {
+                            onCommitSeek(seekTargetMs)
+                        } else if (mode == FullscreenGestureMode.SEEK) {
+                            onCancelSeek()
+                        }
+                        mode = FullscreenGestureMode.NONE
+                        onHudStateChange(GestureHudState())
+                    },
+                    onDragCancel = {
+                        if (mode == FullscreenGestureMode.SEEK) onCancelSeek()
+                        mode = FullscreenGestureMode.NONE
+                        onHudStateChange(GestureHudState())
+                    }
+                )
+            }
+    )
 }

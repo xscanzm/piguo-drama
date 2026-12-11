@@ -7,7 +7,7 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 
 class FeedWarmCacheStore(
-    private val file: File?,
+    private var file: File?,
     private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
     private val persistOnWrite: Boolean = true
 ) {
@@ -18,24 +18,37 @@ class FeedWarmCacheStore(
     private var dirty = false
 
     init {
-        val sourceFile = file
-        if (sourceFile != null && sourceFile.exists()) {
-            runCatching {
-                val list = json.decodeFromString<List<WarmFeedEntry>>(
-                    sourceFile.readText(StandardCharsets.UTF_8)
-                )
-                val limit = maxEntries.coerceAtLeast(1)
-                for (item in list) {
-                    val cleanId = item.summary.seriesId.trim()
-                    if (cleanId.isNotEmpty() && item.vid.isNotBlank()) {
-                        entries[cleanId] = item.copy(
-                            summary = item.summary.copy(seriesId = cleanId),
-                            vid = item.vid.trim()
-                        )
-                        if (entries.size >= limit) break
-                    }
+        synchronized(lock) {
+            loadFromCurrentFileLocked()
+        }
+    }
+
+    private fun loadFromCurrentFileLocked() {
+        val sourceFile = file ?: return
+        val raw = SafeAtomicFile(sourceFile).readTextOrNull() ?: return
+        runCatching {
+            val list = json.decodeFromString<List<WarmFeedEntry>>(raw)
+            val limit = maxEntries.coerceAtLeast(1)
+            for (item in list) {
+                val cleanId = item.summary.seriesId.trim()
+                if (cleanId.isNotEmpty() && item.vid.isNotBlank()) {
+                    entries[cleanId] = item.copy(
+                        summary = item.summary.copy(seriesId = cleanId),
+                        vid = item.vid.trim()
+                    )
+                    if (entries.size >= limit) break
                 }
             }
+        }
+    }
+
+    fun switchFile(nextFile: File?) {
+        flush()
+        synchronized(lock) {
+            file = nextFile
+            entries.clear()
+            dirty = false
+            loadFromCurrentFileLocked()
         }
     }
 
@@ -181,13 +194,7 @@ class FeedWarmCacheStore(
 
     private fun persistSnapshotToFile(target: File, snapshot: List<WarmFeedEntry>) {
         runCatching {
-            target.parentFile?.let { ensureWritableDir(it) }
-            val tmp = File(target.parentFile, "${target.name}.tmp")
-            tmp.writeText(json.encodeToString(snapshot), StandardCharsets.UTF_8)
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
+            SafeAtomicFile(target).writeText(json.encodeToString(snapshot))
         }
     }
 

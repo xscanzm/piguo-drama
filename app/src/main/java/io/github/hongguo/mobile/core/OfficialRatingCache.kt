@@ -28,11 +28,10 @@ class OfficialRatingCache(private val file: File?) {
 
     init {
         val sourceFile = file
-        if (sourceFile != null && sourceFile.exists()) {
+        if (sourceFile != null) {
             runCatching {
-                val list = json.decodeFromString<List<OfficialRatingEntry>>(
-                    sourceFile.readText(StandardCharsets.UTF_8)
-                )
+                val raw = SafeAtomicFile(sourceFile).readTextOrNull() ?: return@runCatching
+                val list = json.decodeFromString<List<OfficialRatingEntry>>(raw)
                 for (item in list) {
                     if (item.seriesId.isNotBlank()) {
                         entries[item.seriesId] = item
@@ -85,13 +84,7 @@ class OfficialRatingCache(private val file: File?) {
         }
 
         runCatching {
-            target.parentFile?.mkdirs()
-            val tmp = File(target.parentFile, "${target.name}.tmp")
-            tmp.writeText(json.encodeToString(snapshot), StandardCharsets.UTF_8)
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
+            SafeAtomicFile(target).writeText(json.encodeToString(snapshot))
         }
     }
 

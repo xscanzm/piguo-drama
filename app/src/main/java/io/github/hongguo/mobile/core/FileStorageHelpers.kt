@@ -18,7 +18,7 @@ internal fun ensureWritableDir(dir: File): File {
     return dir
 }
 
-internal fun File.openOutputStreamEnsuringParent(): FileOutputStream {
+internal fun File.openOutputStreamEnsuringParent(append: Boolean = false): FileOutputStream {
     parentFile?.let { ensureWritableDir(it) }
-    return FileOutputStream(this)
+    return FileOutputStream(this, append)
 }

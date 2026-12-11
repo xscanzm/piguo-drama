@@ -30,6 +30,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.RandomAccessFile
+import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -81,6 +82,30 @@ class AppUpdateManager(
     @Volatile
     private var pendingInstall: Pair<AppUpdateInfo, File>? = null
 
+    init {
+        scope.launch {
+            cleanStaleApkCache()
+        }
+    }
+
+    private fun cleanStaleApkCache() {
+        runCatching {
+            val tagExtract = Regex("piguo-drama-v?([0-9.]+)\\.apk$", RegexOption.IGNORE_CASE)
+            updatesDir.listFiles()?.forEach { f ->
+                if (!f.isFile) return@forEach
+                val m = tagExtract.find(f.name)
+                if (m != null) {
+                    val fileVer = m.groupValues[1]
+                    if (!AppUpdateChecker.isNewerVersion(fileVer, currentVersion)) {
+                        f.delete()
+                    }
+                } else if (f.name.endsWith(".tmp")) {
+                    f.delete()
+                }
+            }
+        }
+    }
+
     private fun apkFileForTag(tagName: String): File {
         val safeTag = tagName.replace(Regex("[^A-Za-z0-9._-]"), "_")
         return File(updatesDir, "piguo-drama-$safeTag.apk")
@@ -109,8 +134,13 @@ class AppUpdateManager(
         if (packageInfo == null) return emptySet()
         val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val info = packageInfo.signingInfo
-            if (info != null) {
+            val modern = if (info != null) {
                 if (info.hasMultipleSigners()) info.apkContentsSigners else info.signingCertificateHistory
+            } else {
+                null
+            }
+            if (!modern.isNullOrEmpty()) {
+                modern
             } else {
                 @Suppress("DEPRECATION")
                 packageInfo.signatures
@@ -151,8 +181,14 @@ class AppUpdateManager(
             @Suppress("DEPRECATION")
             PackageManager.GET_SIGNATURES
         }
-        val archiveInfo = runCatching { pm.getPackageArchiveInfo(file.absolutePath, flags) }.getOrNull()
-            ?: return false
+        var archiveInfo = runCatching { pm.getPackageArchiveInfo(file.absolutePath, flags) }.getOrNull()
+        if (archiveInfo != null && extractSigningDigests(archiveInfo).isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            archiveInfo = runCatching {
+                pm.getPackageArchiveInfo(file.absolutePath, PackageManager.GET_SIGNATURES)
+            }.getOrNull() ?: archiveInfo
+        }
+        if (archiveInfo == null) return false
         if (archiveInfo.packageName != appContext.packageName) return false
 
         val expectedDigests = installedSigningDigests()
@@ -243,10 +279,11 @@ class AppUpdateManager(
 
     fun startDownloadAndInstall(info: AppUpdateInfo, activityContext: Context) {
         if (_status.value is UpdateStatus.Downloading && downloadJob?.isActive == true) return
+        val activityRef = WeakReference(activityContext.findActivity())
         val target = apkFileForTag(info.tagName)
         if (isValidDownloadedApk(target, info.assetSizeBytes)) {
             _status.value = UpdateStatus.ReadyToInstall(info, target)
-            triggerInstall(activityContext, target, info)
+            triggerInstall(activityRef.get() ?: appContext, target, info)
             return
         }
 
@@ -266,12 +303,19 @@ class AppUpdateManager(
                 for ((channelLabel, url) in candidates) {
                     ensureWritableDir(updatesDir)
                     val tmpFile = File(updatesDir, "${target.nameWithoutExtension}.part.apk")
-                    if (tmpFile.exists()) tmpFile.delete()
+                    val existingLen = if (tmpFile.exists() && tmpFile.length() > 0L &&
+                        (info.assetSizeBytes <= 0L || tmpFile.length() < info.assetSizeBytes)
+                    ) {
+                        tmpFile.length()
+                    } else {
+                        if (tmpFile.exists()) tmpFile.delete()
+                        0L
+                    }
                     _status.value = UpdateStatus.Downloading(
                         info = info,
-                        downloadedBytes = 0L,
+                        downloadedBytes = existingLen,
                         totalBytes = info.assetSizeBytes,
-                        channelLabel = "正在连接 $channelLabel...",
+                        channelLabel = if (existingLen > 0L) "断点续传 $channelLabel..." else "正在连接 $channelLabel...",
                         speedBytesPerSec = 0L,
                         connecting = true
                     )
@@ -284,14 +328,19 @@ class AppUpdateManager(
                             .readTimeout(15, TimeUnit.SECONDS)
                             .callTimeout(120, TimeUnit.SECONDS)
                             .build()
-                        val req = Request.Builder()
+                        val reqBuilder = Request.Builder()
                             .url(url)
                             .header("User-Agent", "PiguoDrama-Android")
-                            .get()
-                            .build()
-                        val call = dlClient.newCall(req)
+                        if (existingLen > 0L) {
+                            reqBuilder.header("Range", "bytes=$existingLen-")
+                        }
+                        val call = dlClient.newCall(reqBuilder.get().build())
                         activeCall = call
                         call.execute().use { resp ->
+                            if (existingLen > 0L && resp.code == 416) {
+                                tmpFile.delete()
+                                error("断点范围失效，已重置")
+                            }
                             if (!resp.isSuccessful) {
                                 error("HTTP ${resp.code}")
                             }
@@ -300,13 +349,19 @@ class AppUpdateManager(
                                 error("节点返回网页而非 APK")
                             }
                             val body = resp.body ?: error("安装包响应为空")
-                            val headerLen = body.contentLength().takeIf { it > 0L } ?: info.assetSizeBytes
-                            var downloaded = 0L
+                            val appending = existingLen > 0L && resp.code == 206
+                            if (existingLen > 0L && !appending && tmpFile.exists()) {
+                                tmpFile.delete()
+                            }
+                            val startOffset = if (appending) existingLen else 0L
+                            val contentLen = body.contentLength()
+                            val headerLen = if (contentLen > 0L) startOffset + contentLen else info.assetSizeBytes
+                            var downloaded = startOffset
                             var lastReportMs = System.currentTimeMillis()
-                            var lastReportedBytes = 0L
+                            var lastReportedBytes = startOffset
                             var currentSpeed = 0L
                             body.byteStream().use { input ->
-                                tmpFile.openOutputStreamEnsuringParent().use { output ->
+                                tmpFile.openOutputStreamEnsuringParent(append = appending).use { output ->
                                     val buf = ByteArray(16 * 1024)
                                     while (true) {
                                         val n = input.read(buf)
@@ -341,6 +396,7 @@ class AppUpdateManager(
                             )
                         }
                         if (!isValidDownloadedApk(tmpFile, info.assetSizeBytes)) {
+                            if (tmpFile.exists()) tmpFile.delete()
                             error("安装包签名或完整性校验失败")
                         }
                         updatesDir.listFiles()?.forEach { f ->
@@ -360,11 +416,11 @@ class AppUpdateManager(
                     if (channelResult.isSuccess) {
                         _status.value = UpdateStatus.ReadyToInstall(info, target)
                         withContext(Dispatchers.Main) {
-                            triggerInstall(activityContext, target, info)
+                            triggerInstall(activityRef.get() ?: appContext, target, info)
                         }
                         return@launch
                     } else {
-                        if (tmpFile.exists()) tmpFile.delete()
+                        if (tmpFile.exists() && tmpFile.length() < 4096L) tmpFile.delete()
                         val err = channelResult.exceptionOrNull()
                         if (err is CancellationException) throw err
                         lastErr = "$channelLabel：${err?.message ?: "连接失败"}"

@@ -49,6 +49,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -125,6 +126,7 @@ fun DramaSeriesPlayerScreen(
     initialEpisodeIndex: Int,
     initialPositionMs: Long,
     autoResumed: Boolean = false,
+    autoRestarted: Boolean = false,
     onBack: () -> Unit,
     onSwitchSeries: (seriesId: String) -> Unit = {},
     onSearchAll: (keyword: String) -> Unit = {}
@@ -219,9 +221,13 @@ fun DramaSeriesPlayerScreen(
     var replayTrigger by remember(loadedDetail.seriesId) { mutableIntStateOf(0) }
     var showSeriesEndedCard by remember(loadedDetail.seriesId) { mutableStateOf(false) }
     var showAutoResumeBanner by remember(loadedDetail.seriesId, autoResumed) { mutableStateOf(autoResumed) }
+    var showAutoRestartBanner by remember(loadedDetail.seriesId, autoRestarted) { mutableStateOf(autoRestarted) }
     val busOwnerId = remember(loadedDetail.seriesId) { "series_${loadedDetail.seriesId}_${System.nanoTime()}" }
     var isCurEpPlaying by remember(loadedDetail.seriesId) { mutableStateOf(false) }
     var isCurEpUserPaused by remember(loadedDetail.seriesId) { mutableStateOf(false) }
+    var curPositionMs by remember(loadedDetail.seriesId) { mutableLongStateOf(0L) }
+    var curDurationMs by remember(loadedDetail.seriesId) { mutableLongStateOf(0L) }
+    var bgActiveEpisodeIdx by remember(loadedDetail.seriesId) { mutableStateOf<Int?>(null) }
     var autoCleanHidden by remember(loadedDetail.seriesId) { mutableStateOf(false) }
     var isInitialAutoCleanPending by remember(loadedDetail.seriesId) { mutableStateOf(true) }
     var remoteCmdSeq by remember(loadedDetail.seriesId) { mutableIntStateOf(0) }
@@ -230,15 +236,32 @@ fun DramaSeriesPlayerScreen(
     var showSleepEndedHint by remember { mutableStateOf(false) }
     val feedPrefs by container.localStore.feedPreferences.collectAsState()
 
+    fun flushCurrentCloudProgress(force: Boolean) {
+        val epIdx = (bgActiveEpisodeIdx ?: (pagerState.currentPage + 1)).coerceIn(1, loadedDetail.episodes.size)
+        val ep = loadedDetail.episodes.getOrNull(epIdx - 1) ?: return
+        val pos = livePositions[ep.index] ?: curPositionMs
+        if (pos >= 3000L) {
+            container.accountManager.reportWatchProgressAsync(
+                seriesId = loadedDetail.seriesId,
+                vid = ep.vid,
+                episodeIndex = ep.index,
+                positionMs = pos,
+                force = force
+            )
+        }
+    }
+
     fun exitExplicitly() {
+        flushCurrentCloudProgress(force = true)
         container.localStore.clearResumePlayback()
         onBack()
     }
 
-    LaunchedEffect(showAutoResumeBanner) {
-        if (showAutoResumeBanner) {
+    LaunchedEffect(showAutoResumeBanner, showAutoRestartBanner) {
+        if (showAutoResumeBanner || showAutoRestartBanner) {
             delay(3_500L)
             showAutoResumeBanner = false
+            showAutoRestartBanner = false
         }
     }
 
@@ -295,12 +318,16 @@ fun DramaSeriesPlayerScreen(
     var relatedReloadTick by remember(loadedDetail.seriesId) { mutableIntStateOf(0) }
 
     fun openDetailSheet() {
-        relatedReloadTick++
+        if (relatedBundle == null && !relatedLoading) {
+            relatedReloadTick++
+        }
         showDetailSheet = true
     }
 
     fun openEpisodeSheet() {
-        relatedReloadTick++
+        if (relatedBundle == null && !relatedLoading) {
+            relatedReloadTick++
+        }
         showEpisodeSheet = true
     }
 
@@ -340,6 +367,7 @@ fun DramaSeriesPlayerScreen(
     DisposableEffect(busOwnerId) {
         container.mediaCache.setSeriesPlayerActive(true)
         onDispose {
+            flushCurrentCloudProgress(force = true)
             container.mediaCache.setSeriesPlayerActive(false)
             container.playbackControlBus.clearIfOwner(busOwnerId)
             container.localStore.flushWatchHistory()
@@ -347,11 +375,26 @@ fun DramaSeriesPlayerScreen(
         }
     }
 
+    val activeMetaPage = ((bgActiveEpisodeIdx?.minus(1)) ?: pagerState.currentPage)
+        .coerceIn(0, (loadedDetail.episodes.size - 1).coerceAtLeast(0))
+
+    LaunchedEffect(pagerState.currentPage) {
+        if (bgActiveEpisodeIdx != null && bgActiveEpisodeIdx == pagerState.currentPage + 1) {
+            bgActiveEpisodeIdx = null
+        }
+        curPositionMs = livePositions[pagerState.currentPage + 1] ?: 0L
+        curDurationMs = 0L
+    }
+
     LaunchedEffect(
         loadedDetail.seriesId,
         loadedDetail.title,
-        pagerState.currentPage,
+        loadedDetail.cover,
+        activeMetaPage,
         loadedDetail.episodes.size,
+        curPositionMs,
+        curDurationMs,
+        settings.playbackSpeed,
         isCurEpPlaying,
         curVideoW,
         curVideoH
@@ -361,10 +404,15 @@ fun DramaSeriesPlayerScreen(
                 ownerId = busOwnerId,
                 seriesId = loadedDetail.seriesId,
                 title = loadedDetail.title,
-                episodeIndex = pagerState.currentPage + 1,
+                coverUrl = loadedDetail.cover,
+                episodeIndex = activeMetaPage + 1,
                 totalEpisodes = loadedDetail.episodes.size,
+                positionMs = curPositionMs,
+                durationMs = curDurationMs,
+                playbackSpeed = settings.playbackSpeed,
                 isPlaying = isCurEpPlaying,
-                canSkipNext = pagerState.currentPage + 1 < loadedDetail.episodes.size,
+                canSkipPrev = activeMetaPage > 0,
+                canSkipNext = activeMetaPage + 1 < loadedDetail.episodes.size,
                 videoWidth = curVideoW,
                 videoHeight = curVideoH,
                 active = true
@@ -372,18 +420,51 @@ fun DramaSeriesPlayerScreen(
         )
     }
 
+    fun navigateToEpisodePage(targetPage: Int) {
+        val safeTarget = targetPage.coerceIn(0, (loadedDetail.episodes.size - 1).coerceAtLeast(0))
+        val targetEp = loadedDetail.episodes.getOrNull(safeTarget)
+        val foregroundActive = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        if (!foregroundActive && targetEp != null) {
+            bgActiveEpisodeIdx = targetEp.index
+            scope.launch {
+                if (episodeStates[targetEp.vid]?.media == null) {
+                    runCatching {
+                        val resolved = container.mediaCache.resolvePlayableSource(
+                            vid = targetEp.vid,
+                            quality = effectiveQuality,
+                            seriesId = loadedDetail.seriesId
+                        )
+                        episodeStates[targetEp.vid] = EpisodeLoadState(media = resolved, loading = false)
+                    }
+                }
+                pagerState.scrollToPage(safeTarget)
+            }
+        } else {
+            bgActiveEpisodeIdx = null
+            scope.launch {
+                if (foregroundActive) {
+                    pagerState.animateScrollToPage(safeTarget)
+                } else {
+                    pagerState.scrollToPage(safeTarget)
+                }
+            }
+        }
+    }
+
     LaunchedEffect(busOwnerId) {
         container.playbackControlBus.commands.collect { cmd ->
             if (container.playbackControlBus.meta.value.ownerId != busOwnerId) return@collect
             when (cmd) {
                 PlaybackRemoteCommand.NEXT_EPISODE -> {
-                    val nextPage = pagerState.currentPage + 1
-                    if (nextPage < loadedDetail.episodes.size) {
-                        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                            pagerState.animateScrollToPage(nextPage)
-                        } else {
-                            pagerState.scrollToPage(nextPage)
-                        }
+                    val cur = (bgActiveEpisodeIdx?.minus(1) ?: pagerState.currentPage)
+                    if (cur + 1 < loadedDetail.episodes.size) {
+                        navigateToEpisodePage(cur + 1)
+                    }
+                }
+                PlaybackRemoteCommand.PREVIOUS_EPISODE -> {
+                    val cur = (bgActiveEpisodeIdx?.minus(1) ?: pagerState.currentPage)
+                    if (cur - 1 >= 0) {
+                        navigateToEpisodePage(cur - 1)
                     }
                 }
                 else -> {
@@ -491,7 +572,15 @@ fun DramaSeriesPlayerScreen(
                     vids = nextVids,
                     quality = effectiveQuality,
                     seriesId = loadedDetail.seriesId,
-                    wifiOnly = settings.wifiOnlyPreload
+                    wifiOnly = settings.wifiOnlyPreload,
+                    onEpisodeReady = { readyVid, readyMedia ->
+                        scope.launch {
+                            val existing = episodeStates[readyVid]
+                            if (existing?.media == null) {
+                                episodeStates[readyVid] = EpisodeLoadState(media = readyMedia, loading = false)
+                            }
+                        }
+                    }
                 )
             }
         }
@@ -568,13 +657,7 @@ fun DramaSeriesPlayerScreen(
                         if (container.sleepTimer.consumeEpisodeEndTrigger()) return@VerticalDramaPlayer
                         val isBackgroundOrPip = inPip || !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                         if (settings.autoPlayNext && page + 1 < loadedDetail.episodes.size) {
-                            scope.launch {
-                                if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                                    pagerState.animateScrollToPage(page + 1)
-                                } else {
-                                    pagerState.scrollToPage(page + 1)
-                                }
-                            }
+                            navigateToEpisodePage(page + 1)
                         } else if (page + 1 >= loadedDetail.episodes.size && isActive) {
                             container.localStore.clearResumePlayback()
                             container.feedSessionStore.markTailSoftRefreshForAll()
@@ -598,6 +681,8 @@ fun DramaSeriesPlayerScreen(
                         }
                         livePositions[ep.index] = pos
                         if (isActive) {
+                            curPositionMs = pos
+                            if (dur > 0L) curDurationMs = dur
                             if (ep.index < 2 || isSeriesCompleted(ep.index, loadedDetail.episodes.size, pos, dur)) {
                                 container.localStore.clearResumePlayback()
                             } else {
@@ -671,6 +756,15 @@ fun DramaSeriesPlayerScreen(
                         qualityResumePos = pagerState.currentPage to savedPos
                         container.localStore.updateSettings { it.copy(quality = QualityPreference.P480.key) }
                         episodeStates.clear()
+                    },
+                    sleepVolumeMultiplier = sleepState.volumeMultiplier,
+                    skipEndingSec = settings.skipEndingSec,
+                    showAutoCleanProgressLine = settings.showAutoCleanProgressLine,
+                    playerHandoff = container.playerHandoff,
+                    handoffSeriesId = loadedDetail.seriesId,
+                    onRevealHudTransient = {
+                        isInitialAutoCleanPending = false
+                        autoCleanHidden = false
                     },
                     showSeekBar = !effectiveCleanMode,
                     showFullscreenHint = !effectiveCleanMode,
@@ -812,6 +906,7 @@ fun DramaSeriesPlayerScreen(
                     videoWidth = curVideoW,
                     videoHeight = curVideoH,
                     isPlaying = isCurEpPlaying,
+                    canSkipPrev = pagerState.currentPage > 0,
                     canSkipNext = pagerState.currentPage + 1 < loadedDetail.episodes.size
                 )
             },
@@ -828,7 +923,7 @@ fun DramaSeriesPlayerScreen(
         )
 
         AnimatedVisibility(
-            visible = (showAutoResumeBanner || showSleepEndedHint) && !inPip,
+            visible = (showAutoResumeBanner || showAutoRestartBanner || showSleepEndedHint) && !inPip,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -863,6 +958,15 @@ fun DramaSeriesPlayerScreen(
                             showAutoResumeBanner = false
                             exitExplicitly()
                         }
+                    )
+                } else if (showAutoRestartBanner) {
+                    Text(
+                        text = "《${loadedDetail.title}》上次已播完，已为您重头播放",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                 } else if (showSleepEndedHint) {
                     Text(
@@ -960,6 +1064,13 @@ fun DramaSeriesPlayerScreen(
 
     if (showEpisodeSheet) {
         val watchedEp = container.localStore.getLastWatchEntry(loadedDetail.seriesId)?.lastEpisodeIndex ?: 0
+        val offlineBatchMap by container.mediaCache.offlineBatchStatus.collectAsState()
+        val batchStatus = offlineBatchMap[loadedDetail.seriesId]
+        val cachedVids = remember(loadedDetail.seriesId, effectiveQuality.key, batchStatus?.completed) {
+            loadedDetail.episodes
+                .filter { ep -> container.mediaCache.hasLocalFile(ep.vid, effectiveQuality.key) }
+                .mapTo(HashSet()) { it.vid }
+        }
         EpisodePickerSheet(
             detail = loadedDetail,
             currentEpisodeIndex = pagerState.currentPage + 1,
@@ -969,6 +1080,23 @@ fun DramaSeriesPlayerScreen(
                 showEpisodeSheet = false
                 container.localStore.clearResumePlayback()
                 onSwitchSeries(targetId)
+            },
+            cachedEpisodeVids = cachedVids,
+            offlineBatchStatus = batchStatus,
+            onCacheNextEpisodes = { count ->
+                val startIdx = pagerState.currentPage
+                val eps = loadedDetail.episodes.drop(startIdx).take(count)
+                if (eps.isNotEmpty()) {
+                    container.mediaCache.enqueueOfflineBatch(
+                        seriesId = loadedDetail.seriesId,
+                        episodes = eps,
+                        quality = effectiveQuality,
+                        localStore = container.localStore
+                    )
+                }
+            },
+            onCancelOfflineBatch = {
+                container.mediaCache.cancelOfflineBatch(loadedDetail.seriesId)
             },
             onSelectEpisode = { chosen ->
                 val target = (chosen - 1).coerceIn(0, (loadedDetail.episodes.size - 1).coerceAtLeast(0))
@@ -988,6 +1116,10 @@ fun DramaSeriesPlayerScreen(
             episodeDiggs = loadedDetail.episodes.map { it.diggCount },
             tags = loadedDetail.categoryNames,
             episodeComments = loadedDetail.episodes.map { it.commentCount },
+            onJumpToEpisode = { chosen ->
+                val target = (chosen - 1).coerceIn(0, (loadedDetail.episodes.size - 1).coerceAtLeast(0))
+                scope.launch { pagerState.scrollToPage(target) }
+            },
             onDismiss = { showQualitySheet = false }
         )
     }
@@ -1016,11 +1148,14 @@ fun DramaSeriesPlayerScreen(
             onSelectSleepTimer = { mode -> container.sleepTimer.setMode(mode) },
             backgroundAudioPlay = settings.backgroundAudioPlay,
             onToggleBackgroundAudio = { on -> container.localStore.updateSettings { it.copy(backgroundAudioPlay = on) } },
+            skipEndingSec = settings.skipEndingSec,
+            onToggleSkipEnding = { sec -> container.localStore.updateSettings { it.copy(skipEndingSec = sec) } },
             onEnterPip = {
                 context.enterPipMode(
                     videoWidth = curVideoW,
                     videoHeight = curVideoH,
                     isPlaying = isCurEpPlaying,
+                    canSkipPrev = pagerState.currentPage > 0,
                     canSkipNext = pagerState.currentPage + 1 < loadedDetail.episodes.size
                 )
             },

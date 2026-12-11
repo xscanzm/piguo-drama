@@ -1,9 +1,31 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
 }
+
+val releaseKeystoreProps = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.isFile) {
+        file.inputStream().use { load(it) }
+    }
+}
+val releaseStorePath = System.getenv("PIGUO_KEYSTORE_PATH")
+    ?: releaseKeystoreProps.getProperty("storeFile")
+val releaseStorePassword = System.getenv("PIGUO_KEYSTORE_PASSWORD")
+    ?: releaseKeystoreProps.getProperty("storePassword")
+val releaseKeyAlias = System.getenv("PIGUO_KEY_ALIAS")
+    ?: releaseKeystoreProps.getProperty("keyAlias")
+val releaseKeyPassword = System.getenv("PIGUO_KEY_PASSWORD")
+    ?: releaseKeystoreProps.getProperty("keyPassword")
+val hasCustomReleaseSigning = !releaseStorePath.isNullOrBlank() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank() &&
+    rootProject.file(releaseStorePath).isFile
 
 android {
     namespace = "io.github.hongguo.mobile"
@@ -13,15 +35,30 @@ android {
         applicationId = "io.github.hongguo.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "1.6.0"
+        versionCode = 20
+        versionName = "1.7.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (hasCustomReleaseSigning) {
+            create("release") {
+                storeFile = rootProject.file(releaseStorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasCustomReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -45,7 +82,7 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
         unitTests.all {
-            it.jvmArgs("-Dfile.encoding=UTF-8", "-Dsun.jnu.encoding=UTF-8")
+            it.jvmArgs("-Dfile.encoding=UTF-8")
         }
     }
 }
@@ -80,81 +117,109 @@ dependencies {
     debugImplementation(libs.androidx.ui.tooling)
 }
 
-tasks.register("verifyDebugDexRegisterBudget") {
-    group = "verification"
-    description = "Fails if any project method uses >= 235 Dalvik registers (guarding against Android ART VerifyError >256 registers)"
-    doLast {
-        val isWin = System.getProperty("os.name").lowercase().contains("win")
-        val dexdumpName = if (isWin) "dexdump.exe" else "dexdump"
-        val dexdumpFile = File(android.sdkDirectory, "build-tools/${android.buildToolsRevision}/$dexdumpName")
-        if (!dexdumpFile.exists()) {
-            logger.warn("Skipping DEX register budget check: dexdump not found at ${dexdumpFile.absolutePath}")
-            return@doLast
-        }
-        val dexDir = layout.buildDirectory.dir("intermediates/dex/debug/mergeProjectDexDebug").get().asFile
-        val dexFiles = dexDir.walkTopDown().filter { it.isFile && it.extension == "dex" }.toList()
-        if (dexFiles.isEmpty()) {
-            logger.warn("Skipping DEX register budget check: no project .dex files in ${dexDir.absolutePath}")
-            return@doLast
-        }
+fun runDexRegisterBudgetAudit(variantName: String, candidateDirs: List<File>) {
+    val isWin = System.getProperty("os.name").lowercase().contains("win")
+    val dexdumpName = if (isWin) "dexdump.exe" else "dexdump"
+    val dexdumpFile = File(android.sdkDirectory, "build-tools/${android.buildToolsRevision}/$dexdumpName")
+    if (!dexdumpFile.exists()) {
+        logger.warn("Skipping $variantName DEX register budget check: dexdump not found at ${dexdumpFile.absolutePath}")
+        return
+    }
+    val dexFiles = candidateDirs
+        .filter { it.exists() }
+        .flatMap { dir -> dir.walkTopDown().filter { it.isFile && it.extension == "dex" }.toList() }
+    if (dexFiles.isEmpty()) {
+        logger.warn("Skipping $variantName DEX register budget check: no .dex files found")
+        return
+    }
 
-        val tempDir = File(System.getProperty("java.io.tmpdir"), "hongguo_dex_audit").apply { mkdirs() }
-        val maxAllowed = 234
-        val findings = mutableListOf<Triple<Int, String, String>>()
-        val classRegex = Regex("""Class descriptor\s*:\s*'([^']+)'""")
-        val methodRegex = Regex("""^\s*name\s*:\s*'([^']+)'""")
-        val regRegex = Regex("""registers\s*:\s*(\d+)""")
+    val tempDir = File(System.getProperty("java.io.tmpdir"), "hongguo_dex_audit_$variantName").apply { mkdirs() }
+    val warnAbove = 180
+    val maxAllowed = 234
+    val findings = mutableListOf<Triple<Int, String, String>>()
+    val classRegex = Regex("""Class descriptor\s*:\s*'([^']+)'""")
+    val methodRegex = Regex("""^\s*name\s*:\s*'([^']+)'""")
+    val regRegex = Regex("""registers\s*:\s*(\d+)""")
 
-        dexFiles.forEachIndexed { idx, dex ->
-            val tmpDex = File(tempDir, "proj_${idx}.dex")
-            dex.copyTo(tmpDex, overwrite = true)
-            val proc = ProcessBuilder(dexdumpFile.absolutePath, "-d", tmpDex.absolutePath)
-                .redirectErrorStream(true)
-                .start()
-            var inProjectClass = false
-            var currentClass = ""
-            var currentMethod = ""
-            proc.inputStream.bufferedReader().useLines { lines ->
-                lines.forEach { line ->
-                    val clsMatch = classRegex.find(line)
-                    if (clsMatch != null) {
-                        currentClass = clsMatch.groupValues[1]
-                        inProjectClass = currentClass.startsWith("Lio/github/hongguo/mobile/")
-                    } else if (inProjectClass) {
-                        val mMatch = methodRegex.find(line)
-                        if (mMatch != null) {
-                            currentMethod = mMatch.groupValues[1]
-                        } else {
-                            val rMatch = regRegex.find(line)
-                            if (rMatch != null) {
-                                findings.add(Triple(rMatch.groupValues[1].toInt(), currentClass, currentMethod))
-                            }
+    dexFiles.forEachIndexed { idx, dex ->
+        val tmpDex = File(tempDir, "${variantName}_$idx.dex")
+        dex.copyTo(tmpDex, overwrite = true)
+        val proc = ProcessBuilder(dexdumpFile.absolutePath, "-d", tmpDex.absolutePath)
+            .redirectErrorStream(true)
+            .start()
+        var inProjectClass = false
+        var currentClass = ""
+        var currentMethod = ""
+        proc.inputStream.bufferedReader().useLines { lines ->
+            lines.forEach { line ->
+                val clsMatch = classRegex.find(line)
+                if (clsMatch != null) {
+                    currentClass = clsMatch.groupValues[1]
+                    inProjectClass = currentClass.startsWith("Lio/github/hongguo/mobile/")
+                } else if (inProjectClass) {
+                    val mMatch = methodRegex.find(line)
+                    if (mMatch != null) {
+                        currentMethod = mMatch.groupValues[1]
+                    } else {
+                        val rMatch = regRegex.find(line)
+                        if (rMatch != null) {
+                            findings.add(Triple(rMatch.groupValues[1].toInt(), currentClass, currentMethod))
                         }
                     }
                 }
             }
-            val exitCode = proc.waitFor()
-            if (exitCode != 0) {
-                throw GradleException("dexdump failed with exit code $exitCode on ${tmpDex.absolutePath}")
-            }
         }
+        val exitCode = proc.waitFor()
+        if (exitCode != 0) {
+            throw GradleException("dexdump failed with exit code $exitCode on ${tmpDex.absolutePath}")
+        }
+    }
 
-        val sorted = findings.sortedByDescending { it.first }
-        println("DEX register budget audit (top 5 in io.github.hongguo.mobile, max allowed=$maxAllowed):")
-        sorted.take(5).forEach { (regs, cls, m) ->
-            println("  $regs regs: $cls.$m")
-        }
-        val violations = sorted.filter { it.first > maxAllowed }
-        if (violations.isNotEmpty()) {
-            val details = violations.joinToString("\n") { (regs, cls, m) -> "  - $regs regs: $cls.$m" }
-            throw GradleException(
-                "DEX register budget exceeded (> $maxAllowed, risky near 256 ART VerifyError limit):\n$details\n" +
-                    "Extract sub-composables or helper functions (or group parameters into holder classes) to reduce stack-frame registers."
+    val sorted = findings.sortedByDescending { it.first }
+    println("DEX register budget audit [$variantName] (top 5, warn>$warnAbove, max=$maxAllowed):")
+    sorted.take(5).forEach { (regs, cls, m) ->
+        println("  $regs regs: $cls.$m")
+    }
+    val highRegs = sorted.filter { it.first > warnAbove && it.first <= maxAllowed }
+    if (highRegs.isNotEmpty()) {
+        logger.warn("Methods approaching DEX register limit (>$warnAbove): ${highRegs.joinToString { "${it.first}:${it.second}.${it.third}" }}")
+    }
+    val violations = sorted.filter { it.first > maxAllowed }
+    if (violations.isNotEmpty()) {
+        val details = violations.joinToString("\n") { (regs, cls, m) -> "  - $regs regs: $cls.$m" }
+        throw GradleException(
+            "DEX register budget exceeded [$variantName] (> $maxAllowed, risky near 256 ART VerifyError limit):\n$details\n" +
+                "Extract sub-composables or helper functions (or group parameters into holder classes) to reduce stack-frame registers."
+        )
+    }
+}
+
+tasks.register("verifyDebugDexRegisterBudget") {
+    group = "verification"
+    description = "Fails if any debug project method uses >= 235 Dalvik registers"
+    doLast {
+        runDexRegisterBudgetAudit(
+            "debug",
+            listOf(layout.buildDirectory.dir("intermediates/dex/debug/mergeProjectDexDebug").get().asFile)
+        )
+    }
+}
+
+tasks.register("verifyReleaseDexRegisterBudget") {
+    group = "verification"
+    description = "Fails if any release method uses >= 235 Dalvik registers"
+    doLast {
+        runDexRegisterBudgetAudit(
+            "release",
+            listOf(
+                layout.buildDirectory.dir("intermediates/dex/release/minifyReleaseWithR8").get().asFile,
+                layout.buildDirectory.dir("intermediates/dex/release").get().asFile
             )
-        }
+        )
     }
 }
 
 afterEvaluate {
     tasks.findByName("assembleDebug")?.finalizedBy("verifyDebugDexRegisterBudget")
+    tasks.findByName("assembleRelease")?.finalizedBy("verifyReleaseDexRegisterBudget")
 }

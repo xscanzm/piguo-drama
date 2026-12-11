@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.hongguo.mobile.player
 
+import android.os.SystemClock
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,11 +31,16 @@ data class SleepTimerState(
     val mode: SleepTimerMode = SleepTimerMode.OFF,
     val remainingSec: Long = 0L,
     val remainingEpisodes: Int = 0,
-    val triggerCount: Int = 0
+    val triggerCount: Int = 0,
+    val volumeMultiplier: Float = 1.0f
 )
 
-class SleepTimerManager {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+class SleepTimerManager(
+    private val elapsedRealtimeProvider: () -> Long = { SystemClock.elapsedRealtime() },
+    private val tickIntervalMs: Long = 250L,
+    dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
+) {
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val _state = MutableStateFlow(SleepTimerState())
     val state: StateFlow<SleepTimerState> = _state.asStateFlow()
     private var timerJob: Job? = null
@@ -44,25 +51,41 @@ class SleepTimerManager {
         val prevTriggers = _state.value.triggerCount
         when {
             mode == SleepTimerMode.OFF -> {
-                _state.value = SleepTimerState(SleepTimerMode.OFF, 0L, 0, prevTriggers)
+                _state.value = SleepTimerState(SleepTimerMode.OFF, 0L, 0, prevTriggers, 1.0f)
             }
             mode.episodeCount > 0 -> {
-                _state.value = SleepTimerState(mode, 0L, mode.episodeCount, prevTriggers)
+                _state.value = SleepTimerState(mode, 0L, mode.episodeCount, prevTriggers, 1.0f)
             }
             else -> {
-                _state.value = SleepTimerState(mode, mode.durationSec, 0, prevTriggers)
+                val endElapsedMs = elapsedRealtimeProvider() + mode.durationSec * 1000L
+                _state.value = SleepTimerState(mode, mode.durationSec, 0, prevTriggers, 1.0f)
                 timerJob = scope.launch {
-                    var left = mode.durationSec
-                    while (left > 0L) {
-                        delay(1000L)
-                        left -= 1L
+                    while (true) {
+                        delay(tickIntervalMs)
                         val cur = _state.value
                         if (cur.mode != mode) return@launch
-                        if (left <= 0L) {
-                            _state.value = SleepTimerState(SleepTimerMode.OFF, 0L, 0, cur.triggerCount + 1)
+                        val remainingMs = endElapsedMs - elapsedRealtimeProvider()
+                        if (remainingMs <= 0L) {
+                            _state.value = SleepTimerState(
+                                mode = SleepTimerMode.OFF,
+                                remainingSec = 0L,
+                                remainingEpisodes = 0,
+                                triggerCount = cur.triggerCount + 1,
+                                volumeMultiplier = 1.0f
+                            )
                             return@launch
+                        }
+                        val nextSec = ((remainingMs + 999L) / 1000L).coerceAtLeast(1L)
+                        val fadeMult = if (remainingMs <= FADE_OUT_WINDOW_MS) {
+                            (0.05f + 0.95f * (remainingMs.toFloat() / FADE_OUT_WINDOW_MS.toFloat())).coerceIn(0.05f, 1.0f)
                         } else {
-                            _state.value = cur.copy(remainingSec = left)
+                            1.0f
+                        }
+                        if (cur.remainingSec != nextSec || kotlin.math.abs(cur.volumeMultiplier - fadeMult) >= 0.01f) {
+                            _state.value = cur.copy(
+                                remainingSec = nextSec,
+                                volumeMultiplier = fadeMult
+                            )
                         }
                     }
                 }
@@ -77,7 +100,7 @@ class SleepTimerManager {
         if (nextLeft <= 0) {
             timerJob?.cancel()
             timerJob = null
-            _state.value = SleepTimerState(SleepTimerMode.OFF, 0L, 0, cur.triggerCount + 1)
+            _state.value = SleepTimerState(SleepTimerMode.OFF, 0L, 0, cur.triggerCount + 1, 1.0f)
             return true
         }
         _state.value = cur.copy(remainingEpisodes = nextLeft)
@@ -85,6 +108,8 @@ class SleepTimerManager {
     }
 
     companion object {
+        private const val FADE_OUT_WINDOW_MS = 10_000L
+
         fun formatRemaining(state: SleepTimerState): String = when {
             state.mode == SleepTimerMode.OFF -> ""
             state.mode.episodeCount > 0 -> if (state.remainingEpisodes <= 1) "播完本集" else "余${state.remainingEpisodes}集"

@@ -20,10 +20,12 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import io.github.hongguo.mobile.core.ByteHelpers
 import io.github.hongguo.mobile.core.DramaDetail
 import io.github.hongguo.mobile.core.DramaSummary
+import io.github.hongguo.mobile.core.EpisodeItem
 import io.github.hongguo.mobile.core.HongguoApiClient
 import io.github.hongguo.mobile.core.LocalStore
 import io.github.hongguo.mobile.core.Mp4CencDecryptor
 import io.github.hongguo.mobile.core.NetworkMonitor
+import io.github.hongguo.mobile.core.OfflinePinEntry
 import io.github.hongguo.mobile.core.PlayVariant
 import io.github.hongguo.mobile.core.QualityPreference
 import io.github.hongguo.mobile.core.UserSettings
@@ -34,23 +36,40 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+data class OfflineBatchProgress(
+    val seriesId: String,
+    val total: Int,
+    val completed: Int,
+    val failed: Int,
+    val active: Boolean
+)
 
 data class ResolvedMediaSource(
     val uri: Uri,
@@ -185,6 +204,7 @@ class MediaCacheManager(
     private val api: HongguoApiClient,
     private val httpClient: OkHttpClient,
     private val protectedCacheFilenamesProvider: () -> Set<String> = { emptySet() },
+    private val offlinePinnedFilenamesProvider: () -> Set<String> = { emptySet() },
     private val networkMonitor: NetworkMonitor? = null
 ) {
     private class RollingPrecachePlan(
@@ -228,9 +248,12 @@ class MediaCacheManager(
     }
 
     private val inflight = ConcurrentHashMap<String, InflightResolve>()
+    private val downloadMutexes = ConcurrentHashMap<String, Mutex>()
     private val resolvedSourceCache = ConcurrentHashMap<String, Pair<Long, ResolvedMediaSource>>()
     private val verifiedStreamHeadKeys = ConcurrentHashMap<String, Long>()
     private val activePreloads = ConcurrentHashMap.newKeySet<String>()
+    private val activePlayingCacheFilenames = ConcurrentHashMap.newKeySet<String>()
+    private val evictLock = Any()
     private val warmFailedCooldown = FailureCooldownTracker(90_000L)
     private val fullDownloadFailedCooldown = FailureCooldownTracker(180_000L)
     private val foregroundResolveCount = AtomicInteger(0)
@@ -249,15 +272,63 @@ class MediaCacheManager(
     private val rollingWorkerRescanRequested = AtomicBoolean(false)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val offlineJobs = ConcurrentHashMap<String, Job>()
+    private val _offlineBatchStatus = MutableStateFlow<Map<String, OfflineBatchProgress>>(emptyMap())
+    val offlineBatchStatus: StateFlow<Map<String, OfflineBatchProgress>> = _offlineBatchStatus.asStateFlow()
+
     companion object {
         private const val MAX_DECRYPTED_BYTES = 500L * 1024L * 1024L
+        private const val MAX_OFFLINE_PINNED_BYTES = 1200L * 1024L * 1024L
         private const val MAX_STREAM_CACHE_BYTES = 300L * 1024L * 1024L
         private const val MAX_EPISODE_BYTES = 256L * 1024L * 1024L
+        private const val MIN_FREE_DISK_BYTES = 120L * 1024L * 1024L
+        private const val ORPHAN_TMP_AGE_MS = 10L * 60_000L
         private const val RESOLVED_SOURCE_TTL_MS = 12L * 60_000L
         private const val MAX_RESOLVED_CACHE_ENTRIES = 120
         private const val PRELOAD_HEAD_BYTES = 2_048L * 1024L
         private const val PRELOAD_MIN_CACHED_BYTES = 512L * 1024L
         private const val FOREGROUND_YIELD_MAX_MS = 4_000L
+    }
+
+    init {
+        scope.launch {
+            cleanupOrphanTempFiles()
+        }
+    }
+
+    private fun downloadMutexFor(key: String): Mutex =
+        downloadMutexes.computeIfAbsent(key) { Mutex() }
+
+    private fun hasEnoughDiskSpace(): Boolean = runCatching {
+        ensureWritableDir(cacheDir)
+        cacheDir.usableSpace >= MIN_FREE_DISK_BYTES
+    }.getOrDefault(true)
+
+    private fun cleanupOrphanTempFiles(nowMs: Long = System.currentTimeMillis()) {
+        runCatching {
+            cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.endsWith(".tmp") && (nowMs - f.lastModified()) > ORPHAN_TMP_AGE_MS) {
+                    f.delete()
+                }
+            }
+        }
+    }
+
+    fun markActivePlayingCacheKey(cacheKey: String?, active: Boolean) {
+        val clean = cacheKey?.trim().orEmpty()
+        if (clean.isEmpty()) return
+        val fileName = if (clean.endsWith(".mp4")) clean else "$clean.mp4"
+        if (active) {
+            activePlayingCacheFilenames.add(fileName)
+        } else {
+            activePlayingCacheFilenames.remove(fileName)
+        }
+    }
+
+    fun resumeRollingPrecacheIfEligible() {
+        if (isPlanEnabled(latestRollingPlan)) {
+            launchRollingPrecacheWorker()
+        }
     }
 
     fun setForegroundPlaybackReady(ready: Boolean) {
@@ -586,18 +657,19 @@ class MediaCacheManager(
         return verifiedUntil > System.currentTimeMillis() && cached > 8L * 1024L
     }
 
-    private fun cacheStreamHead(source: ResolvedMediaSource): Boolean =
-        cacheStreamHeadWithFallback(source, cacheKeyToUpdate = null) != null
-
-    private fun cacheStreamHeadWithFallback(
+    private suspend fun cacheStreamHeadWithFallback(
         source: ResolvedMediaSource,
-        cacheKeyToUpdate: String?
+        cacheKeyToUpdate: String?,
+        shouldAbort: () -> Boolean = { false }
     ): ResolvedMediaSource? {
         if (source.isLocalFile || source.cacheKey.isBlank()) return source
         if (isStreamHeadCached(source)) return source
+        if (shouldAbort() || !hasEnoughDiskSpace()) return null
 
         val candidates = listOf(source) + source.fallbackSources
         for ((idx, cand) in candidates.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            if (shouldAbort()) return null
             if (cand.isLocalFile) return cand
             if (cand.cacheKey.isBlank()) continue
             if (isStreamHeadCached(cand)) {
@@ -609,28 +681,67 @@ class MediaCacheManager(
                 }
                 return reordered
             }
-            val dataSource = CacheDataSource.Factory()
-                .setCache(streamCache)
-                .setUpstreamDataSourceFactory(buildOkHttpDataSourceFactory(cand, bgHeadHttpClient))
-                .createDataSourceForDownloading()
-            val dataSpec = DataSpec.Builder()
-                .setUri(cand.uri)
-                .setKey(cand.cacheKey)
-                .setPosition(0L)
-                .setLength(PRELOAD_HEAD_BYTES)
-                .build()
-            val ok = runCatching {
-                CacheWriter(dataSource, dataSpec, null, null).cache()
-                val cached = streamCache.getCachedBytes(cand.cacheKey, 0L, PRELOAD_HEAD_BYTES)
-                if (cached > 8L * 1024L) {
-                    verifiedStreamHeadKeys[cand.cacheKey] = System.currentTimeMillis() + RESOLVED_SOURCE_TTL_MS
-                    true
-                } else {
-                    false
+
+            val referersToTry = if (cand.referer.isNotEmpty()) {
+                listOf(cand.referer, "")
+            } else {
+                listOf("", "https://novelquickapp.com/")
+            }
+            var ok = false
+            var workingCand = cand
+            for (refAttempt in referersToTry) {
+                currentCoroutineContext().ensureActive()
+                if (shouldAbort()) return null
+                val attemptCand = if (refAttempt == cand.referer) cand else cand.copy(referer = refAttempt)
+                val dataSource = CacheDataSource.Factory()
+                    .setCache(streamCache)
+                    .setUpstreamDataSourceFactory(buildOkHttpDataSourceFactory(attemptCand, bgHeadHttpClient))
+                    .createDataSourceForDownloading()
+                val dataSpec = DataSpec.Builder()
+                    .setUri(attemptCand.uri)
+                    .setKey(attemptCand.cacheKey)
+                    .setPosition(0L)
+                    .setLength(PRELOAD_HEAD_BYTES)
+                    .build()
+                var writerRef: CacheWriter? = null
+                val jobHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+                    writerRef?.cancel()
                 }
-            }.getOrDefault(false)
+                val attemptRes = runCatching {
+                    val writer = CacheWriter(
+                        dataSource,
+                        dataSpec,
+                        null,
+                        CacheWriter.ProgressListener { _, _, _ ->
+                            if (shouldAbort()) {
+                                writerRef?.cancel()
+                            }
+                        }
+                    )
+                    writerRef = writer
+                    if (shouldAbort()) {
+                        writer.cancel()
+                        return@runCatching false
+                    }
+                    writer.cache()
+                    val cached = streamCache.getCachedBytes(attemptCand.cacheKey, 0L, PRELOAD_HEAD_BYTES)
+                    if (cached > 8L * 1024L) {
+                        verifiedStreamHeadKeys[attemptCand.cacheKey] = System.currentTimeMillis() + RESOLVED_SOURCE_TTL_MS
+                        true
+                    } else {
+                        false
+                    }
+                }
+                jobHandle?.dispose()
+                if (attemptRes.getOrDefault(false)) {
+                    ok = true
+                    workingCand = attemptCand
+                    break
+                }
+                if (shouldAbort()) return null
+            }
             if (ok) {
-                val reordered = if (idx == 0) cand else cand.copy(
+                val reordered = if (idx == 0) workingCand else workingCand.copy(
                     fallbackSources = candidates.filterIndexed { i, _ -> i != idx }
                 )
                 if (!cacheKeyToUpdate.isNullOrBlank()) {
@@ -646,20 +757,35 @@ class MediaCacheManager(
         vids: List<String>,
         quality: QualityPreference,
         seriesId: String? = null,
-        wifiOnly: Boolean = false
+        wifiOnly: Boolean = false,
+        onEpisodeReady: ((vid: String, media: ResolvedMediaSource) -> Unit)? = null
     ) {
         if (wifiOnly && !isOnWifi()) return
         for (vid in vids.distinct().take(2)) {
             val cached = cacheFile(vid, quality)
             val key = "${vid}_${quality.key}"
-            if (cached.exists() && cached.length() > 1024L) continue
+            if (cached.exists() && cached.length() > 1024L) {
+                peekLocalFileSource(vid, quality.key)?.let { local ->
+                    onEpisodeReady?.invoke(vid, local)
+                }
+                continue
+            }
             if (inflight.containsKey(key) || activePreloads.contains(key)) continue
             activePreloads.add(key)
             scope.launch {
                 try {
                     val resolved = resolvePlayableSource(vid, quality, seriesId = seriesId, isBackground = true)
                     if (!resolved.isLocalFile && resolved.cacheKey.isNotEmpty()) {
-                        cacheStreamHead(resolved)
+                        val ready = cacheStreamHeadWithFallback(
+                            source = resolved,
+                            cacheKeyToUpdate = key,
+                            shouldAbort = { shouldYieldBackgroundToForeground() && seriesPlayerActive }
+                        )
+                        if (ready != null) {
+                            onEpisodeReady?.invoke(vid, ready)
+                        }
+                    } else {
+                        onEpisodeReady?.invoke(vid, resolved)
                     }
                 } catch (_: Throwable) {
                 } finally {
@@ -669,86 +795,93 @@ class MediaCacheManager(
         }
     }
 
-    private fun prepareEncryptedVariant(
+    private suspend fun prepareEncryptedVariant(
         vid: String,
         quality: QualityPreference,
         variant: PlayVariant,
         shouldAbort: () -> Boolean = { false }
     ): ResolvedMediaSource {
-        if (shouldAbort()) throw DownloadAbortedException()
-        val keyHex = variant.contentKeyHex ?: error("缺少解密密钥")
-        val outFile = cacheFile(vid, quality)
-        val tmpEncrypted = File(cacheDir, "${vid}_${quality.key}.enc.tmp")
-        val tmpDecrypted = File(cacheDir, "${vid}_${quality.key}.dec.tmp")
-        try {
-            val dlClient = httpClient.newBuilder()
-                .callTimeout(45, TimeUnit.SECONDS)
-                .readTimeout(20, TimeUnit.SECONDS)
-                .build()
-
-            fun executeDownload(refererToSend: String): Int {
-                if (shouldAbort()) throw DownloadAbortedException()
-                val req = Request.Builder()
-                    .url(variant.url)
-                    .apply {
-                        if (variant.userAgent.isNotEmpty()) header("User-Agent", variant.userAgent)
-                        if (refererToSend.isNotEmpty()) header("Referer", refererToSend)
-                    }
-                    .get()
+        val lockKey = "${vid}_${quality.key}"
+        return downloadMutexFor(lockKey).withLock {
+            peekLocalFileSource(vid, quality.key)?.let { return@withLock it }
+            if (shouldAbort()) throw DownloadAbortedException()
+            if (!hasEnoughDiskSpace()) error("手机存储空间不足，请清理后重试")
+            val keyHex = variant.contentKeyHex ?: error("缺少解密密钥")
+            val outFile = cacheFile(vid, quality)
+            val uid = UUID.randomUUID().toString().replace("-", "").take(8)
+            val tmpEncrypted = File(cacheDir, "${lockKey}.${uid}.enc.tmp")
+            val tmpDecrypted = File(cacheDir, "${lockKey}.${uid}.dec.tmp")
+            try {
+                val dlClient = httpClient.newBuilder()
+                    .callTimeout(45, TimeUnit.SECONDS)
+                    .readTimeout(20, TimeUnit.SECONDS)
                     .build()
-                val call = dlClient.newCall(req)
-                return call.execute().use { resp ->
-                    if (!resp.isSuccessful) return@use resp.code
-                    val body = resp.body ?: error("媒体响应为空")
-                    val len = body.contentLength()
-                    if (len > MAX_EPISODE_BYTES) error("单集文件过大")
-                    body.byteStream().use { input ->
-                        tmpEncrypted.openOutputStreamEnsuringParent().use { output ->
-                            val buf = ByteArray(16 * 1024)
-                            var total = 0L
-                            while (true) {
-                                if (shouldAbort()) {
-                                    call.cancel()
-                                    throw DownloadAbortedException()
+
+                fun executeDownload(refererToSend: String): Int {
+                    if (shouldAbort()) throw DownloadAbortedException()
+                    val req = Request.Builder()
+                        .url(variant.url)
+                        .apply {
+                            if (variant.userAgent.isNotEmpty()) header("User-Agent", variant.userAgent)
+                            if (refererToSend.isNotEmpty()) header("Referer", refererToSend)
+                        }
+                        .get()
+                        .build()
+                    val call = dlClient.newCall(req)
+                    return call.execute().use { resp ->
+                        if (!resp.isSuccessful) return@use resp.code
+                        val body = resp.body ?: error("媒体响应为空")
+                        val len = body.contentLength()
+                        if (len > MAX_EPISODE_BYTES) error("单集文件过大")
+                        body.byteStream().use { input ->
+                            tmpEncrypted.openOutputStreamEnsuringParent().use { output ->
+                                val buf = ByteArray(16 * 1024)
+                                var total = 0L
+                                while (true) {
+                                    if (shouldAbort()) {
+                                        call.cancel()
+                                        throw DownloadAbortedException()
+                                    }
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    total += n
+                                    if (total > MAX_EPISODE_BYTES) error("单集文件超过大小限制")
+                                    output.write(buf, 0, n)
                                 }
-                                val n = input.read(buf)
-                                if (n <= 0) break
-                                total += n
-                                if (total > MAX_EPISODE_BYTES) error("单集文件超过大小限制")
-                                output.write(buf, 0, n)
                             }
                         }
+                        resp.code
                     }
-                    resp.code
                 }
-            }
 
-            var code = executeDownload(variant.referer)
-            if (code == 403) {
-                val altReferer = if (variant.referer.isEmpty()) "https://novelquickapp.com/" else ""
-                code = executeDownload(altReferer)
+                var code = executeDownload(variant.referer)
+                if (code == 403) {
+                    val altReferer = if (variant.referer.isEmpty()) "https://novelquickapp.com/" else ""
+                    code = executeDownload(altReferer)
+                }
+                if (shouldAbort()) throw DownloadAbortedException()
+                if (code !in 200..299) error("媒体下载失败 (HTTP $code)")
+                val keyBytes = ByteHelpers.hexToBytes(keyHex)
+                Mp4CencDecryptor.decryptFile(tmpEncrypted, tmpDecrypted, keyBytes)
+                ensureWritableDir(cacheDir)
+                if (!tmpDecrypted.renameTo(outFile)) {
+                    tmpDecrypted.copyTo(outFile, overwrite = true)
+                    tmpDecrypted.delete()
+                }
+                outFile.setLastModified(System.currentTimeMillis())
+                evictIfNeeded()
+                ResolvedMediaSource(
+                    uri = Uri.fromFile(outFile),
+                    userAgent = variant.userAgent,
+                    qualityLabel = variant.quality,
+                    codec = variant.codec,
+                    isLocalFile = true,
+                    cacheKey = lockKey
+                )
+            } finally {
+                if (tmpEncrypted.exists()) tmpEncrypted.delete()
+                if (tmpDecrypted.exists()) tmpDecrypted.delete()
             }
-            if (shouldAbort()) throw DownloadAbortedException()
-            if (code !in 200..299) error("媒体下载失败 (HTTP $code)")
-            val keyBytes = ByteHelpers.hexToBytes(keyHex)
-            Mp4CencDecryptor.decryptFile(tmpEncrypted, tmpDecrypted, keyBytes)
-            ensureWritableDir(cacheDir)
-            if (outFile.exists()) outFile.delete()
-            if (!tmpDecrypted.renameTo(outFile)) {
-                tmpDecrypted.copyTo(outFile, overwrite = true)
-                tmpDecrypted.delete()
-            }
-            evictIfNeeded()
-            return ResolvedMediaSource(
-                uri = Uri.fromFile(outFile),
-                userAgent = variant.userAgent,
-                qualityLabel = variant.quality,
-                codec = variant.codec,
-                isLocalFile = true
-            )
-        } finally {
-            if (tmpEncrypted.exists()) tmpEncrypted.delete()
-            if (tmpDecrypted.exists()) tmpDecrypted.delete()
         }
     }
 
@@ -762,92 +895,117 @@ class MediaCacheManager(
     ): ResolvedMediaSource? {
         peekLocalFileSource(vid, quality.key)?.let { return it }
         if (shouldAbort()) throw DownloadAbortedException()
+        if (!hasEnoughDiskSpace()) return null
+        val lockKey = "${vid}_${quality.key}"
         val resolved = preResolved ?: resolvePlayableSource(vid, quality, seriesId = seriesId, isBackground = isBackground)
         if (resolved.isLocalFile) return resolved
         if (shouldAbort()) throw DownloadAbortedException()
 
         val target = cacheFile(vid, quality)
-        val tmp = File(cacheDir, "${vid}_${quality.key}.dl.tmp")
         val candidates = listOf(resolved) + resolved.fallbackSources
         return withContext(Dispatchers.IO) {
-            try {
-                val dlClient = httpClient.newBuilder()
-                    .connectTimeout(8, TimeUnit.SECONDS)
-                    .readTimeout(15, TimeUnit.SECONDS)
-                    .callTimeout(45, TimeUnit.SECONDS)
-                    .build()
-                for (cand in candidates) {
-                    if (shouldAbort()) throw DownloadAbortedException()
-                    if (cand.isLocalFile) return@withContext cand
-                    val req = Request.Builder()
-                        .url(cand.uri.toString())
-                        .apply {
-                            if (cand.userAgent.isNotEmpty()) header("User-Agent", cand.userAgent)
-                            if (cand.referer.isNotEmpty()) header("Referer", cand.referer)
-                        }
-                        .get()
+            downloadMutexFor(lockKey).withLock {
+                peekLocalFileSource(vid, quality.key)?.let { return@withLock it }
+                val uid = UUID.randomUUID().toString().replace("-", "").take(8)
+                val tmp = File(cacheDir, "${lockKey}.${uid}.dl.tmp")
+                try {
+                    val dlClient = httpClient.newBuilder()
+                        .connectTimeout(8, TimeUnit.SECONDS)
+                        .readTimeout(15, TimeUnit.SECONDS)
+                        .callTimeout(45, TimeUnit.SECONDS)
                         .build()
-                    val call = dlClient.newCall(req)
-                    var aborted = false
-                    val ok = try {
-                        call.execute().use { resp ->
-                            if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                            val body = resp.body ?: error("响应为空")
-                            val len = body.contentLength()
-                            if (len > MAX_EPISODE_BYTES) error("单集文件过大")
-                            var total = 0L
-                            body.byteStream().use { input ->
-                                tmp.openOutputStreamEnsuringParent().use { output ->
-                                    val buf = ByteArray(16 * 1024)
-                                    while (true) {
-                                        if (shouldAbort()) {
-                                            aborted = true
-                                            call.cancel()
-                                            break
-                                        }
-                                        if (isBackground && foregroundResolveCount.get() > 0) {
-                                            Thread.sleep(60L)
-                                        }
-                                        val n = input.read(buf)
-                                        if (n <= 0) break
-                                        total += n
-                                        if (total > MAX_EPISODE_BYTES) error("单集文件超过大小限制")
-                                        output.write(buf, 0, n)
-                                    }
+                    for (cand in candidates) {
+                        currentCoroutineContext().ensureActive()
+                        if (shouldAbort()) throw DownloadAbortedException()
+                        if (cand.isLocalFile) return@withLock cand
+
+                        val referers = if (cand.referer.isNotEmpty()) {
+                            listOf(cand.referer, "")
+                        } else {
+                            listOf("", "https://novelquickapp.com/")
+                        }
+                        var downloadedOk = false
+                        for (ref in referers) {
+                            val req = Request.Builder()
+                                .url(cand.uri.toString())
+                                .apply {
+                                    if (cand.userAgent.isNotEmpty()) header("User-Agent", cand.userAgent)
+                                    if (ref.isNotEmpty()) header("Referer", ref)
                                 }
+                                .get()
+                                .build()
+                            val call = dlClient.newCall(req)
+                            var aborted = false
+                            var needAltReferer = false
+                            val ok = try {
+                                call.execute().use { resp ->
+                                    if (resp.code == 403) {
+                                        needAltReferer = true
+                                        return@use false
+                                    }
+                                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                                    val body = resp.body ?: error("响应为空")
+                                    val len = body.contentLength()
+                                    if (len > MAX_EPISODE_BYTES) error("单集文件过大")
+                                    var total = 0L
+                                    body.byteStream().use { input ->
+                                        tmp.openOutputStreamEnsuringParent().use { output ->
+                                            val buf = ByteArray(16 * 1024)
+                                            while (true) {
+                                                currentCoroutineContext().ensureActive()
+                                                if (shouldAbort()) {
+                                                    aborted = true
+                                                    call.cancel()
+                                                    break
+                                                }
+                                                if (isBackground && foregroundResolveCount.get() > 0) {
+                                                    delay(60L)
+                                                }
+                                                val n = input.read(buf)
+                                                if (n <= 0) break
+                                                total += n
+                                                if (total > MAX_EPISODE_BYTES) error("单集文件超过大小限制")
+                                                output.write(buf, 0, n)
+                                            }
+                                        }
+                                    }
+                                    if (aborted) false else total > 8 * 1024L
+                                }
+                            } catch (ce: CancellationException) {
+                                call.cancel()
+                                throw ce
+                            } catch (_: Throwable) {
+                                if (aborted || shouldAbort()) {
+                                    aborted = true
+                                }
+                                false
                             }
-                            if (aborted) false else total > 8 * 1024L
+                            if (aborted) {
+                                if (tmp.exists()) tmp.delete()
+                                throw DownloadAbortedException()
+                            }
+                            if (ok) {
+                                downloadedOk = true
+                                break
+                            }
+                            if (tmp.exists()) tmp.delete()
+                            if (!needAltReferer) break
                         }
-                    } catch (ce: CancellationException) {
-                        call.cancel()
-                        throw ce
-                    } catch (_: Throwable) {
-                        if (aborted || shouldAbort()) {
-                            aborted = true
+                        if (downloadedOk) {
+                            ensureWritableDir(cacheDir)
+                            if (!tmp.renameTo(target)) {
+                                tmp.copyTo(target, overwrite = true)
+                                tmp.delete()
+                            }
+                            target.setLastModified(System.currentTimeMillis())
+                            evictIfNeeded()
+                            return@withLock peekLocalFileSource(vid, quality.key)
                         }
-                        false
                     }
-                    if (aborted) {
-                        if (tmp.exists()) tmp.delete()
-                        throw DownloadAbortedException()
-                    }
-                    if (ok) {
-                        ensureWritableDir(cacheDir)
-                        if (target.exists()) target.delete()
-                        if (!tmp.renameTo(target)) {
-                            tmp.copyTo(target, overwrite = true)
-                            tmp.delete()
-                        }
-                        target.setLastModified(System.currentTimeMillis())
-                        evictIfNeeded()
-                        return@withContext peekLocalFileSource(vid, quality.key)
-                    } else if (tmp.exists()) {
-                        tmp.delete()
-                    }
+                    null
+                } finally {
+                    if (tmp.exists()) tmp.delete()
                 }
-                null
-            } finally {
-                if (tmp.exists()) tmp.delete()
             }
         }
     }
@@ -1140,9 +1298,18 @@ class MediaCacheManager(
                                 detail = maybePersistWarmEntry(latest, cand, vid, quality, detail)
                                 notifyIfImmediateNext(latest, sid, resolved, detail, vid, cand.initialEpisodeIndex)
                             } else {
-                                val cachedHead = cacheStreamHeadWithFallback(resolved, "${vid}_${quality.key}")
+                                val cachedHead = cacheStreamHeadWithFallback(
+                                    source = resolved,
+                                    cacheKeyToUpdate = "${vid}_${quality.key}",
+                                    shouldAbort = {
+                                        !isPlanEnabled(latestRollingPlan) ||
+                                            (activeForegroundSeriesId != sid && !isSeriesWantedInLatestPlan(sid, targetCount))
+                                    }
+                                )
                                 if (cachedHead == null) {
-                                    warmFailedCooldown.markFailed(sid)
+                                    if (isPlanEnabled(latestRollingPlan)) {
+                                        warmFailedCooldown.markFailed(sid)
+                                    }
                                 } else {
                                     notifyIfImmediateNext(latest, sid, cachedHead, detail, vid, cand.initialEpisodeIndex)
                                 }
@@ -1244,39 +1411,148 @@ class MediaCacheManager(
         }
     }
 
+    fun enqueueOfflineBatch(
+        seriesId: String,
+        episodes: List<EpisodeItem>,
+        quality: QualityPreference,
+        localStore: LocalStore
+    ) {
+        if (seriesId.isBlank() || episodes.isEmpty()) return
+        offlineJobs.remove(seriesId)?.cancel()
+        val job = scope.launch {
+            val total = episodes.size
+            var done = 0
+            var failed = 0
+            val sem = Semaphore(2)
+            _offlineBatchStatus.value = _offlineBatchStatus.value + (
+                seriesId to OfflineBatchProgress(seriesId, total, 0, 0, active = true)
+                )
+            try {
+                val pins = mutableListOf<OfflinePinEntry>()
+                for (ep in episodes) {
+                    currentCoroutineContext().ensureActive()
+                    val ok = sem.withPermit {
+                        if (hasLocalFile(ep.vid, quality.key)) {
+                            true
+                        } else {
+                            runCatching {
+                                downloadToLocalCache(
+                                    vid = ep.vid,
+                                    quality = quality,
+                                    seriesId = seriesId,
+                                    isBackground = true
+                                )?.isLocalFile == true
+                            }.getOrDefault(false)
+                        }
+                    }
+                    if (ok) {
+                        done++
+                        pins.add(
+                            OfflinePinEntry(
+                                seriesId = seriesId,
+                                vid = ep.vid,
+                                qualityKey = quality.key,
+                                episodeIndex = ep.index
+                            )
+                        )
+                        localStore.addOfflinePins(listOf(pins.last()))
+                    } else {
+                        failed++
+                    }
+                    _offlineBatchStatus.value = _offlineBatchStatus.value + (
+                        seriesId to OfflineBatchProgress(seriesId, total, done, failed, active = true)
+                        )
+                }
+            } finally {
+                _offlineBatchStatus.value = _offlineBatchStatus.value + (
+                    seriesId to OfflineBatchProgress(seriesId, total, done, failed, active = false)
+                    )
+                offlineJobs.remove(seriesId)
+            }
+        }
+        offlineJobs[seriesId] = job
+    }
+
+    fun cancelOfflineBatch(seriesId: String) {
+        offlineJobs.remove(seriesId)?.cancel()
+        val cur = _offlineBatchStatus.value[seriesId]
+        if (cur != null) {
+            _offlineBatchStatus.value = _offlineBatchStatus.value + (seriesId to cur.copy(active = false))
+        }
+    }
+
     fun getCacheSizeBytes(): Long {
         val decryptedBytes = cacheDir.listFiles()?.sumOf { if (it.isFile) it.length() else 0L } ?: 0L
         val streamBytes = runCatching { streamCache.cacheSpace }.getOrDefault(0L)
-        return decryptedBytes + streamBytes
+        val imageBytes = File(appContext.cacheDir, "image_cache")
+            .walkTopDown()
+            .filter { it.isFile }
+            .sumOf { it.length() }
+        return decryptedBytes + streamBytes + imageBytes
     }
 
-    fun clearAllCache() {
-        cacheDir.listFiles()?.forEach { if (it.isFile) it.delete() }
+    fun clearAllCache(includeOffline: Boolean = true) {
+        pauseRollingFeedPrecache()
+        if (includeOffline) {
+            offlineJobs.values.forEach { it.cancel() }
+            offlineJobs.clear()
+            _offlineBatchStatus.value = emptyMap()
+        }
+        val activePlaying = activePlayingCacheFilenames.toSet()
+        val pinned = if (includeOffline) emptySet() else offlinePinnedFilenamesProvider()
+        val protectedNow = activePlaying + pinned
+        cacheDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name !in protectedNow) f.delete()
+        }
+        File(appContext.cacheDir, "image_cache").takeIf { it.exists() }?.deleteRecursively()
+        File(appContext.cacheDir, "updates").listFiles()?.forEach { f ->
+            if (f.isFile && (f.name.endsWith(".tmp") || f.name.endsWith(".part.apk"))) f.delete()
+        }
         resolvedSourceCache.clear()
         verifiedStreamHeadKeys.clear()
         warmFailedCooldown.clearAll()
         fullDownloadFailedCooldown.clearAll()
         runCatching {
             for (k in streamCache.keys.toList()) {
-                runCatching { streamCache.removeResource(k) }
+                val fn = if (k.endsWith(".mp4")) k else "$k.mp4"
+                if (fn !in protectedNow) {
+                    runCatching { streamCache.removeResource(k) }
+                }
             }
         }
     }
 
     private fun evictIfNeeded() {
-        val files = cacheDir.listFiles()
-            ?.filter { it.isFile && it.name.endsWith(".mp4") }
-            ?.sortedBy { it.lastModified() }
-            ?: return
-        var total = files.sumOf { it.length() }
-        if (total <= MAX_DECRYPTED_BYTES) return
+        synchronized(evictLock) {
+            val files = cacheDir.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".mp4") }
+                ?.sortedBy { it.lastModified() }
+                ?: return
+            val offlineNames = offlinePinnedFilenamesProvider()
+            val protectedNames = protectedCacheFilenamesProvider() + activePlayingCacheFilenames
 
-        val protectedNames = protectedCacheFilenamesProvider()
-        val (protectedFiles, regularFiles) = files.partition { it.name in protectedNames }
-        for (f in regularFiles + protectedFiles) {
-            if (total <= MAX_DECRYPTED_BYTES) break
-            val sz = f.length()
-            if (f.delete()) total -= sz
+            val offlineFiles = files.filter { it.name in offlineNames }
+            var offlineTotal = offlineFiles.sumOf { it.length() }
+            if (offlineTotal > MAX_OFFLINE_PINNED_BYTES) {
+                for (f in offlineFiles) {
+                    if (offlineTotal <= MAX_OFFLINE_PINNED_BYTES) break
+                    if (f.name in activePlayingCacheFilenames) continue
+                    val sz = f.length()
+                    if (f.delete()) offlineTotal -= sz
+                }
+            }
+
+            val regularPoolFiles = files.filter { it.name !in offlineNames }
+            var regularTotal = regularPoolFiles.sumOf { it.length() }
+            if (regularTotal <= MAX_DECRYPTED_BYTES) return
+
+            val (protectedRegular, evictableRegular) = regularPoolFiles.partition { it.name in protectedNames }
+            for (f in evictableRegular + protectedRegular) {
+                if (regularTotal <= MAX_DECRYPTED_BYTES) break
+                if (f.name in activePlayingCacheFilenames) continue
+                val sz = f.length()
+                if (f.delete()) regularTotal -= sz
+            }
         }
     }
 }

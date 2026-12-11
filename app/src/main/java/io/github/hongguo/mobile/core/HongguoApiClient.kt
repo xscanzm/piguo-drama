@@ -2,6 +2,7 @@
 // Port of jackotom/hongguo-drama App/Web catalog, search, detail & playback APIs.
 package io.github.hongguo.mobile.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -10,6 +11,7 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -216,6 +218,14 @@ class HongguoApiClient(
         private val API_DOMAINS = listOf("fqnovel.com", "snssdk.com")
         private val MEDIA_DOMAINS = listOf("qznovelvod.com", "fqnovelvod.com", "douyinvod.com")
         private val WEB_MEDIA_DOMAINS = listOf("hongguoduanju.com", "qznovelvod.com", "fqnovelvod.com", "douyinvod.com")
+        private val IMAGE_HTTPS_UPGRADE_DOMAINS = listOf(
+            "byteimg.com",
+            "fqnovelpic.com",
+            "snssdk.com",
+            "douyinpic.com",
+            "pstatp.com",
+            "hongguoduanju.com"
+        )
         private val VOD_FALLBACK_DOMAINS = listOf(
             "fqnovel.com",
             "snssdk.com",
@@ -255,8 +265,10 @@ class HongguoApiClient(
     @Volatile
     private var guestCookiesLoaded = false
     private val guestCookieLock = Any()
+    private val webBootstrapMutex = Mutex()
     private val prefetchedVariantsCache = ConcurrentHashMap<String, Pair<Long, List<PlayVariant>>>()
     private val catalogGenres = ConcurrentHashMap<String, List<GenreItem>>()
+    private val catalogFilterGroups = ConcurrentHashMap<String, List<CatalogFilterGroup>>()
     private val detailCache = ConcurrentHashMap<String, Pair<Long, DramaDetail>>()
 
     private fun <V> pruneTimedCache(
@@ -317,12 +329,19 @@ class HongguoApiClient(
         .replace("\\u0026", "&", ignoreCase = true)
         .replace("&amp;", "&")
 
-    private fun compatibleCover(raw: String?): String {
+    internal fun compatibleCover(raw: String?): String {
         val url = cleanUrl(raw)
         if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return ""
         val parsed = url.toHttpUrlOrNull() ?: return ""
+        val host = parsed.host.lowercase()
+        val normalizedUrl = if (parsed.scheme.equals("http", ignoreCase = true)) {
+            val canUpgrade = IMAGE_HTTPS_UPGRADE_DOMAINS.any { d -> host == d || host.endsWith(".$d") }
+            if (!canUpgrade) return ""
+            parsed.newBuilder().scheme("https").build().toString()
+        } else {
+            parsed.toString()
+        }
         if (parsed.encodedPath.endsWith(".heic", ignoreCase = true)) {
-            val host = parsed.host.lowercase()
             if ((host == "fqnovelpic.com" || host.endsWith(".fqnovelpic.com") ||
                     host == "byteimg.com" || host.endsWith(".byteimg.com")) &&
                 parsed.encodedPath.startsWith("/novel-pic/") &&
@@ -333,7 +352,7 @@ class HongguoApiClient(
             }
             return ""
         }
-        return url
+        return normalizedUrl
     }
 
     private fun checkDomain(rawUrl: String, allowedDomains: List<String>): String {
@@ -509,6 +528,32 @@ class HongguoApiClient(
         }
     }
 
+    fun hydrateDislikedSeriesIds(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        synchronized(dislikedSeriesIdsForFallback) {
+            for (raw in ids) {
+                val clean = raw.trim()
+                if (clean.isNotEmpty()) {
+                    dislikedSeriesIdsForFallback.add(clean)
+                }
+            }
+            while (dislikedSeriesIdsForFallback.size > 100) {
+                val it = dislikedSeriesIdsForFallback.iterator()
+                if (!it.hasNext()) break
+                it.next()
+                it.remove()
+            }
+        }
+    }
+
+    fun undoFeedDislikeLocal(seriesId: String) {
+        val cleanSeries = seriesId.trim()
+        if (cleanSeries.isEmpty()) return
+        synchronized(dislikedSeriesIdsForFallback) {
+            dislikedSeriesIdsForFallback.remove(cleanSeries)
+        }
+    }
+
     fun resetFeedStateForAccountChange() {
         webFeedSessions.clear()
         recommendCursors.clear()
@@ -578,23 +623,27 @@ class HongguoApiClient(
         return changed
     }
 
-    private fun resolveWebFeedCookieHeader(): Pair<String, Boolean> {
+    private suspend fun resolveWebFeedCookieHeader(): Pair<String, Boolean> {
         val loggedCookie = currentCookieHeader()
         if (!loggedCookie.isNullOrBlank()) {
             return loggedCookie to true
         }
         ensureGuestWebCookiesLoaded()
         if (!guestWebCookieJar.containsKey("ttwid")) {
-            val bootstrapReq = Request.Builder()
-                .url(WEB_FEED_TAB_URL)
-                .header("User-Agent", WEB_FEED_CHROME_UA)
-                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                .get()
-                .build()
-            runCatching {
-                val client = httpClient.newBuilder().callTimeout(8_000L, TimeUnit.MILLISECONDS).build()
-                client.newCall(bootstrapReq).execute().use { resp ->
-                    absorbWebSetCookies(resp.headers("Set-Cookie"))
+            webBootstrapMutex.withLock {
+                if (!guestWebCookieJar.containsKey("ttwid")) {
+                    val bootstrapReq = Request.Builder()
+                        .url(WEB_FEED_TAB_URL)
+                        .header("User-Agent", WEB_FEED_CHROME_UA)
+                        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                        .get()
+                        .build()
+                    runCatching {
+                        val client = httpClient.newBuilder().callTimeout(8_000L, TimeUnit.MILLISECONDS).build()
+                        client.newCall(bootstrapReq).execute().use { resp ->
+                            absorbWebSetCookies(resp.headers("Set-Cookie"))
+                        }
+                    }
                 }
             }
         }
@@ -1166,16 +1215,19 @@ class HongguoApiClient(
         category: CatalogCategory,
         genre: String = "",
         page: Int = 1,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        sort: String = "hot_score",
+        genderFilter: String = "",
+        creationStatus: String = ""
     ): CatalogPageResult = withContext(Dispatchers.IO) {
-        val scopeKey = "${category.key}:$genre"
+        val scopeKey = "${category.key}:$genre:$sort:$genderFilter:$creationStatus"
         if (forceRefresh && page == 1) {
             catalogCursors.remove(scopeKey)
         }
         try {
-            fetchAppCatalog(category, genre, page, scopeKey)
+            fetchAppCatalog(category, genre, page, scopeKey, sort, genderFilter, creationStatus)
         } catch (e: Exception) {
-            if (page == 1 && !category.isRanking) {
+            if (page == 1 && !category.isRanking && sort == "hot_score" && genderFilter.isEmpty() && creationStatus.isEmpty()) {
                 fetchWebCatalog(category, genre, page)
             } else {
                 throw e
@@ -1187,7 +1239,10 @@ class HongguoApiClient(
         category: CatalogCategory,
         genre: String,
         page: Int,
-        scopeKey: String
+        scopeKey: String,
+        sort: String = "hot_score",
+        genderFilter: String = "",
+        creationStatus: String = ""
     ): CatalogPageResult {
         val cursors = catalogCursors.getOrPut(scopeKey) {
             mutableMapOf(1 to CursorState(0, ""))
@@ -1228,13 +1283,13 @@ class HongguoApiClient(
                     put("limit", 15)
                     put("select_items", JSONObject().apply {
                         put("genre", JSONArray(listOf(catPair.second)))
-                        put("sort", JSONArray(listOf("hot_score")))
+                        put("sort", JSONArray(listOf(sort.ifBlank { "hot_score" })))
                         put("category_dim_theme", if (genre.isNotEmpty()) JSONArray(listOf(genre)) else JSONArray())
                         put("category_dim_role", JSONArray())
                         put("category_dim_epoch", JSONArray())
-                        put("gender", JSONArray())
+                        put("gender", if (genderFilter.isNotBlank()) JSONArray(listOf(genderFilter)) else JSONArray())
                         put("online_time", JSONArray())
-                        put("creation_status", JSONArray())
+                        put("creation_status", if (creationStatus.isNotBlank()) JSONArray(listOf(creationStatus)) else JSONArray())
                     })
                     put("session_id", cursor.sessionId)
                     put("req_type", if (page == 1) "default" else "only_content")
@@ -1276,6 +1331,7 @@ class HongguoApiClient(
 
         val rows = ArrayList<JSONObject>()
         var genres = catalogGenres[category.key].orEmpty()
+        var filterGroups = catalogFilterGroups[category.key].orEmpty()
         val hasMore: Boolean
         val nextOffset: Int
         val nextSessionId: String
@@ -1302,10 +1358,12 @@ class HongguoApiClient(
             if (selectorRows != null && (page == 1 || selectorRows.length() > 0)) {
                 val extractedGenres = ArrayList<GenreItem>()
                 val seenSlugs = HashSet<String>()
+                val extractedGroups = ArrayList<CatalogFilterGroup>()
                 for (i in 0 until selectorRows.length()) {
                     val row = selectorRows.optJSONObject(i) ?: continue
-                    if (row.optString("type") == "category_dim_theme") {
-                        val items = row.optJSONArray("items") ?: continue
+                    val rowType = row.optString("type")
+                    val items = row.optJSONArray("items") ?: continue
+                    if (rowType == "category_dim_theme") {
                         for (j in 0 until items.length()) {
                             val item = items.optJSONObject(j) ?: continue
                             val slug = item.optString("selector_item_id")
@@ -1314,11 +1372,34 @@ class HongguoApiClient(
                                 extractedGenres.add(GenreItem(slug, label))
                             }
                         }
+                    } else if (rowType == "sort" || rowType == "gender" || rowType == "creation_status") {
+                        val opts = ArrayList<GenreItem>()
+                        val seenOpts = HashSet<String>()
+                        for (j in 0 until items.length()) {
+                            val item = items.optJSONObject(j) ?: continue
+                            val slug = item.optString("selector_item_id").trim()
+                            val label = cleanTitle(item.optString("show_name"))
+                            if (slug.isNotEmpty() && label.isNotEmpty() && seenOpts.add(slug)) {
+                                opts.add(GenreItem(slug, label))
+                            }
+                        }
+                        if (opts.size >= 2) {
+                            val groupLabel = when (rowType) {
+                                "sort" -> "排序"
+                                "gender" -> "频道"
+                                else -> "状态"
+                            }
+                            extractedGroups.add(CatalogFilterGroup(type = rowType, label = groupLabel, items = opts))
+                        }
                     }
                 }
                 if (extractedGenres.isNotEmpty()) {
                     genres = extractedGenres
                     catalogGenres[category.key] = genres
+                }
+                if (extractedGroups.isNotEmpty()) {
+                    filterGroups = extractedGroups
+                    catalogFilterGroups[category.key] = filterGroups
                 }
             }
             hasMore = data.optBoolean("has_more", false)
@@ -1388,6 +1469,7 @@ class HongguoApiClient(
         return CatalogPageResult(
             items = summaries,
             genres = genres,
+            filterGroups = filterGroups,
             page = page,
             hasMore = hasMore && page < 50 && cursors.containsKey(page + 1)
         )
@@ -1449,11 +1531,18 @@ class HongguoApiClient(
     fun parseSeriesIdFromInput(rawInput: String): String? {
         val trimmed = rawInput.trim()
         if (Regex("^\\d{6,30}$").matches(trimmed)) return trimmed
-        val httpMatch = Regex("https?://[^\\s]+").find(trimmed)?.value ?: return null
+        val httpMatch = Regex("https?://[^\\s]+").find(trimmed)?.value
+            ?.trimEnd(',', '.', ';', '!', '?', ')', ']', '}', '，', '。', '！', '？', '；', '、', '》', '」', '”', '’', '"', '\'')
+            ?: return null
         val url = httpMatch.toHttpUrlOrNull() ?: return null
-        if (!url.host.endsWith("hongguoduanju.com", ignoreCase = true)) return null
+        if (!url.host.equals("hongguoduanju.com", ignoreCase = true) &&
+            !url.host.endsWith(".hongguoduanju.com", ignoreCase = true)
+        ) {
+            return null
+        }
         url.queryParameter("series_id")?.takeIf { Regex("^\\d{6,30}$").matches(it) }?.let { return it }
-        Regex("^/player/(\\d{6,30})").find(url.encodedPath)?.groupValues?.getOrNull(1)?.let { return it }
+        url.queryParameter("book_id")?.takeIf { Regex("^\\d{6,30}$").matches(it) }?.let { return it }
+        Regex("^/(?:player|book|series)/(\\d{6,30})").find(url.encodedPath)?.groupValues?.getOrNull(1)?.let { return it }
         return null
     }
 
@@ -2057,7 +2146,7 @@ class HongguoApiClient(
                 playbackMutex.withLock {
                     val wait = playbackReadyAtMs - System.currentTimeMillis()
                     if (wait > 0) delay(wait)
-                    playbackReadyAtMs = System.currentTimeMillis() + 250L
+                    playbackReadyAtMs = System.currentTimeMillis() + 80L
                 }
             } finally {
                 foregroundPlaybackWaiters.decrementAndGet()
@@ -2134,25 +2223,118 @@ class HongguoApiClient(
             }
         }
 
+        val cascadeDeadlineMs = if (isBackground) Long.MAX_VALUE else System.currentTimeMillis() + 10_000L
+        fun remainingTimeoutMs(baseMs: Long): Long =
+            if (isBackground) baseMs else minOf(baseMs, (cascadeDeadlineMs - System.currentTimeMillis()).coerceAtLeast(1_500L))
+        fun budgetAvailable(): Boolean = isBackground || System.currentTimeMillis() < cascadeDeadlineMs
+
         val reqTimeoutMs = if (isBackground) 3_500L else 6_000L
         val tier1HostLimit = if (isBackground) 2 else 4
         val tier2HostLimit = if (isBackground) 1 else 3
         val tier3HostLimit = if (isBackground) 1 else 2
 
-        // Tier 1: Primary V5 POST /novel/player/video_model/v1/ with 7.4.5.32 profile
-        for (host in playbackHostSelector.orderedHosts(LegacySigner.PRELOAD_PLAYBACK_HOSTS, tier1HostLimit)) {
+        suspend fun tryTier1Host(host: String): EpisodePlayResult {
+            val signed = LegacySigner.buildV5PlaybackRequest(
+                payloadJson = singleVideoModelPayload,
+                identity = identity,
+                hostOverride = host,
+                cookieHeader = null,
+                apiPath = LegacySigner.VIDEO_MODEL_PATH,
+                currentAppProfile = true
+            )
+            val resp = executeSignedJson(signed, method = "POST", timeoutMs = remainingTimeoutMs(reqTimeoutMs))
+            return resolvePlayResponse(resp, vid, preferredQuality)
+        }
+
+        // Tier 1: Primary V5 POST /novel/player/video_model/v1/ with 7.4.5.32 profile (foreground hedged race at 1.2s)
+        val tier1Hosts = playbackHostSelector.orderedHosts(LegacySigner.PRELOAD_PLAYBACK_HOSTS, tier1HostLimit)
+        var tier1StartIdx = 0
+        if (!isBackground && tier1Hosts.size >= 2) {
+            val primaryHost = tier1Hosts[0]
+            val secondaryHost = tier1Hosts[1]
+            tier1StartIdx = 2
+            val hedgedWinner = coroutineScope {
+                val primaryStartMs = System.currentTimeMillis()
+                val primaryTask = async {
+                    try {
+                        Result.success(tryTier1Host(primaryHost))
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        Result.failure(e)
+                    }
+                }
+                val fastOutcome = withTimeoutOrNull(1_200L) { primaryTask.await() }
+                if (fastOutcome != null) {
+                    fastOutcome.getOrNull()?.let { result ->
+                        playbackHostSelector.recordSuccess(primaryHost, (System.currentTimeMillis() - primaryStartMs).coerceAtLeast(1L))
+                        return@coroutineScope result
+                    }
+                    fastOutcome.exceptionOrNull()?.let { err ->
+                        val ex = (err as? Exception) ?: RuntimeException(err)
+                        if (ex !is ByteVc2OnlyException && ex !is IncompleteEncryptionException) {
+                            playbackHostSelector.recordFailure(primaryHost)
+                        }
+                        recordPlaybackFailure(ex, allowRefresh = true, refreshOnBizUnavailable = true)
+                    }
+                    null
+                } else {
+                    val secondaryStartMs = System.currentTimeMillis()
+                    val secondaryTask = async {
+                        try {
+                            Result.success(tryTier1Host(secondaryHost))
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            Result.failure(e)
+                        }
+                    }
+                    val firstFinished = select {
+                        primaryTask.onAwait { true to it }
+                        secondaryTask.onAwait { false to it }
+                    }
+                    val (firstIsPrimary, firstOutcome) = firstFinished
+                    val firstHost = if (firstIsPrimary) primaryHost else secondaryHost
+                    val firstLatency = System.currentTimeMillis() - if (firstIsPrimary) primaryStartMs else secondaryStartMs
+                    val secondTask = if (firstIsPrimary) secondaryTask else primaryTask
+                    val secondHost = if (firstIsPrimary) secondaryHost else primaryHost
+                    val secondStart = if (firstIsPrimary) secondaryStartMs else primaryStartMs
+                    val winner = firstOutcome.getOrNull()
+                    if (winner != null) {
+                        secondTask.cancel()
+                        playbackHostSelector.recordSuccess(firstHost, firstLatency.coerceAtLeast(1L))
+                        return@coroutineScope winner
+                    }
+                    firstOutcome.exceptionOrNull()?.let { err ->
+                        val ex = (err as? Exception) ?: RuntimeException(err)
+                        if (ex !is ByteVc2OnlyException && ex !is IncompleteEncryptionException) {
+                            playbackHostSelector.recordFailure(firstHost)
+                        }
+                    }
+                    val secondOutcome = secondTask.await()
+                    val secondWinner = secondOutcome.getOrNull()
+                    if (secondWinner != null) {
+                        playbackHostSelector.recordSuccess(secondHost, (System.currentTimeMillis() - secondStart).coerceAtLeast(1L))
+                        return@coroutineScope secondWinner
+                    }
+                    secondOutcome.exceptionOrNull()?.let { err ->
+                        val ex = (err as? Exception) ?: RuntimeException(err)
+                        if (ex !is ByteVc2OnlyException && ex !is IncompleteEncryptionException) {
+                            playbackHostSelector.recordFailure(secondHost)
+                        }
+                        recordPlaybackFailure(ex, allowRefresh = true, refreshOnBizUnavailable = true)
+                    }
+                    null
+                }
+            }
+            if (hedgedWinner != null) {
+                return@withContext hedgedWinner
+            }
+        }
+        for (i in tier1StartIdx until tier1Hosts.size) {
+            if (!budgetAvailable()) break
+            val host = tier1Hosts[i]
             val startMs = System.currentTimeMillis()
             try {
-                val signed = LegacySigner.buildV5PlaybackRequest(
-                    payloadJson = singleVideoModelPayload,
-                    identity = identity,
-                    hostOverride = host,
-                    cookieHeader = null,
-                    apiPath = LegacySigner.VIDEO_MODEL_PATH,
-                    currentAppProfile = true
-                )
-                val resp = executeSignedJson(signed, method = "POST", timeoutMs = reqTimeoutMs)
-                val result = resolvePlayResponse(resp, vid, preferredQuality)
+                val result = tryTier1Host(host)
                 playbackHostSelector.recordSuccess(host, (System.currentTimeMillis() - startMs).coerceAtLeast(1L))
                 return@withContext result
             } catch (e: Exception) {
@@ -2164,8 +2346,9 @@ class HongguoApiClient(
         }
 
         // Tier 2: V5 GET /novel/player/video_model/v1/ single-video fallback
-        if (!v5ReturnedDataButUnusable) {
+        if (!v5ReturnedDataButUnusable && budgetAvailable()) {
             for (host in playbackHostSelector.orderedHosts(LegacySigner.PRELOAD_PLAYBACK_HOSTS, tier2HostLimit)) {
+                if (!budgetAvailable()) break
                 val startMs = System.currentTimeMillis()
                 try {
                     val signed = LegacySigner.buildV5SingleVideoModelGetRequest(
@@ -2174,7 +2357,7 @@ class HongguoApiClient(
                         hostOverride = host,
                         cookieHeader = null
                     )
-                    val resp = executeSignedJson(signed, method = "GET", timeoutMs = reqTimeoutMs)
+                    val resp = executeSignedJson(signed, method = "GET", timeoutMs = remainingTimeoutMs(reqTimeoutMs))
                     val result = resolvePlayResponse(resp, vid, preferredQuality)
                     playbackHostSelector.recordSuccess(host, (System.currentTimeMillis() - startMs).coerceAtLeast(1L))
                     return@withContext result
@@ -2188,8 +2371,9 @@ class HongguoApiClient(
         }
 
         // Tier 3: V5 POST preload/v1 fallback
-        if (!v5ReturnedDataButUnusable) {
+        if (!v5ReturnedDataButUnusable && budgetAvailable()) {
             for (host in playbackHostSelector.orderedHosts(LegacySigner.PRELOAD_PLAYBACK_HOSTS, tier3HostLimit)) {
+                if (!budgetAvailable()) break
                 val startMs = System.currentTimeMillis()
                 try {
                     val signed = LegacySigner.buildV5PlaybackRequest(
@@ -2200,7 +2384,7 @@ class HongguoApiClient(
                         apiPath = LegacySigner.PRELOAD_PLAYBACK_PATH,
                         currentAppProfile = true
                     )
-                    val resp = executeSignedJson(signed, method = "POST", timeoutMs = reqTimeoutMs)
+                    val resp = executeSignedJson(signed, method = "POST", timeoutMs = remainingTimeoutMs(reqTimeoutMs))
                     val result = resolvePlayResponse(resp, vid, preferredQuality)
                     playbackHostSelector.recordSuccess(host, (System.currentTimeMillis() - startMs).coerceAtLeast(1L))
                     return@withContext result
@@ -2214,8 +2398,9 @@ class HongguoApiClient(
         }
 
         // Tier 4: Bodyless V5 GET on video_tab fallback (foreground only to avoid background rate-limit storms)
-        if (!isBackground && !v5ReturnedDataButUnusable) {
+        if (!isBackground && !v5ReturnedDataButUnusable && budgetAvailable()) {
             for (host in playbackHostSelector.orderedHosts(LegacySigner.VIDEO_TAB_HOSTS, 2)) {
+                if (!budgetAvailable()) break
                 val startMs = System.currentTimeMillis()
                 try {
                     val signed = LegacySigner.buildV5VideoTabRequest(
@@ -2224,7 +2409,7 @@ class HongguoApiClient(
                         hostOverride = host,
                         cookieHeader = null
                     )
-                    val resp = executeSignedJson(signed, method = "GET", timeoutMs = 6_000L)
+                    val resp = executeSignedJson(signed, method = "GET", timeoutMs = remainingTimeoutMs(6_000L))
                     val result = resolvePlayResponse(resp, vid, preferredQuality)
                     playbackHostSelector.recordSuccess(host, (System.currentTimeMillis() - startMs).coerceAtLeast(1L))
                     return@withContext result
@@ -2246,8 +2431,9 @@ class HongguoApiClient(
         }
 
         // Tier 6: App Legacy API only if V5 suffered transport/empty failures (foreground only)
-        if (!isBackground && !v5ReturnedDataButUnusable) {
+        if (!isBackground && !v5ReturnedDataButUnusable && budgetAvailable()) {
             for (host in playbackHostSelector.orderedHosts(LegacySigner.PLAYBACK_HOSTS, 2)) {
+                if (!budgetAvailable()) break
                 val startMs = System.currentTimeMillis()
                 try {
                     val signed = LegacySigner.buildLegacyPlaybackRequest(
@@ -2256,7 +2442,7 @@ class HongguoApiClient(
                         hostOverride = host,
                         cookieHeader = null
                     )
-                    val resp = executeSignedJson(signed, method = "POST", timeoutMs = 6_000L)
+                    val resp = executeSignedJson(signed, method = "POST", timeoutMs = remainingTimeoutMs(6_000L))
                     val result = resolvePlayResponse(resp, vid, preferredQuality)
                     playbackHostSelector.recordSuccess(host, (System.currentTimeMillis() - startMs).coerceAtLeast(1L))
                     return@withContext result

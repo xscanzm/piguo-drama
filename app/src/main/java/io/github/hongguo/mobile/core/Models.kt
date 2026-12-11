@@ -96,13 +96,20 @@ data class GenreItem(
     val label: String
 )
 
+data class CatalogFilterGroup(
+    val type: String,
+    val label: String,
+    val items: List<GenreItem>
+)
+
 data class CatalogPageResult(
     val items: List<DramaSummary>,
     val genres: List<GenreItem>,
     val page: Int,
     val hasMore: Boolean,
     val source: String = "web_feed",
-    val retryAfterSec: Int? = null
+    val retryAfterSec: Int? = null,
+    val filterGroups: List<CatalogFilterGroup> = emptyList()
 )
 
 data class SearchCursor(
@@ -182,7 +189,19 @@ data class FavoriteEntry(
     val cover: String = "",
     val totalEpisodes: Int = 0,
     val description: String = "",
-    val addedAt: Long = System.currentTimeMillis()
+    val addedAt: Long = System.currentTimeMillis(),
+    val lastKnownEpisodes: Int = 0,
+    val hasNewUpdate: Boolean = false,
+    val lastCheckedAtMs: Long = 0L
+)
+
+@Serializable
+data class OfflinePinEntry(
+    val seriesId: String,
+    val vid: String,
+    val qualityKey: String,
+    val episodeIndex: Int = 1,
+    val pinnedAt: Long = System.currentTimeMillis()
 )
 
 @Serializable
@@ -198,7 +217,10 @@ data class UserSettings(
     val fitModeUserChosen: Boolean = false,
     val backgroundAudioPlay: Boolean = false,
     val autoResumeOnLaunch: Boolean = true,
-    val autoCleanFullSeriesPlayer: Boolean = true
+    val autoCleanFullSeriesPlayer: Boolean = true,
+    val autoPipOnLeave: Boolean = true,
+    val skipEndingSec: Int = 0,
+    val showAutoCleanProgressLine: Boolean = true
 )
 
 @Serializable

@@ -2,7 +2,6 @@
 package io.github.hongguo.mobile.core
 
 import android.content.Context
-import android.util.AtomicFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -15,14 +14,16 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
-import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 
-class LocalStore(context: Context) {
+class LocalStore(private val dir: File) {
+    constructor(context: Context) : this(File(context.filesDir, "hongguo_store"))
+
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val fileWriteLock = Any()
+    private val fileLocks = ConcurrentHashMap<String, Any>()
     private val pendingFileWrites = ConcurrentHashMap<String, Job>()
+
     @Volatile
     private var historyWriteJob: Job? = null
     @Volatile
@@ -32,19 +33,55 @@ class LocalStore(context: Context) {
     @Volatile
     private var resumeWriteJob: Job? = null
 
-    private val dir = File(context.filesDir, "hongguo_store").apply { mkdirs() }
-    private val historyFile = File(dir, "watch_history.json")
-    private val favoritesFile = File(dir, "favorites.json")
+    init {
+        ensureWritableDir(dir)
+    }
+
+    // Global files (shared across accounts)
     private val settingsFile = File(dir, "settings.json")
     private val authFile = File(dir, "auth_session.json")
-    private val feedPrefsFile = File(dir, "feed_preferences.json")
-    private val searchHistoryFile = File(dir, "search_history.json")
-    private val resumeFile = File(dir, "resume_playback.json")
     private val webGuestCookiesFile = File(dir, "web_guest_cookies.json")
-    private val seenFeedStore = SeenFeedStore(File(dir, "seen_feed.json"))
-    private val warmFeedStore = FeedWarmCacheStore(File(dir, "warm_feed_cache.json"), persistOnWrite = false)
+    private val searchHistoryFile = File(dir, "search_history.json")
 
-    private val _seenFeedCount = MutableStateFlow(seenFeedStore.countWithin())
+    private val _settings = MutableStateFlow(loadSettings())
+    val settings: StateFlow<UserSettings> = _settings.asStateFlow()
+
+    private val _authSession = MutableStateFlow(loadAuthSession())
+    val authSession: StateFlow<AuthSession?> = _authSession.asStateFlow()
+
+    private val _searchHistory = MutableStateFlow(loadList<String>(searchHistoryFile))
+    val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
+
+    // Account-scoped directory and files
+    @Volatile
+    private var currentAccountKey: String = sanitizeAccountKey(_authSession.value?.profile?.userId)
+    @Volatile
+    private var accountDir: File = accountDirFor(currentAccountKey).also {
+        ensureWritableDir(it)
+        migrateLegacyAccountFilesIfNeeded(it)
+    }
+
+    @Volatile
+    private var historyFile = File(accountDir, "watch_history.json")
+    @Volatile
+    private var favoritesFile = File(accountDir, "favorites.json")
+    @Volatile
+    private var feedPrefsFile = File(accountDir, "feed_preferences.json")
+    @Volatile
+    private var resumeFile = File(accountDir, "resume_playback.json")
+    @Volatile
+    private var offlinePinsFile = File(accountDir, "offline_pins.json")
+
+    private val seenFeedStore = SeenFeedStore(
+        file = File(accountDir, "seen_feed.json"),
+        deferLoad = true
+    )
+    private val warmFeedStore = FeedWarmCacheStore(
+        file = File(accountDir, "warm_feed_cache.json"),
+        persistOnWrite = false
+    )
+
+    private val _seenFeedCount = MutableStateFlow(0)
     val seenFeedCount: StateFlow<Int> = _seenFeedCount.asStateFlow()
 
     private val _warmFeedCount = MutableStateFlow(warmFeedStore.size())
@@ -56,32 +93,71 @@ class LocalStore(context: Context) {
     private val _favorites = MutableStateFlow(loadList<FavoriteEntry>(favoritesFile))
     val favorites: StateFlow<List<FavoriteEntry>> = _favorites.asStateFlow()
 
-    private val _settings = MutableStateFlow(loadSettings())
-    val settings: StateFlow<UserSettings> = _settings.asStateFlow()
-
-    private val _authSession = MutableStateFlow(loadAuthSession())
-    val authSession: StateFlow<AuthSession?> = _authSession.asStateFlow()
-
     private val _feedPreferences = MutableStateFlow(loadFeedPreferences())
     val feedPreferences: StateFlow<FeedPreferences> = _feedPreferences.asStateFlow()
-
-    private val _searchHistory = MutableStateFlow(loadList<String>(searchHistoryFile))
-    val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
 
     private val _resumePlayback = MutableStateFlow(loadResumePlayback())
     val resumePlayback: StateFlow<ResumePlaybackState?> = _resumePlayback.asStateFlow()
 
+    private val _offlinePins = MutableStateFlow(loadList<OfflinePinEntry>(offlinePinsFile))
+    val offlinePins: StateFlow<List<OfflinePinEntry>> = _offlinePins.asStateFlow()
+
+    init {
+        ioScope.launch {
+            seenFeedStore.ensureLoaded()
+            _seenFeedCount.value = seenFeedStore.countWithin()
+        }
+    }
+
+    private fun sanitizeAccountKey(rawUserId: String?): String {
+        val clean = rawUserId?.trim().orEmpty()
+        if (clean.isEmpty()) return "guest"
+        return clean.replace(Regex("[^A-Za-z0-9._-]"), "_")
+    }
+
+    private fun accountDirFor(accountKey: String): File =
+        File(File(dir, "accounts"), accountKey)
+
+    private fun migrateLegacyAccountFilesIfNeeded(targetDir: File) {
+        val accountFiles = listOf(
+            "watch_history.json",
+            "favorites.json",
+            "feed_preferences.json",
+            "resume_playback.json",
+            "seen_feed.json",
+            "warm_feed_cache.json"
+        )
+        for (name in accountFiles) {
+            val legacy = File(dir, name)
+            val target = File(targetDir, name)
+            val legacySafe = SafeAtomicFile(legacy)
+            val targetSafe = SafeAtomicFile(target)
+            if (legacySafe.exists() && !targetSafe.exists()) {
+                val raw = legacySafe.readTextOrNull()
+                if (raw != null) {
+                    runCatching {
+                        targetSafe.writeText(raw)
+                        legacySafe.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun lockFor(file: File): Any =
+        fileLocks.computeIfAbsent(file.absolutePath) { Any() }
+
     private inline fun <reified T> loadList(file: File): List<T> {
-        if (!file.exists()) return emptyList()
+        val raw = SafeAtomicFile(file).readTextOrNull() ?: return emptyList()
         return runCatching {
-            json.decodeFromString<List<T>>(file.readText(StandardCharsets.UTF_8))
+            json.decodeFromString<List<T>>(raw)
         }.getOrDefault(emptyList())
     }
 
     private fun loadSettings(): UserSettings {
-        if (!settingsFile.exists()) return UserSettings()
+        val raw = SafeAtomicFile(settingsFile).readTextOrNull() ?: return UserSettings()
         return runCatching {
-            val loaded = json.decodeFromString<UserSettings>(settingsFile.readText(StandardCharsets.UTF_8))
+            val loaded = json.decodeFromString<UserSettings>(raw)
             if (!loaded.fitModeUserChosen && loaded.fitModeFill) {
                 loaded.copy(fitModeFill = false)
             } else {
@@ -91,61 +167,98 @@ class LocalStore(context: Context) {
     }
 
     private fun loadAuthSession(): AuthSession? {
-        if (!authFile.exists()) return null
+        val stored = SafeAtomicFile(authFile).readTextOrNull() ?: return null
+        val decrypted = AuthSecretCipher.decryptIfNeeded(stored) ?: return null
         return runCatching {
-            json.decodeFromString<AuthSession>(authFile.readText(StandardCharsets.UTF_8))
+            json.decodeFromString<AuthSession>(decrypted)
         }.getOrNull()
     }
 
     private fun loadFeedPreferences(): FeedPreferences {
-        if (!feedPrefsFile.exists()) return FeedPreferences()
+        val raw = SafeAtomicFile(feedPrefsFile).readTextOrNull() ?: return FeedPreferences()
         return runCatching {
-            json.decodeFromString<FeedPreferences>(feedPrefsFile.readText(StandardCharsets.UTF_8))
+            json.decodeFromString<FeedPreferences>(raw)
         }.getOrDefault(FeedPreferences())
     }
 
     private fun loadResumePlayback(): ResumePlaybackState? {
-        if (!resumeFile.exists()) return null
+        val raw = SafeAtomicFile(resumeFile).readTextOrNull() ?: return null
+        if (raw.isBlank()) return null
         return runCatching {
-            json.decodeFromString<ResumePlaybackState>(resumeFile.readText(StandardCharsets.UTF_8))
+            json.decodeFromString<ResumePlaybackState>(raw)
         }.getOrNull()
     }
 
     private fun writeAtomicLocked(file: File, content: String) {
-        synchronized(fileWriteLock) {
-            file.parentFile?.let { ensureWritableDir(it) }
-            val atomic = AtomicFile(file)
-            val fos = atomic.startWrite()
-            try {
-                fos.write(content.toByteArray(StandardCharsets.UTF_8))
-                atomic.finishWrite(fos)
-            } catch (e: Throwable) {
-                atomic.failWrite(fos)
-                throw e
-            }
+        synchronized(lockFor(file)) {
+            SafeAtomicFile(file).writeText(content)
         }
     }
 
-    private fun persistLatestAsync(file: File, snapshotProvider: () -> String) {
-        val key = file.name
+    private fun deleteAtomicLocked(file: File) {
+        synchronized(lockFor(file)) {
+            SafeAtomicFile(file).delete()
+        }
+    }
+
+    private fun persistLatestAsync(file: File, snapshotProvider: () -> String?) {
+        val key = file.absolutePath
         pendingFileWrites[key]?.cancel()
         val job = ioScope.launch {
             runCatching {
-                synchronized(fileWriteLock) {
+                synchronized(lockFor(file)) {
                     val content = snapshotProvider()
-                    val atomic = AtomicFile(file)
-                    val fos = atomic.startWrite()
-                    try {
-                        fos.write(content.toByteArray(StandardCharsets.UTF_8))
-                        atomic.finishWrite(fos)
-                    } catch (e: Throwable) {
-                        atomic.failWrite(fos)
-                        throw e
+                    if (content == null) {
+                        SafeAtomicFile(file).delete()
+                    } else {
+                        SafeAtomicFile(file).writeText(content)
                     }
                 }
             }
         }
         pendingFileWrites[key] = job
+    }
+
+    private fun switchAccountScopeLocked(nextAccountKey: String) {
+        if (currentAccountKey == nextAccountKey) return
+        historyWriteJob?.cancel()
+        historyWriteJob = null
+        seenWriteJob?.cancel()
+        seenWriteJob = null
+        warmWriteJob?.cancel()
+        warmWriteJob = null
+        resumeWriteJob?.cancel()
+        resumeWriteJob = null
+
+        pendingFileWrites.remove(historyFile.absolutePath)?.cancel()
+        pendingFileWrites.remove(resumeFile.absolutePath)?.cancel()
+        writeAtomicLocked(historyFile, json.encodeToString(_history.value))
+        val oldResume = _resumePlayback.value
+        if (oldResume != null) {
+            writeAtomicLocked(resumeFile, json.encodeToString(oldResume))
+        } else {
+            deleteAtomicLocked(resumeFile)
+        }
+        seenFeedStore.flush()
+        warmFeedStore.flush()
+
+        currentAccountKey = nextAccountKey
+        accountDir = accountDirFor(nextAccountKey).also { ensureWritableDir(it) }
+        historyFile = File(accountDir, "watch_history.json")
+        favoritesFile = File(accountDir, "favorites.json")
+        feedPrefsFile = File(accountDir, "feed_preferences.json")
+        resumeFile = File(accountDir, "resume_playback.json")
+        offlinePinsFile = File(accountDir, "offline_pins.json")
+
+        _history.value = loadList(historyFile)
+        _favorites.value = loadList(favoritesFile)
+        _feedPreferences.value = loadFeedPreferences()
+        _resumePlayback.value = loadResumePlayback()
+        _offlinePins.value = loadList(offlinePinsFile)
+        seenFeedStore.switchFile(File(accountDir, "seen_feed.json"))
+        warmFeedStore.switchFile(File(accountDir, "warm_feed_cache.json"))
+        _seenFeedCount.value = seenFeedStore.countWithin()
+        _warmFeedCount.value = warmFeedStore.size()
     }
 
     @Synchronized
@@ -170,17 +283,21 @@ class LocalStore(context: Context) {
         )
         val next = (listOf(entry) + _history.value.filter { it.seriesId != seriesId }).take(150)
         _history.value = next
+        val targetFile = historyFile
         historyWriteJob?.cancel()
         historyWriteJob = ioScope.launch {
             delay(5000L)
-            persistLatestAsync(historyFile) { json.encodeToString(_history.value) }
+            persistLatestAsync(targetFile) { json.encodeToString(_history.value) }
         }
     }
 
+    @Synchronized
     fun flushWatchHistory() {
         historyWriteJob?.cancel()
         historyWriteJob = null
-        persistLatestAsync(historyFile) { json.encodeToString(_history.value) }
+        val targetFile = historyFile
+        val snapshot = json.encodeToString(_history.value)
+        persistLatestAsync(targetFile) { snapshot }
     }
 
     fun getLastWatchEntry(seriesId: String): WatchHistoryEntry? =
@@ -191,7 +308,8 @@ class LocalStore(context: Context) {
         val next = _history.value.filter { it.seriesId != seriesId }
         _history.value = next
         historyWriteJob?.cancel()
-        persistLatestAsync(historyFile) { json.encodeToString(_history.value) }
+        val targetFile = historyFile
+        persistLatestAsync(targetFile) { json.encodeToString(_history.value) }
     }
 
     @Synchronized
@@ -199,7 +317,8 @@ class LocalStore(context: Context) {
         if (_history.value.isEmpty()) return
         _history.value = emptyList()
         historyWriteJob?.cancel()
-        persistLatestAsync(historyFile) { json.encodeToString(_history.value) }
+        val targetFile = historyFile
+        persistLatestAsync(targetFile) { json.encodeToString(_history.value) }
     }
 
     @Synchronized
@@ -211,7 +330,8 @@ class LocalStore(context: Context) {
             .take(150)
         _history.value = next
         historyWriteJob?.cancel()
-        persistLatestAsync(historyFile) { json.encodeToString(_history.value) }
+        val targetFile = historyFile
+        persistLatestAsync(targetFile) { json.encodeToString(_history.value) }
     }
 
     @Synchronized
@@ -226,13 +346,66 @@ class LocalStore(context: Context) {
                     title = detail.title,
                     cover = detail.cover,
                     totalEpisodes = detail.episodeCount,
-                    description = detail.description
+                    description = detail.description,
+                    lastKnownEpisodes = detail.episodeCount
                 )
             ) + _favorites.value
         }
         _favorites.value = next
-        persistLatestAsync(favoritesFile) { json.encodeToString(_favorites.value) }
+        val targetFile = favoritesFile
+        persistLatestAsync(targetFile) { json.encodeToString(_favorites.value) }
         return !exists
+    }
+
+    @Synchronized
+    fun markFavoriteUpdateChecked(
+        seriesId: String,
+        latestEpisodeCount: Int,
+        checkedAtMs: Long = System.currentTimeMillis()
+    ) {
+        if (latestEpisodeCount <= 0) return
+        var changed = false
+        val next = _favorites.value.map { fav ->
+            if (fav.seriesId != seriesId) {
+                fav
+            } else {
+                val baseline = maxOf(fav.lastKnownEpisodes, fav.totalEpisodes)
+                val hasNew = baseline > 0 && latestEpisodeCount > baseline
+                changed = true
+                fav.copy(
+                    totalEpisodes = maxOf(fav.totalEpisodes, latestEpisodeCount),
+                    lastKnownEpisodes = maxOf(fav.lastKnownEpisodes, fav.totalEpisodes),
+                    hasNewUpdate = fav.hasNewUpdate || hasNew,
+                    lastCheckedAtMs = checkedAtMs
+                )
+            }
+        }
+        if (changed) {
+            _favorites.value = next
+            val targetFile = favoritesFile
+            persistLatestAsync(targetFile) { json.encodeToString(_favorites.value) }
+        }
+    }
+
+    @Synchronized
+    fun clearFavoriteNewBadge(seriesId: String) {
+        var changed = false
+        val next = _favorites.value.map { fav ->
+            if (fav.seriesId == seriesId && (fav.hasNewUpdate || fav.lastKnownEpisodes < fav.totalEpisodes)) {
+                changed = true
+                fav.copy(
+                    lastKnownEpisodes = maxOf(fav.lastKnownEpisodes, fav.totalEpisodes),
+                    hasNewUpdate = false
+                )
+            } else {
+                fav
+            }
+        }
+        if (changed) {
+            _favorites.value = next
+            val targetFile = favoritesFile
+            persistLatestAsync(targetFile) { json.encodeToString(_favorites.value) }
+        }
     }
 
     fun isFavorite(seriesId: String): Boolean =
@@ -247,31 +420,27 @@ class LocalStore(context: Context) {
 
     @Synchronized
     fun saveAuthSession(session: AuthSession) {
-        val prevUserId = _authSession.value?.profile?.userId?.trim().orEmpty()
-        val nextUserId = session.profile.userId.trim()
+        val nextKey = sanitizeAccountKey(session.profile.userId)
         _authSession.value = session
-        writeAtomicLocked(authFile, json.encodeToString(session))
-        if (prevUserId != nextUserId) {
-            clearWarmFeedCache()
-        }
+        val encoded = json.encodeToString(session)
+        writeAtomicLocked(authFile, AuthSecretCipher.encryptIfAvailable(encoded))
+        switchAccountScopeLocked(nextKey)
     }
 
     @Synchronized
     fun clearAuthSession() {
         _authSession.value = null
-        synchronized(fileWriteLock) {
-            if (authFile.exists()) authFile.delete()
-        }
-        clearWarmFeedCache()
+        pendingFileWrites.remove(authFile.absolutePath)?.cancel()
+        deleteAtomicLocked(authFile)
+        switchAccountScopeLocked("guest")
     }
 
-    fun activeAccountKey(): String =
-        _authSession.value?.profile?.userId?.trim()?.takeIf { it.isNotEmpty() } ?: "guest"
+    fun activeAccountKey(): String = currentAccountKey
 
     fun loadWebGuestCookies(): Map<String, String> {
-        if (!webGuestCookiesFile.exists()) return emptyMap()
+        val raw = SafeAtomicFile(webGuestCookiesFile).readTextOrNull() ?: return emptyMap()
         return runCatching {
-            json.decodeFromString<Map<String, String>>(webGuestCookiesFile.readText(StandardCharsets.UTF_8))
+            json.decodeFromString<Map<String, String>>(raw)
         }.getOrDefault(emptyMap())
     }
 
@@ -298,7 +467,8 @@ class LocalStore(context: Context) {
         }
         val next = cur.copy(dislikedSeriesIds = nextIds, dislikedRecFilters = nextFilters)
         _feedPreferences.value = next
-        persistLatestAsync(feedPrefsFile) { json.encodeToString(_feedPreferences.value) }
+        val targetFile = feedPrefsFile
+        persistLatestAsync(targetFile) { json.encodeToString(_feedPreferences.value) }
         removeWarmFeedEntry(seriesId)
     }
 
@@ -315,7 +485,8 @@ class LocalStore(context: Context) {
         if (nextIds.size == cur.dislikedSeriesIds.size && nextFilters.size == cur.dislikedRecFilters.size) return
         val next = cur.copy(dislikedSeriesIds = nextIds, dislikedRecFilters = nextFilters)
         _feedPreferences.value = next
-        persistLatestAsync(feedPrefsFile) { json.encodeToString(_feedPreferences.value) }
+        val targetFile = feedPrefsFile
+        persistLatestAsync(targetFile) { json.encodeToString(_feedPreferences.value) }
     }
 
     fun markFeedSeen(seriesId: String, recFilterInfo: String = "") {
@@ -351,9 +522,50 @@ class LocalStore(context: Context) {
 
     fun warmProtectedCacheFilenames(): Set<String> {
         val base = warmFeedStore.protectedFilenames()
-        val resume = _resumePlayback.value ?: return base
-        if (resume.vid.isBlank()) return base
-        return base + "${resume.vid}_${resume.qualityKey}.mp4"
+        val resume = _resumePlayback.value
+        val resumeSet = if (resume != null && resume.vid.isNotBlank()) {
+            base + "${resume.vid}_${resume.qualityKey}.mp4"
+        } else {
+            base
+        }
+        return resumeSet + offlinePinnedFilenames()
+    }
+
+    fun offlinePinnedFilenames(): Set<String> =
+        _offlinePins.value.mapTo(HashSet()) { "${it.vid}_${it.qualityKey}.mp4" }
+
+    @Synchronized
+    fun addOfflinePins(entries: List<OfflinePinEntry>) {
+        if (entries.isEmpty()) return
+        val existingByKey = LinkedHashMap<String, OfflinePinEntry>()
+        for (e in _offlinePins.value) {
+            existingByKey["${e.vid}_${e.qualityKey}"] = e
+        }
+        for (e in entries) {
+            if (e.vid.isNotBlank() && e.qualityKey.isNotBlank()) {
+                existingByKey["${e.vid}_${e.qualityKey}"] = e
+            }
+        }
+        _offlinePins.value = existingByKey.values.toList().takeLast(300)
+        val targetFile = offlinePinsFile
+        persistLatestAsync(targetFile) { json.encodeToString(_offlinePins.value) }
+    }
+
+    @Synchronized
+    fun removeOfflinePinsForSeries(seriesId: String) {
+        val next = _offlinePins.value.filter { it.seriesId != seriesId }
+        if (next.size == _offlinePins.value.size) return
+        _offlinePins.value = next
+        val targetFile = offlinePinsFile
+        persistLatestAsync(targetFile) { json.encodeToString(_offlinePins.value) }
+    }
+
+    @Synchronized
+    fun clearOfflinePins() {
+        if (_offlinePins.value.isEmpty()) return
+        _offlinePins.value = emptyList()
+        val targetFile = offlinePinsFile
+        persistLatestAsync(targetFile) { json.encodeToString(_offlinePins.value) }
     }
 
     @Synchronized
@@ -366,12 +578,12 @@ class LocalStore(context: Context) {
             return
         }
         _resumePlayback.value = state
+        val targetFile = resumeFile
         resumeWriteJob?.cancel()
         resumeWriteJob = ioScope.launch {
             delay(2_000L)
-            persistLatestAsync(resumeFile) {
-                val cur = _resumePlayback.value
-                if (cur != null) json.encodeToString(cur) else ""
+            persistLatestAsync(targetFile) {
+                _resumePlayback.value?.let { json.encodeToString(it) }
             }
         }
     }
@@ -381,26 +593,17 @@ class LocalStore(context: Context) {
         resumeWriteJob?.cancel()
         resumeWriteJob = null
         _resumePlayback.value = null
-        pendingFileWrites.remove(resumeFile.name)?.cancel()
-        ioScope.launch {
-            synchronized(fileWriteLock) {
-                if (resumeFile.exists()) resumeFile.delete()
-            }
-        }
+        val targetFile = resumeFile
+        persistLatestAsync(targetFile) { null }
     }
 
+    @Synchronized
     fun flushResumePlayback() {
         resumeWriteJob?.cancel()
         resumeWriteJob = null
+        val targetFile = resumeFile
         val snapshot = _resumePlayback.value
-        if (snapshot != null) {
-            persistLatestAsync(resumeFile) {
-                val cur = _resumePlayback.value
-                if (cur != null) json.encodeToString(cur) else ""
-            }
-        } else {
-            clearResumePlayback()
-        }
+        persistLatestAsync(targetFile) { snapshot?.let { json.encodeToString(it) } }
     }
 
     fun upsertWarmFeedEntry(entry: WarmFeedEntry) {
@@ -478,7 +681,7 @@ class LocalStore(context: Context) {
 
     fun recentSeenSeriesIdsSnapshot(limit: Int = 120): Set<String> = seenFeedStore.recentSeenIdsSnapshot(limit)
 
-    fun recentSeenRecFilters(limit: Int = 30): List<String> = seenFeedStore.recentRecFilters(limit)
+    fun recentRecFilters(limit: Int = 30): List<String> = seenFeedStore.recentRecFilters(limit)
 
     fun clearSeenFeed() {
         seenFeedStore.clear()
@@ -498,7 +701,8 @@ class LocalStore(context: Context) {
         val nextTags = (listOf(clean) + cur.dislikedTags.filter { it != clean }).take(50)
         val next = cur.copy(dislikedTags = nextTags)
         _feedPreferences.value = next
-        persistLatestAsync(feedPrefsFile) { json.encodeToString(_feedPreferences.value) }
+        val targetFile = feedPrefsFile
+        persistLatestAsync(targetFile) { json.encodeToString(_feedPreferences.value) }
     }
 
     @Synchronized
@@ -508,14 +712,16 @@ class LocalStore(context: Context) {
         if (nextTags.size == cur.dislikedTags.size) return
         val next = cur.copy(dislikedTags = nextTags)
         _feedPreferences.value = next
-        persistLatestAsync(feedPrefsFile) { json.encodeToString(_feedPreferences.value) }
+        val targetFile = feedPrefsFile
+        persistLatestAsync(targetFile) { json.encodeToString(_feedPreferences.value) }
     }
 
     @Synchronized
     fun clearDislikes() {
         val next = FeedPreferences()
         _feedPreferences.value = next
-        persistLatestAsync(feedPrefsFile) { json.encodeToString(_feedPreferences.value) }
+        val targetFile = feedPrefsFile
+        persistLatestAsync(targetFile) { json.encodeToString(_feedPreferences.value) }
     }
 
     @Synchronized
@@ -554,7 +760,8 @@ class LocalStore(context: Context) {
         val sorted = merged.values.sortedByDescending { it.updatedAt }.take(150)
         _history.value = sorted
         historyWriteJob?.cancel()
-        persistLatestAsync(historyFile) { json.encodeToString(_history.value) }
+        val targetFile = historyFile
+        persistLatestAsync(targetFile) { json.encodeToString(_history.value) }
     }
 
     @Synchronized
@@ -565,6 +772,32 @@ class LocalStore(context: Context) {
         if (additions.isEmpty()) return
         val next = (_favorites.value + additions).sortedByDescending { it.addedAt }
         _favorites.value = next
-        persistLatestAsync(favoritesFile) { json.encodeToString(_favorites.value) }
+        val targetFile = favoritesFile
+        persistLatestAsync(targetFile) { json.encodeToString(_favorites.value) }
+    }
+
+    @Synchronized
+    fun mergeFeedPreferences(incoming: FeedPreferences) {
+        val cur = _feedPreferences.value
+        val mergedIds = (cur.dislikedSeriesIds + incoming.dislikedSeriesIds).distinct().take(500)
+        val mergedTags = (cur.dislikedTags + incoming.dislikedTags).distinct().take(50)
+        val mergedFilters = (cur.dislikedRecFilters + incoming.dislikedRecFilters).distinct().take(100)
+        _feedPreferences.value = FeedPreferences(
+            dislikedSeriesIds = mergedIds,
+            dislikedTags = mergedTags,
+            dislikedRecFilters = mergedFilters
+        )
+        val targetFile = feedPrefsFile
+        persistLatestAsync(targetFile) { json.encodeToString(_feedPreferences.value) }
+    }
+
+    @Synchronized
+    fun mergeSearchHistory(keywords: List<String>) {
+        if (keywords.isEmpty()) return
+        val merged = (_searchHistory.value + keywords.map { it.trim() }.filter { it.isNotEmpty() })
+            .distinct()
+            .take(15)
+        _searchHistory.value = merged
+        persistLatestAsync(searchHistoryFile) { json.encodeToString(_searchHistory.value) }
     }
 }

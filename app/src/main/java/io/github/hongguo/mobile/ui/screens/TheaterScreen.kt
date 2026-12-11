@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.hongguo.mobile.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,12 +34,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -52,10 +58,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -66,13 +74,18 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import io.github.hongguo.mobile.AppContainer
 import io.github.hongguo.mobile.core.CatalogCategory
+import io.github.hongguo.mobile.core.CatalogFilterGroup
+import io.github.hongguo.mobile.core.DramaDetail
 import io.github.hongguo.mobile.core.DramaSummary
 import io.github.hongguo.mobile.core.GenreItem
+import io.github.hongguo.mobile.core.RelatedDramaBundle
 import io.github.hongguo.mobile.core.SearchCursor
+import io.github.hongguo.mobile.core.SeriesSeasonMatcher
 import io.github.hongguo.mobile.core.WatchHistoryEntry
 import io.github.hongguo.mobile.core.friendlyErrorMessage
 import io.github.hongguo.mobile.core.isHistoryCompleted
 import io.github.hongguo.mobile.ui.components.CategoryTagChips
+import io.github.hongguo.mobile.ui.components.DramaDetailSheet
 import io.github.hongguo.mobile.ui.theme.BgBlack
 import io.github.hongguo.mobile.ui.theme.CoralRed
 import io.github.hongguo.mobile.ui.theme.GoldAccent
@@ -85,6 +98,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TheaterScreen(
     container: AppContainer,
@@ -95,6 +109,7 @@ fun TheaterScreen(
 ) {
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
+    val clipboard = LocalClipboardManager.current
     val searchHistory by container.localStore.searchHistory.collectAsState()
     val history by container.localStore.history.collectAsState()
     val favorites by container.localStore.favorites.collectAsState()
@@ -104,38 +119,89 @@ fun TheaterScreen(
     var searchQuery by remember { mutableStateOf("") }
     var activeSearchKeyword by remember { mutableStateOf("") }
     var searchCursor by remember { mutableStateOf<SearchCursor?>(null) }
+    var clipboardSeriesId by remember { mutableStateOf<String?>(null) }
 
     var selectedCategory by remember { mutableStateOf(CatalogCategory.HOT_DRAMA) }
     var selectedGenre by remember { mutableStateOf("") }
+    var selectedSort by remember { mutableStateOf("hot_score") }
+    var selectedGenderFilter by remember { mutableStateOf("") }
+    var selectedCreationStatus by remember { mutableStateOf("") }
     var genres by remember { mutableStateOf<List<GenreItem>>(emptyList()) }
+    var filterGroups by remember { mutableStateOf<List<CatalogFilterGroup>>(emptyList()) }
+    var filtersExpanded by remember { mutableStateOf(false) }
 
     var items by remember { mutableStateOf<List<DramaSummary>>(emptyList()) }
     var page by remember { mutableIntStateOf(1) }
     var hasMore by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    var previewDrama by remember { mutableStateOf<DramaSummary?>(null) }
+    var previewDetail by remember { mutableStateOf<DramaDetail?>(null) }
+    var previewDetailLoading by remember { mutableStateOf(false) }
+    var previewRelated by remember { mutableStateOf<RelatedDramaBundle?>(null) }
+    var previewRelatedLoading by remember { mutableStateOf(false) }
+    var previewRelatedError by remember { mutableStateOf<String?>(null) }
 
     val gridState = rememberLazyGridState()
     val searchFocusRequester = remember { FocusRequester() }
     var requestJob by remember { mutableStateOf<Job?>(null) }
     var requestSeq by remember { mutableIntStateOf(0) }
 
-    fun loadCatalog(reset: Boolean) {
+    LaunchedEffect(previewDrama?.seriesId) {
+        val target = previewDrama ?: return@LaunchedEffect
+        previewDetail = container.apiClient.peekSeriesDetail(target.seriesId)
+        previewDetailLoading = previewDetail == null
+        previewRelated = null
+        previewRelatedError = null
+        previewRelatedLoading = true
+        scope.launch {
+            if (previewDetail == null) {
+                previewDetail = runCatching {
+                    container.apiClient.fetchSeriesDetail(target.seriesId, anonymous = true)
+                }.getOrNull()
+            }
+            previewDetailLoading = false
+        }
+        runCatching {
+            container.apiClient.fetchRelatedDramas(target)
+        }.onSuccess {
+            previewRelated = it
+        }.onFailure {
+            previewRelatedError = it.message ?: "相关推荐加载失败"
+        }
+        previewRelatedLoading = false
+    }
+
+    fun loadCatalog(reset: Boolean, isPullRefresh: Boolean = false) {
         requestJob?.cancel()
         val mySeq = ++requestSeq
         val cat = selectedCategory
         val genre = selectedGenre
+        val sort = selectedSort
+        val genderF = selectedGenderFilter
+        val statusF = selectedCreationStatus
         requestJob = scope.launch {
-            loading = true
+            if (isPullRefresh) refreshing = true else loading = true
             errorMsg = null
             try {
                 val targetPage = if (reset) 1 else page + 1
-                val res = container.apiClient.fetchCatalog(cat, genre, targetPage, forceRefresh = reset)
+                val res = container.apiClient.fetchCatalog(
+                    category = cat,
+                    genre = genre,
+                    page = targetPage,
+                    forceRefresh = reset,
+                    sort = sort,
+                    genderFilter = genderF,
+                    creationStatus = statusF
+                )
                 if (mySeq != requestSeq) return@launch
                 if (reset) {
                     items = res.items
                     page = 1
                     genres = res.genres
+                    filterGroups = res.filterGroups
                     gridState.scrollToItem(0)
                 } else {
                     val seen = items.mapTo(HashSet()) { it.seriesId }
@@ -152,12 +218,13 @@ fun TheaterScreen(
             } finally {
                 if (mySeq == requestSeq) {
                     loading = false
+                    refreshing = false
                 }
             }
         }
     }
 
-    fun executeSearch(reset: Boolean) {
+    fun executeSearch(reset: Boolean, isPullRefresh: Boolean = false) {
         val kw = activeSearchKeyword.trim()
         if (kw.isEmpty()) return
         val directId = container.apiClient.parseSeriesIdFromInput(kw)
@@ -171,7 +238,7 @@ fun TheaterScreen(
         requestJob?.cancel()
         val mySeq = ++requestSeq
         requestJob = scope.launch {
-            loading = true
+            if (isPullRefresh) refreshing = true else loading = true
             errorMsg = null
             try {
                 val targetPage = if (reset) 1 else page + 1
@@ -197,12 +264,20 @@ fun TheaterScreen(
             } finally {
                 if (mySeq == requestSeq) {
                     loading = false
+                    refreshing = false
                 }
             }
         }
     }
 
-    LaunchedEffect(selectedCategory, selectedGenre, activeSearchKeyword) {
+    LaunchedEffect(
+        selectedCategory,
+        selectedGenre,
+        selectedSort,
+        selectedGenderFilter,
+        selectedCreationStatus,
+        activeSearchKeyword
+    ) {
         if (activeSearchKeyword.isEmpty()) {
             loadCatalog(reset = true)
         } else {
@@ -273,7 +348,10 @@ fun TheaterScreen(
                 }
                 BasicTextField(
                     value = searchQuery,
-                    onValueChange = { searchQuery = it },
+                    onValueChange = {
+                        searchQuery = it
+                        if (it.isNotEmpty()) clipboardSeriesId = null
+                    },
                     singleLine = true,
                     textStyle = TextStyle(color = TextPrimary, fontSize = 14.sp),
                     cursorBrush = SolidColor(CoralRed),
@@ -285,6 +363,12 @@ fun TheaterScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .focusRequester(searchFocusRequester)
+                        .onFocusChanged { state ->
+                            if (state.isFocused && searchQuery.isEmpty()) {
+                                val clipText = runCatching { clipboard.getText()?.text.orEmpty() }.getOrDefault("")
+                                clipboardSeriesId = container.apiClient.parseSeriesIdFromInput(clipText)
+                            }
+                        }
                 )
             }
             if (searchQuery.isNotEmpty() || activeSearchKeyword.isNotEmpty()) {
@@ -310,6 +394,41 @@ fun TheaterScreen(
                     activeSearchKeyword = searchQuery.trim()
                 }
             )
+        }
+
+        clipboardSeriesId?.let { clipSid ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 2.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(CoralRed.copy(alpha = 0.16f))
+                    .border(0.8.dp, CoralRed.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                    .clickable {
+                        clipboardSeriesId = null
+                        keyboard?.hide()
+                        onOpenSeries(clipSid)
+                    }
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+            ) {
+                Text(
+                    text = "检测到剪贴板短剧 ($clipSid) · 点此直接播放",
+                    color = Color(0xFFFFD0D8),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "关闭提示",
+                    tint = TextSecondary,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clickable { clipboardSeriesId = null }
+                )
+            }
+            Spacer(Modifier.height(4.dp))
         }
 
         if (activeSearchKeyword.isEmpty()) {
@@ -376,6 +495,11 @@ fun TheaterScreen(
                                 if (selectedCategory != cat) {
                                     selectedCategory = cat
                                     selectedGenre = ""
+                                    selectedSort = "hot_score"
+                                    selectedGenderFilter = ""
+                                    selectedCreationStatus = ""
+                                    filterGroups = emptyList()
+                                    filtersExpanded = false
                                 }
                             }
                             .padding(horizontal = 14.dp, vertical = 7.dp)
@@ -390,27 +514,70 @@ fun TheaterScreen(
                 }
             }
 
-            // Genre filter chips (only for non-ranking categories when genres are returned)
-            if (!selectedCategory.isRanking && genres.isNotEmpty()) {
+            // Genre filter chips + collapsible sort/gender/status filters
+            if (!selectedCategory.isRanking && (genres.isNotEmpty() || filterGroups.isNotEmpty())) {
                 Spacer(Modifier.height(8.dp))
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    item {
-                        GenreChip(
-                            label = "全部题材",
-                            selected = selectedGenre.isEmpty(),
-                            onClick = { selectedGenre = "" }
-                        )
+                    if (filterGroups.isNotEmpty()) {
+                        item {
+                            val hasCustomFilter = selectedSort != "hot_score" ||
+                                selectedGenderFilter.isNotEmpty() ||
+                                selectedCreationStatus.isNotEmpty()
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (filtersExpanded || hasCustomFilter) CoralRed.copy(alpha = 0.2f) else SurfaceElevated)
+                                    .clickable { filtersExpanded = !filtersExpanded }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Tune,
+                                    contentDescription = "筛选",
+                                    tint = if (filtersExpanded || hasCustomFilter) CoralRed else TextSecondary,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "筛选",
+                                    color = if (filtersExpanded || hasCustomFilter) CoralRed else TextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (hasCustomFilter) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            }
+                        }
                     }
-                    items(genres, key = { it.slug }) { g ->
-                        GenreChip(
-                            label = g.label,
-                            selected = selectedGenre == g.slug,
-                            onClick = { selectedGenre = g.slug }
-                        )
+                    if (genres.isNotEmpty()) {
+                        item {
+                            GenreChip(
+                                label = "全部题材",
+                                selected = selectedGenre.isEmpty(),
+                                onClick = { selectedGenre = "" }
+                            )
+                        }
+                        items(genres, key = { it.slug }) { g ->
+                            GenreChip(
+                                label = g.label,
+                                selected = selectedGenre == g.slug,
+                                onClick = { selectedGenre = g.slug }
+                            )
+                        }
                     }
+                }
+                if (filtersExpanded && filterGroups.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    TheaterFilterRows(
+                        groups = filterGroups,
+                        selectedSort = selectedSort,
+                        selectedGender = selectedGenderFilter,
+                        selectedStatus = selectedCreationStatus,
+                        onSelectSort = { selectedSort = it },
+                        onSelectGender = { selectedGenderFilter = it },
+                        onSelectStatus = { selectedCreationStatus = it }
+                    )
                 }
             }
         } else {
@@ -440,8 +607,32 @@ fun TheaterScreen(
         Spacer(Modifier.height(8.dp))
 
         if (items.isEmpty() && loading) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = CoralRed)
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(104.dp),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(9) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(0.75f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SurfaceElevated)
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(0.8f)
+                                .height(13.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(SurfaceElevated)
+                        )
+                    }
+                }
             }
         } else if (items.isEmpty() && errorMsg != null) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -462,63 +653,169 @@ fun TheaterScreen(
                 Text("没有找到相关短剧", color = TextSecondary, fontSize = 14.sp)
             }
         } else {
-            LazyVerticalGrid(
-                state = gridState,
-                columns = GridCells.Fixed(3),
-                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+            PullToRefreshBox(
+                isRefreshing = refreshing,
+                onRefresh = {
+                    if (activeSearchKeyword.isEmpty()) loadCatalog(reset = true, isPullRefresh = true)
+                    else executeSearch(reset = true, isPullRefresh = true)
+                },
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(items, key = { it.seriesId }) { drama ->
-                    DramaPosterCard(
-                        drama = drama,
-                        watchHistory = historyMap[drama.seriesId],
-                        isFavorite = drama.seriesId in favoriteIds,
-                        onClick = { onOpenSeries(drama.seriesId) }
-                    )
+                LazyVerticalGrid(
+                    state = gridState,
+                    columns = GridCells.Adaptive(104.dp),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(items, key = { it.seriesId }) { drama ->
+                        DramaPosterCard(
+                            drama = drama,
+                            watchHistory = historyMap[drama.seriesId],
+                            isFavorite = drama.seriesId in favoriteIds,
+                            onClick = { onOpenSeries(drama.seriesId) },
+                            onLongClick = { previewDrama = drama }
+                        )
+                    }
+                    if (loading) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp)
+                            ) {
+                                CircularProgressIndicator(color = CoralRed, modifier = Modifier.size(28.dp))
+                            }
+                        }
+                    } else if (errorMsg != null) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp, horizontal = 8.dp)
+                            ) {
+                                Text(
+                                    text = errorMsg.orEmpty(),
+                                    color = TextSecondary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = "点击重试",
+                                    color = CoralRed,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.clickable {
+                                        if (activeSearchKeyword.isEmpty()) loadCatalog(reset = false)
+                                        else executeSearch(reset = false)
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
-                if (loading) {
-                    item(span = { GridItemSpan(3) }) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp)
-                        ) {
-                            CircularProgressIndicator(color = CoralRed, modifier = Modifier.size(28.dp))
-                        }
+            }
+        }
+    }
+
+    previewDrama?.let { target ->
+        val hist = historyMap[target.seriesId]
+        val bundle = previewRelated
+        DramaDetailSheet(
+            summary = target,
+            detail = previewDetail,
+            detailLoading = previewDetailLoading,
+            isFavorite = target.seriesId in favoriteIds,
+            seasons = bundle?.seasons.orEmpty(),
+            related = bundle?.related.orEmpty(),
+            relatedKeyword = bundle?.keyword ?: SeriesSeasonMatcher.extractSearchKeyword(target.title),
+            relatedLoading = previewRelatedLoading,
+            relatedLoadingMore = false,
+            hasMoreRelated = false,
+            relatedError = previewRelatedError,
+            historyBySeriesId = historyMap,
+            primaryActionLabel = if (hist != null) "继续观看" else "立即播放",
+            onToggleFavorite = { container.accountManager.toggleFavoriteAndSync(target) },
+            onPrimaryAction = {
+                previewDrama = null
+                onOpenSeries(target.seriesId)
+            },
+            onOpenQualitySheet = null,
+            onSelectDrama = { sid ->
+                previewDrama = null
+                onOpenSeries(sid)
+            },
+            onRetryRelated = {
+                val cur = previewDrama
+                previewDrama = null
+                previewDrama = cur
+            },
+            onLoadMoreRelated = {},
+            onSearchAll = { kw ->
+                previewDrama = null
+                searchQuery = kw
+                activeSearchKeyword = kw
+            },
+            onDismiss = { previewDrama = null }
+        )
+    }
+}
+
+@Composable
+private fun TheaterFilterRows(
+    groups: List<CatalogFilterGroup>,
+    selectedSort: String,
+    selectedGender: String,
+    selectedStatus: String,
+    onSelectSort: (String) -> Unit,
+    onSelectGender: (String) -> Unit,
+    onSelectStatus: (String) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (group in groups) {
+            val currentSlug = when (group.type) {
+                "sort" -> selectedSort
+                "gender" -> selectedGender
+                else -> selectedStatus
+            }
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                item {
+                    Text(group.label, color = TextSecondary, fontSize = 11.5.sp)
+                }
+                if (group.type != "sort") {
+                    item {
+                        GenreChip(
+                            label = "不限",
+                            selected = currentSlug.isEmpty(),
+                            onClick = {
+                                if (group.type == "gender") onSelectGender("") else onSelectStatus("")
+                            }
+                        )
                     }
-                } else if (errorMsg != null) {
-                    item(span = { GridItemSpan(3) }) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 12.dp, horizontal = 8.dp)
-                        ) {
-                            Text(
-                                text = errorMsg.orEmpty(),
-                                color = TextSecondary,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                text = "点击重试",
-                                color = CoralRed,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.clickable {
-                                    if (activeSearchKeyword.isEmpty()) loadCatalog(reset = false)
-                                    else executeSearch(reset = false)
-                                }
-                            )
+                }
+                items(group.items, key = { "${group.type}_${it.slug}" }) { opt ->
+                    GenreChip(
+                        label = opt.label,
+                        selected = currentSlug == opt.slug,
+                        onClick = {
+                            when (group.type) {
+                                "sort" -> onSelectSort(opt.slug)
+                                "gender" -> onSelectGender(opt.slug)
+                                else -> onSelectStatus(opt.slug)
+                            }
                         }
-                    }
+                    )
                 }
             }
         }
@@ -543,12 +840,14 @@ private fun GenreChip(label: String, selected: Boolean, onClick: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DramaPosterCard(
     drama: DramaSummary,
     watchHistory: WatchHistoryEntry? = null,
     isFavorite: Boolean = false,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongClick: () -> Unit = {}
 ) {
     val statusBadge: Pair<String, Color>? = when {
         watchHistory != null && isHistoryCompleted(watchHistory) -> "已看完" to Color(0xFF7AD97A)
@@ -560,7 +859,7 @@ private fun DramaPosterCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
         Box(
             modifier = Modifier
@@ -630,20 +929,55 @@ private fun DramaPosterCard(
                 drama.episodeCount > 0 -> "共${drama.episodeCount}集"
                 else -> ""
             }
-            if (epText.isNotEmpty()) {
-                Box(
+            val scoreBadge: Pair<String, Color>? = when {
+                drama.officialRating != null && drama.officialRating in 1.0f..10.0f ->
+                    "${"%.1f".format(drama.officialRating)}分" to GoldAccent
+                drama.quality != null && !drama.quality.isPending ->
+                    "${drama.quality.grade}级" to when (drama.quality.grade) {
+                        "S" -> GoldAccent
+                        "A" -> CoralRed
+                        "B" -> Color(0xFF2F80ED)
+                        else -> Color(0xFF9AA0A6)
+                    }
+                else -> null
+            }
+            if (epText.isNotEmpty() || scoreBadge != null) {
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(6.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Color.Black.copy(alpha = 0.55f))
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
-                    Text(
-                        text = epText,
-                        color = Color.White.copy(alpha = 0.92f),
-                        fontSize = 10.sp
-                    )
+                    if (epText.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color.Black.copy(alpha = 0.55f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = epText,
+                                color = Color.White.copy(alpha = 0.92f),
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
+                    if (scoreBadge != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color.Black.copy(alpha = 0.68f))
+                                .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                        ) {
+                            Text(
+                                text = scoreBadge.first,
+                                color = scoreBadge.second,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
             }
             CategoryTagChips(
