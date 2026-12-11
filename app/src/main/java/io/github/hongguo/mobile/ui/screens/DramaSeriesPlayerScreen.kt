@@ -597,6 +597,7 @@ fun DramaSeriesPlayerScreen(
         VerticalPager(
             state = pagerState,
             beyondViewportPageCount = 1,
+            key = { idx -> loadedDetail.episodes.getOrNull(idx)?.vid ?: idx },
             userScrollEnabled = !isFullscreen && !inPip,
             modifier = Modifier.fillMaxSize()
         ) { page ->
@@ -642,6 +643,9 @@ fun DramaSeriesPlayerScreen(
                         val count = autoRecoveredVids[ep.vid] ?: 0
                         if (count < 1) {
                             autoRecoveredVids[ep.vid] = count + 1
+                            st.media?.takeIf { it.isLocalFile }?.uri?.path?.let { p ->
+                                java.io.File(p).takeIf(java.io.File::exists)?.delete()
+                            }
                             container.mediaCache.invalidateSource(ep.vid, effectiveQuality)
                             episodeStates.remove(ep.vid)
                             episodeRetryTicks[ep.vid] = (episodeRetryTicks[ep.vid] ?: 0) + 1
@@ -649,6 +653,9 @@ fun DramaSeriesPlayerScreen(
                     },
                     onRetry = {
                         autoRecoveredVids.remove(ep.vid)
+                        st.media?.takeIf { it.isLocalFile }?.uri?.path?.let { p ->
+                            java.io.File(p).takeIf(java.io.File::exists)?.delete()
+                        }
                         container.mediaCache.invalidateSource(ep.vid, effectiveQuality)
                         episodeStates.remove(ep.vid)
                         episodeRetryTicks[ep.vid] = (episodeRetryTicks[ep.vid] ?: 0) + 1
@@ -760,8 +767,7 @@ fun DramaSeriesPlayerScreen(
                     sleepVolumeMultiplier = sleepState.volumeMultiplier,
                     skipEndingSec = settings.skipEndingSec,
                     showAutoCleanProgressLine = settings.showAutoCleanProgressLine,
-                    playerHandoff = container.playerHandoff,
-                    handoffSeriesId = loadedDetail.seriesId,
+                    screenWakeController = container.screenWakeController,
                     onRevealHudTransient = {
                         isInitialAutoCleanPending = false
                         autoCleanHidden = false

@@ -14,17 +14,31 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 
+import java.util.Collections
+import java.util.IdentityHashMap
+
 /**
  * Reuses up to [maxPoolSize] warm ExoPlayer instances across VerticalPager pages
  * to reduce hardware decoder allocation churn during rapid episode swiping.
+ * Tracks checked-out instances to prevent double-release or concurrent sharing.
  */
 @OptIn(UnstableApi::class)
-class ExoPlayerPool(private val maxPoolSize: Int = 2) {
+class ExoPlayerPool(private val maxPoolSize: Int = 3) {
     private val available = ArrayDeque<ExoPlayer>()
+    private val checkedOut = Collections.newSetFromMap(IdentityHashMap<ExoPlayer, Boolean>())
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     fun acquire(context: Context): ExoPlayer {
-        val pooled = synchronized(available) { available.removeFirstOrNull() }
+        val pooled = synchronized(available) {
+            var candidate = available.removeFirstOrNull()
+            while (candidate != null && checkedOut.contains(candidate)) {
+                candidate = available.removeFirstOrNull()
+            }
+            if (candidate != null) {
+                checkedOut.add(candidate)
+            }
+            candidate
+        }
         if (pooled != null) return pooled
 
         val appCtx = context.applicationContext
@@ -55,10 +69,16 @@ class ExoPlayerPool(private val maxPoolSize: Int = 2) {
             .build()
             .apply {
                 repeatMode = Player.REPEAT_MODE_OFF
+            }.also { created ->
+                synchronized(available) {
+                    checkedOut.add(created)
+                }
             }
     }
 
     fun release(player: ExoPlayer) {
+        val owned = synchronized(available) { checkedOut.remove(player) }
+        if (!owned) return
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post { releaseOnMain(player) }
         } else {

@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.AudioManager
 import android.provider.Settings
 import android.view.LayoutInflater
+import android.view.TextureView
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import io.github.hongguo.mobile.R
@@ -86,11 +87,10 @@ import io.github.hongguo.mobile.core.computeFullscreenButtonPlacement
 import io.github.hongguo.mobile.core.computeVideoViewportSize
 import io.github.hongguo.mobile.core.friendlyPlaybackError
 import io.github.hongguo.mobile.player.ExoPlayerPool
-import io.github.hongguo.mobile.player.HandedOffPlayer
 import io.github.hongguo.mobile.player.MediaCacheManager
 import io.github.hongguo.mobile.player.PlaybackRemoteCommand
-import io.github.hongguo.mobile.player.PlayerHandoffSlot
 import io.github.hongguo.mobile.player.ResolvedMediaSource
+import io.github.hongguo.mobile.player.ScreenWakeController
 import io.github.hongguo.mobile.ui.theme.CoralRed
 import kotlinx.coroutines.delay
 import kotlin.math.abs
@@ -136,13 +136,23 @@ internal fun shouldShowEpisodeSwitchBadge(
     return totalEpisodes > 0 && currentEpisodeIndex >= 1
 }
 
+internal fun shouldKeepPlaybackScreenOn(
+    isActive: Boolean,
+    isPlaying: Boolean,
+    isBuffering: Boolean,
+    isUserPaused: Boolean,
+    hasError: Boolean,
+    isInPipMode: Boolean
+): Boolean {
+    if (!isActive || isUserPaused || hasError || isInPipMode) return false
+    return isPlaying || isBuffering
+}
+
 @Stable
 private class PlayerUiState(
-    initialHandoff: HandedOffPlayer?,
     initialSleepTriggerCount: Int
 ) {
-    var consumedHandoffSource by mutableStateOf(initialHandoff?.mediaSource)
-    var isPlaying by mutableStateOf(initialHandoff?.isPlaying ?: false)
+    var isPlaying by mutableStateOf(false)
     var isUserPaused by mutableStateOf(false)
     var isBuffering by mutableStateOf(false)
     var showMidBuffering by mutableStateOf(false)
@@ -153,16 +163,16 @@ private class PlayerUiState(
     var localFullscreenHudVisible by mutableStateOf(true)
     var fullscreenHudPulse by mutableIntStateOf(0)
     var playerError by mutableStateOf<String?>(null)
-    var currentPosMs by mutableLongStateOf(initialHandoff?.positionMs ?: 0L)
+    var currentPosMs by mutableLongStateOf(0L)
     var bufferedPosMs by mutableLongStateOf(0L)
-    var durationMs by mutableLongStateOf(initialHandoff?.durationMs ?: 0L)
+    var durationMs by mutableLongStateOf(0L)
     var fallbackResumePosMs by mutableLongStateOf(0L)
     var seekUiLockUntilMs by mutableLongStateOf(0L)
     var isScrubbing by mutableStateOf(false)
     var scrubFraction by mutableFloatStateOf(0f)
-    var firstFrameRendered by mutableStateOf(initialHandoff != null)
-    var videoWidth by mutableIntStateOf(initialHandoff?.videoWidth ?: 0)
-    var videoHeight by mutableIntStateOf(initialHandoff?.videoHeight ?: 0)
+    var firstFrameRendered by mutableStateOf(false)
+    var videoWidth by mutableIntStateOf(0)
+    var videoHeight by mutableIntStateOf(0)
     var videoPixelRatio by mutableFloatStateOf(1f)
     var fallbackIndex by mutableIntStateOf(0)
     var gestureHudState by mutableStateOf(GestureHudState())
@@ -244,10 +254,8 @@ fun VerticalDramaPlayer(
     sleepVolumeMultiplier: Float = 1.0f,
     skipEndingSec: Int = 0,
     showAutoCleanProgressLine: Boolean = true,
-    playerHandoff: PlayerHandoffSlot? = null,
-    handoffSeriesId: String = "",
+    screenWakeController: ScreenWakeController? = null,
     onRevealHudTransient: () -> Unit = {},
-    onRegisterHandoffProvider: (((() -> HandedOffPlayer?)?) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -257,12 +265,7 @@ fun VerticalDramaPlayer(
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
 
-    val initialHandoff = remember(context) {
-        if (isActive && handoffSeriesId.isNotEmpty()) {
-            playerHandoff?.takeIfMatch(handoffSeriesId, currentEpisodeIndex)
-        } else null
-    }
-    val ui = remember(context) { PlayerUiState(initialHandoff, sleepTriggerCount) }
+    val ui = remember(context) { PlayerUiState(sleepTriggerCount) }
     val latest = remember { PlayerLatestProps() }
 
     remember(isFullscreen) {
@@ -389,33 +392,7 @@ fun VerticalDramaPlayer(
 
     val isLandscapeVideo = (ui.videoWidth * ui.videoPixelRatio) > ui.videoHeight && ui.videoHeight > 0
 
-    val exoPlayer = remember(context) { initialHandoff?.player ?: playerPool.acquire(context) }
-
-    DisposableEffect(isActive, exoPlayer, handoffSeriesId, currentEpisodeIndex) {
-        if (isActive && onRegisterHandoffProvider != null && handoffSeriesId.isNotEmpty()) {
-            onRegisterHandoffProvider {
-                val ms = latest.activeSource
-                if (ms != null && ui.playerError == null) {
-                    HandedOffPlayer(
-                        seriesId = handoffSeriesId,
-                        episodeIndex = currentEpisodeIndex,
-                        player = exoPlayer,
-                        mediaSource = ms,
-                        positionMs = exoPlayer.currentPosition.coerceAtLeast(ui.currentPosMs),
-                        durationMs = ui.durationMs.coerceAtLeast(exoPlayer.duration.coerceAtLeast(0L)),
-                        videoWidth = ui.videoWidth,
-                        videoHeight = ui.videoHeight,
-                        isPlaying = exoPlayer.isPlaying
-                    )
-                } else {
-                    null
-                }
-            }
-        }
-        onDispose {
-            if (isActive) onRegisterHandoffProvider?.invoke(null)
-        }
-    }
+    val exoPlayer = remember(context) { playerPool.acquire(context) }
 
     LaunchedEffect(replayTrigger) {
         if (replayTrigger > 0 && activeSource != null) {
@@ -484,47 +461,32 @@ fun VerticalDramaPlayer(
     }
 
     LaunchedEffect(sleepVolumeMultiplier, exoPlayer) {
-        if (playerHandoff?.owns(exoPlayer) != true) {
-            exoPlayer.volume = sleepVolumeMultiplier.coerceIn(0f, 1f)
-        }
+        exoPlayer.volume = sleepVolumeMultiplier.coerceIn(0f, 1f)
     }
 
-    LaunchedEffect(activeSource) {
-        if (activeSource == null) {
-            if (playerHandoff?.owns(exoPlayer) == true) return@LaunchedEffect
-            exoPlayer.stop()
-            exoPlayer.clearMediaItems()
+    LaunchedEffect(isActive, activeSource) {
+        if (!isActive || activeSource == null) {
+            ui.isLongPressing = false
+            onLongPressSpeedChange(false)
+            ui.isUserPaused = false
             ui.firstFrameRendered = false
+            ui.isPlaying = false
+            ui.isBuffering = false
             ui.videoWidth = 0
             ui.videoHeight = 0
             ui.videoPixelRatio = 1f
             ui.playerError = null
+            ui.playerViewRef?.player = null
+            exoPlayer.playWhenReady = false
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+            exoPlayer.clearVideoSurface()
+            latest.onPlaybackPlayingChange(false)
+            latest.onUserPausedChange(false)
+            latest.onFlushProgress()
             return@LaunchedEffect
         }
-        val handoffMatched = ui.consumedHandoffSource != null &&
-            (ui.consumedHandoffSource === activeSource || ui.consumedHandoffSource?.uri == activeSource.uri)
-        if (handoffMatched) {
-            ui.consumedHandoffSource = null
-            ui.playerError = null
-            ui.isUserPaused = false
-            val realDur = exoPlayer.duration
-            if (realDur > 0L) ui.durationMs = realDur
-            if (exoPlayer.videoSize.width > 0 && exoPlayer.videoSize.height > 0) {
-                val sz = exoPlayer.videoSize
-                val rotated = sz.unappliedRotationDegrees == 90 || sz.unappliedRotationDegrees == 270
-                val effW = if (rotated) sz.height else sz.width
-                val effH = if (rotated) sz.width else sz.height
-                ui.videoWidth = effW
-                ui.videoHeight = effH
-                latest.onVideoAspect(effW, effH)
-            }
-            exoPlayer.playWhenReady = isActive
-            if (isActive && !exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_READY) {
-                exoPlayer.play()
-            }
-            return@LaunchedEffect
-        }
-        ui.consumedHandoffSource = null
+
         ui.playerError = null
         if (ui.fallbackIndex == 0) {
             ui.firstFrameRendered = false
@@ -556,32 +518,33 @@ fun VerticalDramaPlayer(
             ui.currentPosMs = targetSeekMs
             ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
         }
+        ui.playerViewRef?.let { pv ->
+            if (pv.player !== exoPlayer) pv.player = exoPlayer
+        }
         exoPlayer.prepare()
-        exoPlayer.playWhenReady = isActive
+        exoPlayer.playWhenReady = true
+        exoPlayer.play()
     }
 
     LaunchedEffect(isActive, ui.isUserPaused, activeSource) {
-        if (playerHandoff?.owns(exoPlayer) == true) return@LaunchedEffect
-        if (activeSource != null) {
-            if (isActive && !ui.isUserPaused && ui.playerError == null && exoPlayer.playbackState == Player.STATE_IDLE) {
+        if (!isActive || activeSource == null) return@LaunchedEffect
+        if (!ui.isUserPaused && ui.playerError == null) {
+            if (exoPlayer.playbackState == Player.STATE_IDLE) {
                 exoPlayer.prepare()
             }
-            exoPlayer.playWhenReady = isActive && !ui.isUserPaused
-        }
-        if (!isActive) {
-            ui.isLongPressing = false
-            onLongPressSpeedChange(false)
-            latest.onPlaybackPlayingChange(false)
-            latest.onFlushProgress()
+            exoPlayer.playWhenReady = true
+            if (exoPlayer.playbackState == Player.STATE_READY && !exoPlayer.isPlaying) {
+                exoPlayer.play()
+            }
+        } else {
+            exoPlayer.playWhenReady = false
         }
     }
 
     val longPressSpeedTarget = if (playbackSpeed >= 2.0f) 3.0f else 2.0f
     LaunchedEffect(playbackSpeed, ui.isLongPressing) {
-        if (playerHandoff?.owns(exoPlayer) != true) {
-            val targetSpeed = if (ui.isLongPressing) longPressSpeedTarget else playbackSpeed
-            exoPlayer.playbackParameters = PlaybackParameters(targetSpeed)
-        }
+        val targetSpeed = if (ui.isLongPressing) longPressSpeedTarget else playbackSpeed
+        exoPlayer.playbackParameters = PlaybackParameters(targetSpeed)
     }
 
     DisposableEffect(exoPlayer) {
@@ -594,11 +557,7 @@ fun VerticalDramaPlayer(
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                if (!playWhenReady && (
-                        reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
-                            reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
-                        )
-                ) {
+                if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
                     ui.isUserPaused = true
                 }
             }
@@ -652,10 +611,9 @@ fun VerticalDramaPlayer(
             latest.onPlaybackPlayingChange(false)
             latest.onFlushProgress()
             ui.playerViewRef?.player = null
+            ui.playerViewRef = null
             exoPlayer.removeListener(listener)
-            if (playerHandoff?.owns(exoPlayer) != true) {
-                playerPool.release(exoPlayer)
-            }
+            playerPool.release(exoPlayer)
         }
     }
 
@@ -667,7 +625,7 @@ fun VerticalDramaPlayer(
                 }
                 Lifecycle.Event.ON_STOP -> {
                     latest.onFlushProgress()
-                    if (!latest.backgroundAudio && !latest.inPip && playerHandoff?.owns(exoPlayer) != true) {
+                    if (!latest.backgroundAudio && !latest.inPip) {
                         exoPlayer.pause()
                     }
                 }
@@ -677,10 +635,17 @@ fun VerticalDramaPlayer(
                         latest.activeSource != null &&
                         ui.playerError == null
                     ) {
+                        ui.playerViewRef?.let { pv ->
+                            if (pv.player !== exoPlayer) pv.player = exoPlayer
+                        }
+                        if (exoPlayer.playbackState == Player.STATE_IDLE) {
+                            exoPlayer.prepare()
+                        }
                         if (exoPlayer.playbackState == Player.STATE_ENDED) {
                             exoPlayer.seekTo(0L)
                             ui.currentPosMs = 0L
                         }
+                        exoPlayer.playWhenReady = true
                         exoPlayer.play()
                     }
                 }
@@ -694,6 +659,7 @@ fun VerticalDramaPlayer(
     LaunchedEffect(isActive, exoPlayer, activeSource, skipEndingSec) {
         var ticks = 0
         var skipEndingTriggered = false
+        var surfaceRebound = false
         while (isActive && activeSource != null) {
             if (!ui.isScrubbing) {
                 if (System.currentTimeMillis() >= ui.seekUiLockUntilMs) {
@@ -702,6 +668,24 @@ fun VerticalDramaPlayer(
                 ui.bufferedPosMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
                 val dur = exoPlayer.duration
                 if (dur > 0L) ui.durationMs = dur
+                if (exoPlayer.isPlaying &&
+                    exoPlayer.playbackState == Player.STATE_READY &&
+                    !ui.firstFrameRendered
+                ) {
+                    if (!surfaceRebound && ui.currentPosMs >= 400L) {
+                        val pv = ui.playerViewRef
+                        if (pv != null && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                            surfaceRebound = true
+                            pv.player = null
+                            pv.player = exoPlayer
+                        }
+                    } else if (ui.currentPosMs >= 800L && ui.videoWidth > 0) {
+                        val tv = ui.playerViewRef?.videoSurfaceView as? TextureView
+                        if (tv == null || tv.isAvailable) {
+                            ui.firstFrameRendered = true
+                        }
+                    }
+                }
                 if (++ticks % 4 == 0 && ui.currentPosMs > 0L) {
                     latest.onProgressUpdate(ui.currentPosMs, ui.durationMs)
                 }
@@ -730,7 +714,21 @@ fun VerticalDramaPlayer(
 
     val cropToFill = fitModeFill && !isLandscapeVideo && !isFullscreen
     val desiredResizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-    val shouldKeepScreenOn = isActive && (ui.isPlaying || (ui.isBuffering && !ui.isUserPaused)) && ui.playerError == null
+    val shouldKeepScreenOn = shouldKeepPlaybackScreenOn(
+        isActive = isActive,
+        isPlaying = ui.isPlaying,
+        isBuffering = ui.isBuffering,
+        isUserPaused = ui.isUserPaused,
+        hasError = ui.playerError != null || errorMessage != null,
+        isInPipMode = isInPipMode
+    )
+    val wakeToken = remember { "vdp_${System.nanoTime()}" }
+    DisposableEffect(screenWakeController, wakeToken, shouldKeepScreenOn) {
+        screenWakeController?.setActive(wakeToken, shouldKeepScreenOn)
+        onDispose {
+            screenWakeController?.setActive(wakeToken, false)
+        }
+    }
 
     BoxWithConstraints(
         modifier = modifier
@@ -812,7 +810,8 @@ fun VerticalDramaPlayer(
         val boxHpx = with(density) { containerH.toPx() }.coerceAtLeast(1f)
 
         PlayerVideoSurface(
-            mediaSource = mediaSource,
+            isActive = isActive,
+            activeSource = activeSource,
             exoPlayer = exoPlayer,
             videoWidth = ui.videoWidth,
             videoHeight = ui.videoHeight,
@@ -821,7 +820,6 @@ fun VerticalDramaPlayer(
             boxHpx = boxHpx,
             cropToFill = cropToFill,
             desiredResizeMode = desiredResizeMode,
-            shouldKeepScreenOn = shouldKeepScreenOn,
             onPlayerViewRef = { ui.playerViewRef = it }
         )
 
@@ -1155,7 +1153,8 @@ fun VerticalDramaPlayer(
 @OptIn(UnstableApi::class)
 @Composable
 private fun androidx.compose.foundation.layout.BoxScope.PlayerVideoSurface(
-    mediaSource: ResolvedMediaSource?,
+    isActive: Boolean,
+    activeSource: ResolvedMediaSource?,
     exoPlayer: ExoPlayer,
     videoWidth: Int,
     videoHeight: Int,
@@ -1164,7 +1163,6 @@ private fun androidx.compose.foundation.layout.BoxScope.PlayerVideoSurface(
     boxHpx: Float,
     cropToFill: Boolean,
     desiredResizeMode: Int,
-    shouldKeepScreenOn: Boolean,
     onPlayerViewRef: (PlayerView) -> Unit
 ) {
     val density = LocalDensity.current
@@ -1185,7 +1183,7 @@ private fun androidx.compose.foundation.layout.BoxScope.PlayerVideoSurface(
     } else {
         Modifier.fillMaxSize()
     }
-    if (mediaSource != null) {
+    if (isActive && activeSource != null) {
         val layoutKey = Triple(videoWidth, videoHeight, cropToFill)
         AndroidView(
             factory = { ctx ->
@@ -1194,7 +1192,7 @@ private fun androidx.compose.foundation.layout.BoxScope.PlayerVideoSurface(
                     onPlayerViewRef(this)
                     useController = false
                     resizeMode = desiredResizeMode
-                    keepScreenOn = shouldKeepScreenOn
+                    keepScreenOn = false
                     tag = layoutKey
                     layoutParams = FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1213,7 +1211,7 @@ private fun androidx.compose.foundation.layout.BoxScope.PlayerVideoSurface(
                     needRelayout = true
                 }
                 if (needRelayout) view.requestLayout()
-                if (view.keepScreenOn != shouldKeepScreenOn) view.keepScreenOn = shouldKeepScreenOn
+                if (view.keepScreenOn) view.keepScreenOn = false
             },
             modifier = playerViewModifier
         )

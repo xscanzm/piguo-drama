@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.lifecycle.Lifecycle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -40,6 +41,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -119,11 +121,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        (application as HongguoApp).container.updateManager.resumePendingInstallIfAllowed(this)
+        val container = (application as HongguoApp).container
+        if (container.screenWakeController.keepScreenOn.value) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        container.updateManager.resumePendingInstallIfAllowed(this)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     override fun onStop() {
         super.onStop()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val store = (application as HongguoApp).container.localStore
         store.flushWatchHistory()
         store.flushSeenFeed()
@@ -138,7 +152,9 @@ class MainActivity : ComponentActivity() {
         }
         super.onDestroy()
         if (!isChangingConfigurations) {
-            (application as HongguoApp).container.playerPool.clear()
+            val container = (application as HongguoApp).container
+            container.screenWakeController.clearAll()
+            container.playerPool.clear()
             PlaybackForegroundService.stop(this)
         }
     }
@@ -173,8 +189,21 @@ private fun HongguoRootApp(container: AppContainer) {
     val networkStatus by container.networkMonitor.status.collectAsState()
     val settings by container.localStore.settings.collectAsState()
     val playbackMeta by container.playbackControlBus.meta.collectAsState()
+    val keepScreenOn by container.screenWakeController.keepScreenOn.collectAsState()
     val updateStatus by container.updateManager.status.collectAsState()
     val showUpdateDialog by container.updateManager.dialogVisible.collectAsState()
+
+    DisposableEffect(keepScreenOn) {
+        val win = context.findActivity()?.window
+        if (keepScreenOn) {
+            win?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
     var autoResumeConsumed by rememberSaveable { mutableStateOf(false) }
     val initialResume = remember(autoResumeConsumed) {
         if (autoResumeConsumed) {

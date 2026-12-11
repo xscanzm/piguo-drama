@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.hongguo.mobile.core
 
+import io.github.hongguo.mobile.player.ScreenWakeController
 import io.github.hongguo.mobile.player.SleepTimerManager
 import io.github.hongguo.mobile.player.SleepTimerMode
+import io.github.hongguo.mobile.ui.components.shouldKeepPlaybackScreenOn
 import kotlinx.coroutines.Dispatchers
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertArrayEquals
@@ -417,5 +419,132 @@ class ProductionHardeningTest {
 
         val loginText = File(mainJavaDir, "io/github/hongguo/mobile/ui/components/LoginDialogs.kt").readText()
         assertTrue("WebLoginDialog must dispose WebView with destroy()", loginText.contains(".destroy()"))
+    }
+
+    @Test
+    fun shouldKeepPlaybackScreenOn_blocksWakeWhenPausedOrInactiveOrPipOrError() {
+        assertTrue(
+            shouldKeepPlaybackScreenOn(
+                isActive = true,
+                isPlaying = true,
+                isBuffering = false,
+                isUserPaused = false,
+                hasError = false,
+                isInPipMode = false
+            )
+        )
+        assertTrue(
+            shouldKeepPlaybackScreenOn(
+                isActive = true,
+                isPlaying = false,
+                isBuffering = true,
+                isUserPaused = false,
+                hasError = false,
+                isInPipMode = false
+            )
+        )
+        assertFalse(
+            shouldKeepPlaybackScreenOn(
+                isActive = true,
+                isPlaying = true,
+                isBuffering = false,
+                isUserPaused = true,
+                hasError = false,
+                isInPipMode = false
+            )
+        )
+        assertFalse(
+            shouldKeepPlaybackScreenOn(
+                isActive = false,
+                isPlaying = true,
+                isBuffering = true,
+                isUserPaused = false,
+                hasError = false,
+                isInPipMode = false
+            )
+        )
+        assertFalse(
+            shouldKeepPlaybackScreenOn(
+                isActive = true,
+                isPlaying = true,
+                isBuffering = false,
+                isUserPaused = false,
+                hasError = true,
+                isInPipMode = false
+            )
+        )
+        assertFalse(
+            shouldKeepPlaybackScreenOn(
+                isActive = true,
+                isPlaying = true,
+                isBuffering = false,
+                isUserPaused = false,
+                hasError = false,
+                isInPipMode = true
+            )
+        )
+        assertFalse(
+            shouldKeepPlaybackScreenOn(
+                isActive = true,
+                isPlaying = false,
+                isBuffering = false,
+                isUserPaused = false,
+                hasError = false,
+                isInPipMode = false
+            )
+        )
+    }
+
+    @Test
+    fun screenWakeController_refCountsMultiplePlayersAndClearsCleanly() {
+        val controller = ScreenWakeController()
+        assertFalse(controller.keepScreenOn.value)
+
+        controller.setActive("page_0", true)
+        assertTrue(controller.keepScreenOn.value)
+
+        controller.setActive("page_1", true)
+        controller.setActive("page_0", false)
+        assertTrue("Releasing page_0 while page_1 is active must keep wake active", controller.keepScreenOn.value)
+
+        controller.setActive("page_1", false)
+        assertFalse(controller.keepScreenOn.value)
+
+        controller.setActive("page_2", true)
+        assertTrue(controller.keepScreenOn.value)
+        controller.clearAll()
+        assertFalse(controller.keepScreenOn.value)
+    }
+
+    @Test
+    fun playbackStabilitySourceGuardrails() {
+        val mainJavaDir = listOf(File("src/main/java"), File("app/src/main/java")).firstOrNull { it.isDirectory }
+        assertNotNull("Could not locate app/src/main/java", mainJavaDir)
+
+        val vdpText = File(mainJavaDir!!, "io/github/hongguo/mobile/ui/components/VerticalDramaPlayer.kt").readText()
+        assertFalse(
+            "VerticalDramaPlayer must drive wake via ScreenWakeController/Window FLAG_KEEP_SCREEN_ON, not View.keepScreenOn = shouldKeepScreenOn or true",
+            vdpText.contains("keepScreenOn = shouldKeepScreenOn") || vdpText.contains("keepScreenOn = true")
+        )
+        assertFalse(
+            "VerticalDramaPlayer must not lock isUserPaused on transient AUDIO_FOCUS_LOSS",
+            vdpText.contains("PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS")
+        )
+        assertFalse(
+            "VerticalDramaPlayer must keep single-owner ExoPlayer without PlayerHandoffSlot",
+            vdpText.contains("PlayerHandoffSlot") || vdpText.contains("HandedOffPlayer")
+        )
+
+        val homeText = File(mainJavaDir, "io/github/hongguo/mobile/ui/screens/HomeFeedScreen.kt").readText()
+        assertTrue(
+            "HomeFeedScreen VerticalPager must define stable item keys",
+            homeText.contains("key = { idx -> state.feedItems.getOrNull(idx)?.seriesId ?: idx }")
+        )
+
+        val seriesText = File(mainJavaDir, "io/github/hongguo/mobile/ui/screens/DramaSeriesPlayerScreen.kt").readText()
+        assertTrue(
+            "DramaSeriesPlayerScreen VerticalPager must define stable item keys",
+            seriesText.contains("key = { idx -> loadedDetail.episodes.getOrNull(idx)?.vid ?: idx }")
+        )
     }
 }

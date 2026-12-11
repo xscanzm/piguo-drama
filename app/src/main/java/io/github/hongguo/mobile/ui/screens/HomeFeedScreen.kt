@@ -101,7 +101,6 @@ import io.github.hongguo.mobile.core.resolveHomeFeedEndedAction
 import io.github.hongguo.mobile.player.ActivePlaybackMeta
 import io.github.hongguo.mobile.player.CachedEpisodeSlot
 import io.github.hongguo.mobile.player.ChannelFeedSession
-import io.github.hongguo.mobile.player.HandedOffPlayer
 import io.github.hongguo.mobile.player.PlaybackRemoteCommand
 import io.github.hongguo.mobile.player.ResolvedMediaSource
 import io.github.hongguo.mobile.player.SleepTimerManager
@@ -386,7 +385,6 @@ private class HomeFeedRuntimeState(
     val busOwnerId: String = "home_feed_${System.nanoTime()}"
     var remoteCmdSeq: Int = 0
     var remoteCommandTrigger by mutableStateOf<Pair<Int, PlaybackRemoteCommand>?>(null)
-    var activePlayerSnapshotter: (() -> HandedOffPlayer?)? = null
 }
 
 private fun saveHomeChannelSession(
@@ -642,14 +640,6 @@ fun HomeFeedScreen(
         )
     }
 
-    fun openSeriesWithHandoff(seriesId: String, epIdx: Int, posMs: Long) {
-        val snap = state.activePlayerSnapshotter?.invoke()
-        if (snap != null && snap.seriesId == seriesId && snap.episodeIndex == epIdx) {
-            container.playerHandoff.deposit(snap)
-        }
-        onOpenSeriesPlayer(seriesId, epIdx, posMs)
-    }
-
     HomeFeedSessionEffects(
         container = container,
         state = state,
@@ -731,6 +721,7 @@ fun HomeFeedScreen(
             VerticalPager(
                 state = pagerState,
                 beyondViewportPageCount = 1,
+                key = { idx -> state.feedItems.getOrNull(idx)?.seriesId ?: idx },
                 userScrollEnabled = !overlay.isFullscreen && !inPip,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
@@ -764,6 +755,9 @@ fun HomeFeedScreen(
                         val count = state.autoRecoveredSeries[drama.seriesId] ?: 0
                         if (count < 1) {
                             state.autoRecoveredSeries[drama.seriesId] = count + 1
+                            epState.media?.takeIf { it.isLocalFile }?.uri?.path?.let { p ->
+                                java.io.File(p).takeIf(java.io.File::exists)?.delete()
+                            }
                             val targetVid = epState.detail?.episodes?.getOrNull(epState.episodeIndex - 1)?.vid
                                 ?: drama.initialVid
                             if (targetVid.isNotBlank()) {
@@ -776,6 +770,9 @@ fun HomeFeedScreen(
                     },
                     onRetry = {
                         state.autoRecoveredSeries.remove(drama.seriesId)
+                        epState.media?.takeIf { it.isLocalFile }?.uri?.path?.let { p ->
+                            java.io.File(p).takeIf(java.io.File::exists)?.delete()
+                        }
                         val targetVid = epState.detail?.episodes?.getOrNull(epState.episodeIndex - 1)?.vid
                             ?: drama.initialVid
                         if (targetVid.isNotBlank()) {
@@ -795,7 +792,7 @@ fun HomeFeedScreen(
                             feedSize = state.feedItems.size
                         )) {
                             is HomeFeedEndedAction.OpenNextEpisode -> {
-                                openSeriesWithHandoff(drama.seriesId, action.nextEpisodeIndex, 0L)
+                                onOpenSeriesPlayer(drama.seriesId, action.nextEpisodeIndex, 0L)
                             }
                             is HomeFeedEndedAction.AdvanceFeedPage -> {
                                 scope.launch { pagerState.animateScrollToPage(action.nextPage) }
@@ -847,13 +844,8 @@ fun HomeFeedScreen(
                             }
                         }
                     },
-                    onRegisterHandoffProvider = { provider ->
-                        if (isPageActive) {
-                            state.activePlayerSnapshotter = provider
-                        }
-                    },
-                    onOpenSeriesWithHandoff = { epIdx, posMs ->
-                        openSeriesWithHandoff(drama.seriesId, epIdx, posMs)
+                    onOpenSeries = { epIdx, posMs ->
+                        onOpenSeriesPlayer(drama.seriesId, epIdx, posMs)
                     },
                     onDislike = {
                         val removedIdx = state.feedItems.indexOfFirst { it.seriesId == drama.seriesId }.coerceAtLeast(0)
@@ -919,7 +911,7 @@ fun HomeFeedScreen(
                         val epIdx = state.episodeStates[curTopDrama.seriesId]?.episodeIndex ?: 1
                         val pos = state.livePositions[curTopDrama.seriesId] ?: 0L
                         overlay.updateFullscreen(false)
-                        openSeriesWithHandoff(curTopDrama.seriesId, epIdx, pos)
+                        onOpenSeriesPlayer(curTopDrama.seriesId, epIdx, pos)
                     }
                 }
             },
@@ -1000,7 +992,7 @@ fun HomeFeedScreen(
         curDramaForSheet = state.feedItems.getOrNull(pagerState.currentPage),
         canSkipPrevFeed = pagerState.currentPage > 0,
         canSkipNextFeed = pagerState.currentPage + 1 < state.feedItems.size,
-        onOpenSeriesPlayer = { sid, epIdx, posMs -> openSeriesWithHandoff(sid, epIdx, posMs) },
+        onOpenSeriesPlayer = { sid, epIdx, posMs -> onOpenSeriesPlayer(sid, epIdx, posMs) },
         onOpenSearch = onOpenSearch
     )
 }
@@ -1695,8 +1687,7 @@ private fun HomeFeedPagerPage(
     onEnded: () -> Unit,
     onProgressUpdate: (Long, Long) -> Unit,
     onQuickDowngradeQuality: () -> Unit,
-    onRegisterHandoffProvider: ((() -> HandedOffPlayer?)?) -> Unit,
-    onOpenSeriesWithHandoff: (Int, Long) -> Unit,
+    onOpenSeries: (Int, Long) -> Unit,
     onDislike: () -> Unit
 ) {
     val density = LocalDensity.current
@@ -1766,9 +1757,7 @@ private fun HomeFeedPagerPage(
             sleepVolumeMultiplier = sleepState.volumeMultiplier,
             skipEndingSec = settings.skipEndingSec,
             showAutoCleanProgressLine = settings.showAutoCleanProgressLine,
-            playerHandoff = container.playerHandoff,
-            handoffSeriesId = drama.seriesId,
-            onRegisterHandoffProvider = onRegisterHandoffProvider,
+            screenWakeController = container.screenWakeController,
             showSeekBar = !overlay.cleanMode,
             showFullscreenHint = !overlay.cleanMode
         )
@@ -1813,7 +1802,7 @@ private fun HomeFeedPagerPage(
                         if (d != null) {
                             overlay.openEpisodeSheet(d)
                         } else {
-                            onOpenSeriesWithHandoff(epState.episodeIndex, livePositionMs ?: resumePos)
+                            onOpenSeries(epState.episodeIndex, livePositionMs ?: resumePos)
                         }
                     }
                 )
@@ -1977,7 +1966,7 @@ private fun HomeFeedPagerPage(
                         .background(Color(0xFF1A1A20).copy(alpha = 0.72f))
                         .border(0.8.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(18.dp))
                         .clickable {
-                            onOpenSeriesWithHandoff(epState.episodeIndex, livePositionMs ?: resumePos)
+                            onOpenSeries(epState.episodeIndex, livePositionMs ?: resumePos)
                         }
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                 ) {

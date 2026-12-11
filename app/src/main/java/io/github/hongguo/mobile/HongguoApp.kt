@@ -18,7 +18,7 @@ import io.github.hongguo.mobile.player.ExoPlayerPool
 import io.github.hongguo.mobile.player.HomeFeedSessionStore
 import io.github.hongguo.mobile.player.MediaCacheManager
 import io.github.hongguo.mobile.player.PlaybackControlBus
-import io.github.hongguo.mobile.player.PlayerHandoffSlot
+import io.github.hongguo.mobile.player.ScreenWakeController
 import io.github.hongguo.mobile.player.SleepTimerManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import okhttp3.Dispatcher
@@ -61,7 +61,7 @@ class AppContainer(app: Application) {
     val feedSessionStore = HomeFeedSessionStore()
     val updateManager = AppUpdateManager(app, httpClient)
     val playerPool = ExoPlayerPool()
-    val playerHandoff = PlayerHandoffSlot(playerPool)
+    val screenWakeController = ScreenWakeController()
     val sleepTimer = SleepTimerManager()
     val playbackControlBus = PlaybackControlBus()
     val isInPipMode = MutableStateFlow(false)
@@ -108,7 +108,6 @@ class HongguoApp : Application(), ImageLoaderFactory {
         super.onTrimMemory(level)
         if (!::container.isInitialized) return
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
-            container.playerHandoff.clear()
             container.playerPool.clear()
             container.apiClient.trimMemoryCaches()
             runCatching { imageLoader.memoryCache?.clear() }
@@ -118,7 +117,6 @@ class HongguoApp : Application(), ImageLoaderFactory {
     override fun onLowMemory() {
         super.onLowMemory()
         if (!::container.isInitialized) return
-        container.playerHandoff.clear()
         container.playerPool.clear()
         container.apiClient.trimMemoryCaches()
         runCatching { imageLoader.memoryCache?.clear() }

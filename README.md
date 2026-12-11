@@ -6,7 +6,7 @@
     无开屏无贴片广告 · 无商城/无小游戏/无领金币 · 安装包仅 3.25 MB · S/A/B/C 数据选好剧 · 开源免费
   </p>
   <p>
-    <a href="https://github.com/xscanzm/piguo-drama/releases/latest"><strong>👉 前往 Releases 下载最新版 APK（v1.7.0 · 仅 3.25 MB）</strong></a>
+    <a href="https://github.com/xscanzm/piguo-drama/releases/latest"><strong>👉 前往 Releases 下载最新版 APK（v1.7.1 · 仅 3.25 MB）</strong></a>
   </p>
 </div>
 
@@ -60,7 +60,7 @@
 ## 下载与安装
 
 - **系统要求**：Android 8.0 及以上手机
-- **下载方式**：打开 [Releases 发布页](https://github.com/xscanzm/piguo-drama/releases/latest) → 下载 `app-release.apk`（当前 `v1.7.0`，仅约 `3.25 MB`）安装即可使用。
+- **下载方式**：打开 [Releases 发布页](https://github.com/xscanzm/piguo-drama/releases/latest) → 下载 `app-release.apk`（当前 `v1.7.1`，仅约 `3.25 MB`）安装即可使用。
 
 ---
 
