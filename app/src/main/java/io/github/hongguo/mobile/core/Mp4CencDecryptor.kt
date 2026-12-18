@@ -22,14 +22,14 @@ object Mp4CencDecryptor {
     private const val MAX_TABLE_ENTRIES = 2_000_000
     private const val STREAM_BUFFER_SIZE = 64 * 1024
 
-    private data class TopBox(
+    internal data class TopBox(
         val typ: String,
         val off: Long,
         val size: Long,
         val hdr: Int
     )
 
-    private class Mp4Box(
+    internal class Mp4Box(
         val typ: String,
         val off: Int,
         val size: Int,
@@ -37,11 +37,40 @@ object Mp4CencDecryptor {
         var children: List<Mp4Box>?
     )
 
-    private data class EncryptedSpan(
+    internal data class EncryptedSpan(
         val offset: Long,
         val length: Int,
         val iv16: ByteArray
     )
+
+    internal data class ExtractedSpansResult(
+        val spans: List<EncryptedSpan>,
+        val sawEncryptedEntry: Boolean,
+        val hasMvex: Boolean
+    )
+
+    internal data class StreamingMoovBuildResult(
+        val moovOff: Long,
+        val totalLength: Long,
+        val moovPatch: ByteArray,
+        val spans: List<EncryptedSpan>
+    )
+
+    internal fun readU32(data: ByteArray, off: Int): Long =
+        ByteBuffer.wrap(data, off, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
+
+    internal fun readU64(data: ByteArray, off: Int): Long =
+        ByteBuffer.wrap(data, off, 8).order(ByteOrder.BIG_ENDIAN).long
+
+    internal fun writeU32(data: ByteArray, off: Int, value: Long) {
+        ByteBuffer.wrap(data, off, 4).order(ByteOrder.BIG_ENDIAN).putInt(value.toInt())
+    }
+
+    internal fun writeU64(data: ByteArray, off: Int, value: Long) {
+        ByteBuffer.wrap(data, off, 8).order(ByteOrder.BIG_ENDIAN).putLong(value)
+    }
+
+    internal const val MAX_HEADER_MOOV_BYTES = MAX_MOOV_BYTES
 
     private interface RandomReader {
         val length: Long
@@ -66,20 +95,6 @@ object Mp4CencDecryptor {
                 done += n
             }
         }
-    }
-
-    private fun readU32(data: ByteArray, off: Int): Long =
-        ByteBuffer.wrap(data, off, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
-
-    private fun readU64(data: ByteArray, off: Int): Long =
-        ByteBuffer.wrap(data, off, 8).order(ByteOrder.BIG_ENDIAN).long
-
-    private fun writeU32(data: ByteArray, off: Int, value: Long) {
-        ByteBuffer.wrap(data, off, 4).order(ByteOrder.BIG_ENDIAN).putInt(value.toInt())
-    }
-
-    private fun writeU64(data: ByteArray, off: Int, value: Long) {
-        ByteBuffer.wrap(data, off, 8).order(ByteOrder.BIG_ENDIAN).putLong(value)
     }
 
     private fun scanTopBoxes(reader: RandomReader): List<TopBox> {
@@ -107,7 +122,7 @@ object Mp4CencDecryptor {
         return boxes
     }
 
-    private fun parseBoxes(data: ByteArray, start: Int, end: Int): List<Mp4Box> {
+    internal fun parseBoxes(data: ByteArray, start: Int, end: Int): List<Mp4Box> {
         val boxes = ArrayList<Mp4Box>()
         var off = start
         while (off + 8 <= end) {
@@ -151,13 +166,33 @@ object Mp4CencDecryptor {
         return Mp4Box(box.typ, box.off, box.size, box.hdr, prunedChildren)
     }
 
-    private fun extractEncryptedSpans(
+    internal fun extractSpansWithFlags(
         moovBytes: ByteArray,
         moovTree: List<Mp4Box>,
         totalFileLen: Long
-    ): List<EncryptedSpan> {
+    ): ExtractedSpansResult {
         val allBoxes = ArrayList<Mp4Box>()
         walkBoxes(moovTree, allBoxes)
+        val hasMvex = allBoxes.any { it.typ == "mvex" }
+        var sawEncryptedEntry = false
+        for (b in allBoxes) {
+            if (b.typ == "stsd" && b.size >= 16) {
+                val count = readU32(moovBytes, b.off + 12).toInt().coerceIn(0, 1024)
+                var p = b.off + 16
+                val stsdEnd = b.off + b.size
+                for (i in 0 until count) {
+                    if (p + 8 > stsdEnd) break
+                    val esizeLong = readU32(moovBytes, p)
+                    if (esizeLong < 8L || p + esizeLong > stsdEnd) break
+                    val etyp = String(moovBytes, p + 4, 4, StandardCharsets.ISO_8859_1)
+                    if (etyp == "encv" || etyp == "enca") {
+                        sawEncryptedEntry = true
+                        break
+                    }
+                    p += esizeLong.toInt()
+                }
+            }
+        }
         val stbls = allBoxes.filter { it.typ == "stbl" }
         val spans = ArrayList<EncryptedSpan>()
 
@@ -270,14 +305,15 @@ object Mp4CencDecryptor {
         }
 
         spans.sortBy { it.offset }
-        return spans
+        return ExtractedSpansResult(spans = spans, sawEncryptedEntry = sawEncryptedEntry, hasMvex = hasMvex)
     }
 
     private fun rebuildMoov(
         moovBytes: ByteArray,
         moovFileOff: Long,
         moovFileSize: Long,
-        moovTree: List<Mp4Box>
+        moovTree: List<Mp4Box>,
+        shiftChunkOffsets: Boolean = true
     ): ByteArray {
         val moovBox = moovTree.firstOrNull { it.typ == "moov" } ?: error("no moov box")
         val tree = clonePruned(moovBox)
@@ -368,6 +404,9 @@ object Mp4CencDecryptor {
         }
 
         val first = serialize(tree)
+        if (!shiftChunkOffsets) {
+            return first
+        }
         val delta = moovFileSize - first.size.toLong()
         val moovEnd = moovFileOff + moovFileSize
         for (b in all) {
@@ -396,6 +435,48 @@ object Mp4CencDecryptor {
         return serialize(tree)
     }
 
+    internal fun buildStreamingMoovPlan(
+        moovBytes: ByteArray,
+        moovOff: Long,
+        totalLength: Long
+    ): StreamingMoovBuildResult {
+        require(moovBytes.size.toLong() in 16L..MAX_MOOV_BYTES) { "MP4 moov 大小异常: ${moovBytes.size}" }
+        val moovTree = parseBoxes(moovBytes, 0, moovBytes.size)
+        val extracted = extractSpansWithFlags(moovBytes, moovTree, totalLength)
+        if (extracted.hasMvex) {
+            throw StreamingNotSupportedException("暂不支持分段 fMP4 流式解密")
+        }
+        if (extracted.sawEncryptedEntry && extracted.spans.isEmpty()) {
+            throw StreamingNotSupportedException("MP4 缺少可用 CENC 样本索引")
+        }
+        val rebuilt = rebuildMoov(
+            moovBytes = moovBytes,
+            moovFileOff = moovOff,
+            moovFileSize = moovBytes.size.toLong(),
+            moovTree = moovTree,
+            shiftChunkOffsets = false
+        )
+        val delta = moovBytes.size - rebuilt.size
+        val moovPatch = when {
+            delta == 0 -> rebuilt
+            delta >= 8 -> ByteArray(moovBytes.size).also { out ->
+                System.arraycopy(rebuilt, 0, out, 0, rebuilt.size)
+                writeU32(out, rebuilt.size, delta.toLong())
+                out[rebuilt.size + 4] = 'f'.code.toByte()
+                out[rebuilt.size + 5] = 'r'.code.toByte()
+                out[rebuilt.size + 6] = 'e'.code.toByte()
+                out[rebuilt.size + 7] = 'e'.code.toByte()
+            }
+            else -> throw StreamingNotSupportedException("MP4 moov 差值无法原位对齐: $delta")
+        }
+        return StreamingMoovBuildResult(
+            moovOff = moovOff,
+            totalLength = totalLength,
+            moovPatch = moovPatch,
+            spans = extracted.spans
+        )
+    }
+
     private fun copyPlainRange(
         reader: RandomReader,
         out: OutputStream,
@@ -421,8 +502,8 @@ object Mp4CencDecryptor {
         val moovBytes = ByteArray(moovBox.size.toInt())
         reader.readAt(moovBox.off, moovBytes, 0, moovBytes.size)
         val moovTree = parseBoxes(moovBytes, 0, moovBytes.size)
-        val spans = extractEncryptedSpans(moovBytes, moovTree, total)
-        val newMoov = rebuildMoov(moovBytes, moovBox.off, moovBox.size, moovTree)
+        val spans = extractSpansWithFlags(moovBytes, moovTree, total).spans
+        val newMoov = rebuildMoov(moovBytes, moovBox.off, moovBox.size, moovTree, shiftChunkOffsets = true)
 
         val cipher = Cipher.getInstance("AES/CTR/NoPadding")
         val keySpec = SecretKeySpec(key16, "AES")

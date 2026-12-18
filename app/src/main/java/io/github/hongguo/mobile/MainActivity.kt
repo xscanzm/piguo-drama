@@ -84,6 +84,7 @@ import io.github.hongguo.mobile.ui.theme.BgBlack
 import io.github.hongguo.mobile.ui.theme.CoralRed
 import io.github.hongguo.mobile.ui.theme.HongguoTheme
 import io.github.hongguo.mobile.ui.theme.TextSecondary
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
     private var pipReceiverRegistered = false
@@ -224,6 +225,9 @@ private fun HongguoRootApp(container: AppContainer) {
     var showExitHint by remember { mutableStateOf(false) }
 
     LaunchedEffect(settings.backgroundAudioPlay, playbackMeta) {
+        if (!playbackMeta.isPlaying && playbackMeta.active) {
+            delay(150L)
+        }
         PlaybackForegroundService.sync(context, settings.backgroundAudioPlay, playbackMeta)
     }
 
@@ -237,6 +241,9 @@ private fun HongguoRootApp(container: AppContainer) {
         playbackMeta.videoWidth,
         playbackMeta.videoHeight
     ) {
+        if (!inPip && !playbackMeta.isPlaying && playbackMeta.active) {
+            delay(150L)
+        }
         val autoEnter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             settings.autoPipOnLeave &&
             playbackMeta.active &&

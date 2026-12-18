@@ -3,6 +3,8 @@ package io.github.hongguo.mobile.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -47,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -91,6 +94,8 @@ import io.github.hongguo.mobile.player.ResolvedMediaSource
 import io.github.hongguo.mobile.player.SleepTimerManager
 import io.github.hongguo.mobile.player.SleepTimerMode
 import io.github.hongguo.mobile.player.SleepTimerState
+import io.github.hongguo.mobile.player.isForegroundSafeToPreload
+import io.github.hongguo.mobile.player.resolveStandbyTargetPage
 import io.github.hongguo.mobile.ui.components.DramaDetailSheet
 import io.github.hongguo.mobile.ui.components.DramaQualitySheet
 import io.github.hongguo.mobile.ui.components.EpisodePickerSheet
@@ -214,6 +219,7 @@ fun DramaSeriesPlayerScreen(
     val pagerState = rememberPagerState(initialPage = startPage, pageCount = { loadedDetail.episodes.size })
     val episodeStates = remember(loadedDetail.seriesId) { mutableStateMapOf<String, EpisodeLoadState>() }
     val autoRecoveredVids = remember(loadedDetail.seriesId) { mutableStateMapOf<String, Int>() }
+    val forceDownloadVids = remember(loadedDetail.seriesId) { mutableStateMapOf<String, Boolean>() }
     val episodeRetryTicks = remember(loadedDetail.seriesId) { mutableStateMapOf<String, Int>() }
     val consumedRetryBypassTicks = remember(loadedDetail.seriesId) { mutableMapOf<String, Int>() }
     val livePositions = remember(loadedDetail.seriesId) { mutableStateMapOf<Int, Long>() }
@@ -227,7 +233,10 @@ fun DramaSeriesPlayerScreen(
     var isCurEpUserPaused by remember(loadedDetail.seriesId) { mutableStateOf(false) }
     var curPositionMs by remember(loadedDetail.seriesId) { mutableLongStateOf(0L) }
     var curDurationMs by remember(loadedDetail.seriesId) { mutableLongStateOf(0L) }
+    var curEpBufferedAheadMs by remember(loadedDetail.seriesId) { mutableLongStateOf(0L) }
     var bgActiveEpisodeIdx by remember(loadedDetail.seriesId) { mutableStateOf<Int?>(null) }
+    val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsState()
+    val hotStandbySupported by container.playerPool.hotStandbySupported.collectAsState()
     var autoCleanHidden by remember(loadedDetail.seriesId) { mutableStateOf(false) }
     var isInitialAutoCleanPending by remember(loadedDetail.seriesId) { mutableStateOf(true) }
     var remoteCmdSeq by remember(loadedDetail.seriesId) { mutableIntStateOf(0) }
@@ -364,10 +373,13 @@ fun DramaSeriesPlayerScreen(
         }
     }
 
-    DisposableEffect(busOwnerId) {
+    DisposableEffect(busOwnerId, loadedDetail.seriesId) {
         container.mediaCache.setSeriesPlayerActive(true)
+        container.mediaCache.setActiveForegroundSeries(loadedDetail.seriesId)
         onDispose {
             flushCurrentCloudProgress(force = true)
+            container.mediaCache.setForegroundPlaybackReady(true)
+            container.mediaCache.setActiveForegroundSeries(null)
             container.mediaCache.setSeriesPlayerActive(false)
             container.playbackControlBus.clearIfOwner(busOwnerId)
             container.localStore.flushWatchHistory()
@@ -377,6 +389,26 @@ fun DramaSeriesPlayerScreen(
 
     val activeMetaPage = ((bgActiveEpisodeIdx?.minus(1)) ?: pagerState.currentPage)
         .coerceIn(0, (loadedDetail.episodes.size - 1).coerceAtLeast(0))
+    val activeEpState = loadedDetail.episodes.getOrNull(activeMetaPage)?.let { episodeStates[it.vid] }
+
+    LaunchedEffect(
+        activeEpState?.loading,
+        activeEpState?.error,
+        activeEpState?.media?.isLocalFile,
+        isCurEpUserPaused,
+        isCurEpPlaying,
+        curEpBufferedAheadMs
+    ) {
+        val safeToPreload = isForegroundSafeToPreload(
+            isLoading = activeEpState?.loading == true,
+            hasError = activeEpState?.error != null,
+            isUserPaused = isCurEpUserPaused,
+            isLocalFile = activeEpState?.media?.isLocalFile == true,
+            firstFrameRendered = isCurEpPlaying || curEpBufferedAheadMs > 0L,
+            bufferedAheadMs = curEpBufferedAheadMs
+        )
+        container.mediaCache.setForegroundPlaybackReady(safeToPreload)
+    }
 
     LaunchedEffect(pagerState.currentPage) {
         if (bgActiveEpisodeIdx != null && bgActiveEpisodeIdx == pagerState.currentPage + 1) {
@@ -384,6 +416,7 @@ fun DramaSeriesPlayerScreen(
         }
         curPositionMs = livePositions[pagerState.currentPage + 1] ?: 0L
         curDurationMs = 0L
+        curEpBufferedAheadMs = 0L
     }
 
     LaunchedEffect(
@@ -442,8 +475,11 @@ fun DramaSeriesPlayerScreen(
         } else {
             bgActiveEpisodeIdx = null
             scope.launch {
-                if (foregroundActive) {
-                    pagerState.animateScrollToPage(safeTarget)
+                if (foregroundActive && !inPip) {
+                    pagerState.animateScrollToPage(
+                        safeTarget,
+                        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)
+                    )
                 } else {
                     pagerState.scrollToPage(safeTarget)
                 }
@@ -529,7 +565,8 @@ fun DramaSeriesPlayerScreen(
             consumedRetryBypassTicks[ep.vid] = curEpRetryTick
         }
         if (curState?.media == null && curState?.loading != true) {
-            val quickPeek = if (!bypassForRetry) container.mediaCache.peekResolvedSource(ep.vid, effectiveQuality) else null
+            val forceFull = forceDownloadVids[ep.vid] == true
+            val quickPeek = if (!bypassForRetry && !forceFull) container.mediaCache.peekResolvedSource(ep.vid, effectiveQuality) else null
             if (quickPeek != null) {
                 episodeStates[ep.vid] = EpisodeLoadState(media = quickPeek, loading = false)
             } else {
@@ -540,7 +577,8 @@ fun DramaSeriesPlayerScreen(
                         vid = ep.vid,
                         quality = effectiveQuality,
                         seriesId = loadedDetail.seriesId,
-                        bypassCooldown = bypassForRetry
+                        bypassCooldown = bypassForRetry,
+                        forceFullDownload = forceFull
                     )
                     markedLoading = false
                     episodeStates[ep.vid] = EpisodeLoadState(media = resolved, loading = false)
@@ -567,12 +605,20 @@ fun DramaSeriesPlayerScreen(
                 loadedDetail.episodes.getOrNull(pagerState.currentPage + 1)?.vid,
                 loadedDetail.episodes.getOrNull(pagerState.currentPage + 2)?.vid
             )
+            for (nv in nextVids) {
+                if (episodeStates[nv]?.media == null) {
+                    container.mediaCache.peekResolvedSource(nv, effectiveQuality)?.let { peeked ->
+                        episodeStates[nv] = EpisodeLoadState(media = peeked, loading = false)
+                    }
+                }
+            }
             if (nextVids.isNotEmpty()) {
                 container.mediaCache.preloadInBackground(
                     vids = nextVids,
                     quality = effectiveQuality,
                     seriesId = loadedDetail.seriesId,
                     wifiOnly = settings.wifiOnlyPreload,
+                    cancelStaleSeries = true,
                     onEpisodeReady = { readyVid, readyMedia ->
                         scope.launch {
                             val existing = episodeStates[readyVid]
@@ -588,6 +634,17 @@ fun DramaSeriesPlayerScreen(
 
     val isFav = favorites.any { it.seriesId == loadedDetail.seriesId }
     val topBarVisible = !effectiveCleanMode && !longPressActive && !inPip && (!isFullscreen || fullscreenControlsVisible)
+    val allowStandbyHere = hotStandbySupported && lifecycleState.isAtLeast(Lifecycle.State.STARTED) && !inPip
+    val standbyPage by remember(pagerState, loadedDetail.episodes.size, allowStandbyHere) {
+        derivedStateOf {
+            resolveStandbyTargetPage(
+                currentPage = pagerState.currentPage,
+                pageCount = loadedDetail.episodes.size,
+                currentPageOffsetFraction = pagerState.currentPageOffsetFraction,
+                allowStandby = allowStandbyHere
+            )
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -603,7 +660,8 @@ fun DramaSeriesPlayerScreen(
         ) { page ->
             val ep = loadedDetail.episodes[page]
             val st = episodeStates[ep.vid] ?: EpisodeLoadState()
-            val isActive = page == pagerState.currentPage
+            val isActive = page == activeMetaPage
+            val isWarmStandby = allowStandbyHere && page == standbyPage && page != activeMetaPage
             val qResume = qualityResumePos
             val startPos = when {
                 qResume != null && qResume.first == page -> qResume.second
@@ -627,6 +685,10 @@ fun DramaSeriesPlayerScreen(
                     errorMessage = st.error,
                     coverUrl = loadedDetail.cover,
                     isActive = isActive,
+                    isWarmStandby = isWarmStandby,
+                    onBufferedAheadUpdate = { ahead ->
+                        if (isActive) curEpBufferedAheadMs = ahead
+                    },
                     initialPositionMs = startPos,
                     playbackSpeed = settings.playbackSpeed,
                     mediaCache = container.mediaCache,
@@ -643,6 +705,7 @@ fun DramaSeriesPlayerScreen(
                         val count = autoRecoveredVids[ep.vid] ?: 0
                         if (count < 1) {
                             autoRecoveredVids[ep.vid] = count + 1
+                            forceDownloadVids[ep.vid] = true
                             st.media?.takeIf { it.isLocalFile }?.uri?.path?.let { p ->
                                 java.io.File(p).takeIf(java.io.File::exists)?.delete()
                             }
@@ -653,6 +716,7 @@ fun DramaSeriesPlayerScreen(
                     },
                     onRetry = {
                         autoRecoveredVids.remove(ep.vid)
+                        forceDownloadVids.remove(ep.vid)
                         st.media?.takeIf { it.isLocalFile }?.uri?.path?.let { p ->
                             java.io.File(p).takeIf(java.io.File::exists)?.delete()
                         }
@@ -918,7 +982,7 @@ fun DramaSeriesPlayerScreen(
             },
             onOpenEpisodeSheet = { openEpisodeSheet() },
             onNextEpisode = {
-                scope.launch { pagerState.animateScrollToPage(pagerState.currentPage + 1) }
+                navigateToEpisodePage(pagerState.currentPage + 1)
             },
             modifier = Modifier
                 .align(Alignment.TopCenter)

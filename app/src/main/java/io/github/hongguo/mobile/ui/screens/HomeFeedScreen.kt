@@ -3,6 +3,8 @@ package io.github.hongguo.mobile.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -53,6 +55,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -76,6 +79,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import coil.imageLoader
 import coil.request.ImageRequest
 import io.github.hongguo.mobile.AppContainer
@@ -107,6 +111,8 @@ import io.github.hongguo.mobile.player.SleepTimerManager
 import io.github.hongguo.mobile.player.SleepTimerMode
 import io.github.hongguo.mobile.player.SleepTimerState
 import io.github.hongguo.mobile.player.computeFeedLowWaterMark
+import io.github.hongguo.mobile.player.isForegroundSafeToPreload
+import io.github.hongguo.mobile.player.resolveStandbyTargetPage
 import io.github.hongguo.mobile.player.shouldSoftRefreshFeedSession
 import io.github.hongguo.mobile.ui.components.CategoryTagChips
 import io.github.hongguo.mobile.ui.components.DarkHorseBadge
@@ -380,6 +386,8 @@ private class HomeFeedRuntimeState(
     var handledInitialBoot by mutableStateOf(false)
     val preloadedNextEpisodeSeries = mutableSetOf<String>()
     val autoRecoveredSeries = mutableStateMapOf<String, Int>()
+    val forceDownloadSeries = mutableStateMapOf<String, Boolean>()
+    var curBufferedAheadMs by mutableLongStateOf(0L)
     var feedLoadJob: Job? = null
     var feedLoadSeq: Int = 0
     val busOwnerId: String = "home_feed_${System.nanoTime()}"
@@ -718,6 +726,22 @@ fun HomeFeedScreen(
                 }
             }
         } else {
+            val hotStandbySupported by container.playerPool.hotStandbySupported.collectAsState()
+            val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+            val allowStandbyHere = isRouteVisible &&
+                hotStandbySupported &&
+                lifecycleState.isAtLeast(Lifecycle.State.STARTED) &&
+                !inPip
+            val standbyPage by remember(pagerState, state.feedItems.size, allowStandbyHere) {
+                derivedStateOf {
+                    resolveStandbyTargetPage(
+                        currentPage = pagerState.currentPage,
+                        pageCount = state.feedItems.size,
+                        currentPageOffsetFraction = pagerState.currentPageOffsetFraction,
+                        allowStandby = allowStandbyHere
+                    )
+                }
+            }
             VerticalPager(
                 state = pagerState,
                 beyondViewportPageCount = 1,
@@ -728,6 +752,7 @@ fun HomeFeedScreen(
                 val drama = state.feedItems[page]
                 val epState = state.episodeStates[drama.seriesId] ?: FeedEpisodeState(episodeIndex = drama.initialEpisodeIndex)
                 val isPageActive = isRouteVisible && page == pagerState.currentPage
+                val isWarmStandby = allowStandbyHere && page == standbyPage && !isPageActive
                 val totalEps = epState.detail?.episodes?.size ?: drama.episodeCount
                 val lastHist = history.firstOrNull { it.seriesId == drama.seriesId }
                 val resumePos = when {
@@ -741,6 +766,7 @@ fun HomeFeedScreen(
                     drama = drama,
                     epState = epState,
                     isPageActive = isPageActive,
+                    isWarmStandby = isWarmStandby,
                     isFav = favorites.any { it.seriesId == drama.seriesId },
                     inPip = inPip,
                     topBarVisible = topBarVisible,
@@ -751,10 +777,14 @@ fun HomeFeedScreen(
                     remoteCommandTrigger = if (isPageActive) state.remoteCommandTrigger else null,
                     canAutoRecover = (state.autoRecoveredSeries[drama.seriesId] ?: 0) < 1,
                     livePositionMs = state.livePositions[drama.seriesId],
+                    onBufferedAheadUpdate = { ahead ->
+                        if (isPageActive) state.curBufferedAheadMs = ahead
+                    },
                     onAutoRecover = {
                         val count = state.autoRecoveredSeries[drama.seriesId] ?: 0
                         if (count < 1) {
                             state.autoRecoveredSeries[drama.seriesId] = count + 1
+                            state.forceDownloadSeries[drama.seriesId] = true
                             epState.media?.takeIf { it.isLocalFile }?.uri?.path?.let { p ->
                                 java.io.File(p).takeIf(java.io.File::exists)?.delete()
                             }
@@ -770,6 +800,7 @@ fun HomeFeedScreen(
                     },
                     onRetry = {
                         state.autoRecoveredSeries.remove(drama.seriesId)
+                        state.forceDownloadSeries.remove(drama.seriesId)
                         epState.media?.takeIf { it.isLocalFile }?.uri?.path?.let { p ->
                             java.io.File(p).takeIf(java.io.File::exists)?.delete()
                         }
@@ -795,7 +826,12 @@ fun HomeFeedScreen(
                                 onOpenSeriesPlayer(drama.seriesId, action.nextEpisodeIndex, 0L)
                             }
                             is HomeFeedEndedAction.AdvanceFeedPage -> {
-                                scope.launch { pagerState.animateScrollToPage(action.nextPage) }
+                                scope.launch {
+                                    pagerState.animateScrollToPage(
+                                        action.nextPage,
+                                        animationSpec = tween(180, easing = FastOutSlowInEasing)
+                                    )
+                                }
                             }
                             HomeFeedEndedAction.None -> Unit
                         }
@@ -1305,7 +1341,10 @@ private fun HomeFeedPlaybackEffects(
                     val nextPage = pagerState.currentPage + 1
                     if (nextPage < state.feedItems.size) {
                         if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                            pagerState.animateScrollToPage(nextPage)
+                            pagerState.animateScrollToPage(
+                                nextPage,
+                                animationSpec = tween(180, easing = FastOutSlowInEasing)
+                            )
                         } else {
                             pagerState.scrollToPage(nextPage)
                         }
@@ -1315,7 +1354,10 @@ private fun HomeFeedPlaybackEffects(
                     val prevPage = pagerState.currentPage - 1
                     if (prevPage >= 0) {
                         if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                            pagerState.animateScrollToPage(prevPage)
+                            pagerState.animateScrollToPage(
+                                prevPage,
+                                animationSpec = tween(180, easing = FastOutSlowInEasing)
+                            )
                         } else {
                             pagerState.scrollToPage(prevPage)
                         }
@@ -1357,6 +1399,7 @@ private fun HomeFeedPlaybackEffects(
     LaunchedEffect(curPageSeriesId, isRouteVisible) {
         overlay.isCurFeedUserPaused = false
         overlay.isCurFeedPlaying = false
+        state.curBufferedAheadMs = 0L
         container.mediaCache.setActiveForegroundSeries(if (isRouteVisible) curPageSeriesId else null)
     }
 
@@ -1365,15 +1408,22 @@ private fun HomeFeedPlaybackEffects(
         curPageSeriesId,
         overlay.isCurFeedPlaying,
         overlay.isCurFeedUserPaused,
+        curFeedState?.loading,
         curFeedState?.media?.isLocalFile,
-        curFeedState?.error
+        curFeedState?.error,
+        state.curBufferedAheadMs
     ) {
         val foregroundReady = !isRouteVisible ||
             curPageSeriesId == null ||
-            overlay.isCurFeedPlaying ||
-            overlay.isCurFeedUserPaused ||
-            curFeedState?.error != null ||
-            curFeedState?.media?.isLocalFile == true
+            curFeedState?.media?.isLocalFile == true ||
+            isForegroundSafeToPreload(
+                isLoading = curFeedState?.loading == true,
+                hasError = curFeedState?.error != null,
+                isUserPaused = overlay.isCurFeedUserPaused,
+                isLocalFile = curFeedState?.media?.isLocalFile == true,
+                firstFrameRendered = overlay.isCurFeedPlaying,
+                bufferedAheadMs = state.curBufferedAheadMs
+            )
         container.mediaCache.setForegroundPlaybackReady(foregroundReady)
     }
 
@@ -1491,7 +1541,8 @@ private fun HomeFeedPlaybackEffects(
                             vid = knownVid,
                             quality = effectiveQuality,
                             seriesId = curItem.seriesId,
-                            bypassCooldown = bypassForRetry
+                            bypassCooldown = bypassForRetry,
+                            forceFullDownload = state.forceDownloadSeries[curItem.seriesId] == true
                         )
                         markedLoading = false
                         val latestState = state.episodeStates[curItem.seriesId]
@@ -1519,7 +1570,8 @@ private fun HomeFeedPlaybackEffects(
                             vid = vid,
                             quality = effectiveQuality,
                             seriesId = curItem.seriesId,
-                            bypassCooldown = bypassForRetry
+                            bypassCooldown = bypassForRetry,
+                            forceFullDownload = state.forceDownloadSeries[curItem.seriesId] == true
                         )
                         markedLoading = false
                         state.episodeStates[curItem.seriesId] = FeedEpisodeState(
@@ -1672,6 +1724,7 @@ private fun HomeFeedPagerPage(
     drama: DramaSummary,
     epState: FeedEpisodeState,
     isPageActive: Boolean,
+    isWarmStandby: Boolean = false,
     isFav: Boolean,
     inPip: Boolean,
     topBarVisible: Boolean,
@@ -1682,6 +1735,7 @@ private fun HomeFeedPagerPage(
     remoteCommandTrigger: Pair<Int, PlaybackRemoteCommand>?,
     canAutoRecover: Boolean,
     livePositionMs: Long?,
+    onBufferedAheadUpdate: ((Long) -> Unit)? = null,
     onAutoRecover: () -> Unit,
     onRetry: () -> Unit,
     onEnded: () -> Unit,
@@ -1710,6 +1764,8 @@ private fun HomeFeedPagerPage(
             errorMessage = epState.error,
             coverUrl = epState.detail?.cover?.ifEmpty { drama.cover } ?: drama.cover,
             isActive = isPageActive,
+            isWarmStandby = isWarmStandby,
+            onBufferedAheadUpdate = onBufferedAheadUpdate,
             initialPositionMs = resumePos,
             playbackSpeed = settings.playbackSpeed,
             mediaCache = container.mediaCache,

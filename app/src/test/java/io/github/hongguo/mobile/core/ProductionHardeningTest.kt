@@ -408,6 +408,12 @@ class ProductionHardeningTest {
         val mp4File = File(mainJavaDir!!, "io/github/hongguo/mobile/core/Mp4CencDecryptor.kt")
         assertFalse("Mp4CencDecryptor must stream without .readBytes()", mp4File.readText().contains(".readBytes("))
 
+        val cencEngineFile = File(mainJavaDir, "io/github/hongguo/mobile/core/CencStreamEngine.kt")
+        assertFalse("CencStreamEngine must stream without .readBytes()", cencEngineFile.readText().contains(".readBytes("))
+
+        val cencDsFile = File(mainJavaDir, "io/github/hongguo/mobile/player/StreamingCencDataSource.kt")
+        assertFalse("StreamingCencDataSource must not buffer streams via .readBytes()", cencDsFile.readText().contains(".readBytes("))
+
         val cacheFile = File(mainJavaDir, "io/github/hongguo/mobile/player/MediaCacheManager.kt")
         assertFalse("MediaCacheManager must use suspend delay() instead of Thread.sleep()", cacheFile.readText().contains("Thread.sleep("))
 
@@ -545,6 +551,21 @@ class ProductionHardeningTest {
         assertTrue(
             "DramaSeriesPlayerScreen VerticalPager must define stable item keys",
             seriesText.contains("key = { idx -> loadedDetail.episodes.getOrNull(idx)?.vid ?: idx }")
+        )
+        assertTrue(
+            "DramaSeriesPlayerScreen must wire hot standby & foreground yield gates",
+            seriesText.contains("resolveStandbyTargetPage") && seriesText.contains("isForegroundSafeToPreload")
+        )
+        assertTrue(
+            "HomeFeedScreen must wire hot standby & foreground yield gates",
+            homeText.contains("resolveStandbyTargetPage") && homeText.contains("isForegroundSafeToPreload")
+        )
+
+        val resLayoutDir = File(mainJavaDir.parentFile, "res/layout")
+        val shutterXml = File(resLayoutDir, "player_texture_view.xml").readText()
+        assertTrue(
+            "player_texture_view.xml must keep transparent shutter background to avoid black flash",
+            shutterXml.contains("""app:shutter_background_color="@android:color/transparent"""")
         )
     }
 }
