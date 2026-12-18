@@ -421,6 +421,27 @@ class HongguoApiClient(
         }
     }
 
+    private fun executePlainPostJson(
+        url: String,
+        bodyJson: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutMs: Long = 10_000L
+    ): JSONObject {
+        val req = Request.Builder().url(url).apply {
+            headers.forEach { (k, v) -> header(k, v) }
+            post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        }.build()
+        val client = httpClient.newBuilder()
+            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            val raw = resp.body?.string().orEmpty()
+            if (raw.isBlank()) throw EmptyResponseException("接口返回空响应 (HTTP ${resp.code})")
+            return JSONObject(raw)
+        }
+    }
+
     private fun extractRouterData(html: String): JSONObject {
         val marker = Regex("(?:window\\.)?_ROUTER_DATA\\s*=\\s*\\{").find(html)
             ?: error("来源页面未返回目录数据")
@@ -1295,7 +1316,13 @@ class HongguoApiClient(
                     put("req_type", if (page == 1) "default" else "only_content")
                     put("client_req_type", 3)
                 }.toString()
-                LegacySigner.signedMetadataRequest(CATEGORY_API, emptyMap(), bodyJson, cookieHeader = cookie, identity = id)
+                LegacySigner.buildV5PlaybackRequest(
+                    payloadJson = bodyJson,
+                    identity = id,
+                    cookieHeader = null,
+                    apiPath = CATEGORY_API,
+                    currentAppProfile = true
+                )
             }
         }
 
@@ -1307,9 +1334,14 @@ class HongguoApiClient(
                 preserveLargeFields = listOf("series_id", "vid")
             )
         } catch (e: EmptyResponseException) {
-            if (authSessionProvider() == null) {
-                val freshId = runCatching { registrar.getOrRegister(forceFresh = true, bypassCooldown = true) }.getOrNull()
-                    ?: throw e
+            val freshId = if (authSessionProvider() == null) {
+                runCatching { registrar.getOrRegister(forceFresh = true, bypassCooldown = true) }.getOrNull()
+            } else if (ranking == null) {
+                runCatching { registrar.registerTemporary() }.getOrNull()
+            } else {
+                null
+            }
+            if (freshId != null) {
                 executeSignedJson(
                     signed = buildCatalogSigned(freshId),
                     method = if (ranking != null) "GET" else "POST",
@@ -1967,11 +1999,23 @@ class HongguoApiClient(
             error("官网返回剧集标识不匹配")
         }
         val vids = detail.optJSONArray("vid_list") ?: error("分集列表为空")
+        val numericPattern = Regex("^\\d{1,30}$")
+        val webTokenPattern = Regex("^v1_[A-Za-z0-9_-]{10,64}$")
         val episodes = ArrayList<EpisodeItem>(vids.length())
         for (i in 0 until vids.length()) {
             val vid = vids.optString(i, "").trim()
-            if (Regex("^\\d{1,30}$").matches(vid)) {
+            if (numericPattern.matches(vid)) {
                 episodes.add(EpisodeItem(vid = vid, index = i + 1, title = "第${i + 1}集"))
+            }
+        }
+        if (episodes.isEmpty()) {
+            val accessibleLimit = detail.optInt("accessible_episode_cnt", 0)
+            val limit = if (accessibleLimit > 0) minOf(vids.length(), accessibleLimit) else vids.length()
+            for (i in 0 until limit) {
+                val vid = vids.optString(i, "").trim()
+                if (webTokenPattern.matches(vid)) {
+                    episodes.add(EpisodeItem(vid = vid, index = i + 1, title = "第${i + 1}集"))
+                }
             }
         }
         require(episodes.isNotEmpty()) { "暂无可播分集" }
@@ -1981,6 +2025,96 @@ class HongguoApiClient(
             cover = compatibleCover(detail.optString("series_cover")),
             description = cleanTitle(detail.optString("series_intro")),
             episodeLabel = cleanTitle(detail.optString("episode_right_text")),
+            episodes = episodes
+        )
+    }
+
+    private fun buildDramaDetailFromVideoData(vd: JSONObject, seriesId: String): DramaDetail? {
+        val actualSid = vd.optString("series_id", "").trim()
+        if (actualSid.isNotEmpty() && actualSid != seriesId) return null
+        val vl = vd.optJSONArray("video_list") ?: return null
+        val rawEps = ArrayList<Triple<Int, Boolean, EpisodeItem>>(vl.length())
+        for (i in 0 until vl.length()) {
+            val item = vl.optJSONObject(i) ?: continue
+            val vid = item.optString("vid", "").trim()
+            if (!Regex("^\\d{1,30}$").matches(vid)) continue
+            val idx = item.optInt("vid_index", i + 1).coerceAtLeast(1)
+            val digg = item.optLong("digged_count", 0L).coerceAtLeast(0L)
+            val cmt = item.optLong("comment_count", 0L).coerceAtLeast(0L)
+            val isNewly = item.optBoolean("is_newly_update", false)
+            rawEps.add(
+                Triple(
+                    idx,
+                    isNewly,
+                    EpisodeItem(vid = vid, index = idx, title = "第${idx}集", diggCount = digg, commentCount = cmt)
+                )
+            )
+        }
+        if (rawEps.isEmpty()) return null
+        val sortedRows = rawEps.sortedBy { it.first }
+        val sortedEps = sortedRows.mapIndexed { idx, pair ->
+            pair.third.copy(index = idx + 1, title = "第${idx + 1}集")
+        }
+        val newlyCount = sortedRows.count { it.second }
+        val followedCnt = vd.optLong("followed_cnt", 0L).coerceAtLeast(0L)
+        val seriesPlayCnt = vd.optLong("series_play_cnt", 0L).coerceAtLeast(0L)
+        val epLabel = cleanTitle(vd.optString("episode_right_text")).ifEmpty { "全${sortedEps.size}集" }
+        val isCompleted = parseCompletedStatus(epLabel)
+        val createTimeSec = vd.optLong("create_time", 0L).coerceAtLeast(0L)
+        val rawCat = vd.opt("category_schema")
+        val categoryNames = DramaTagger.parseCategoryNames(rawCat)
+        val displayTags = DramaTagger.pickDisplayTags(categoryNames)
+        val parsedGender = DramaTagger.parseGender(rawCat)
+        val gender = if (parsedGender >= 0) parsedGender else (ratingCache.get(seriesId)?.gender ?: -1)
+        val quality = buildQuality(
+            seriesId = seriesId,
+            episodeDiggs = sortedEps.map { it.diggCount },
+            episodeComments = sortedEps.map { it.commentCount },
+            followedCount = followedCnt,
+            seriesPlayCount = seriesPlayCnt,
+            createTimeSec = createTimeSec,
+            isCompleted = isCompleted,
+            newlyUpdatedCount = newlyCount
+        )
+        return DramaDetail(
+            seriesId = seriesId,
+            title = cleanTitle(vd.optString("series_title")).ifEmpty { "未命名短剧" },
+            cover = compatibleCover(vd.optString("series_cover").ifEmpty { vd.optString("cover_url") }),
+            description = cleanTitle(vd.optString("series_intro")),
+            episodeLabel = epLabel,
+            episodes = sortedEps,
+            followedCount = followedCnt,
+            seriesPlayCount = seriesPlayCnt,
+            quality = quality,
+            categoryNames = categoryNames,
+            displayTags = displayTags,
+            gender = gender,
+            createTimeSec = createTimeSec,
+            isCompleted = isCompleted
+        )
+    }
+
+    private fun parseDirectoryAllItemsDetail(data: JSONObject, seriesId: String): DramaDetail? {
+        val itemList = data.optJSONArray("item_data_list") ?: return null
+        val episodes = ArrayList<EpisodeItem>(itemList.length())
+        val seen = HashSet<String>(itemList.length())
+        for (i in 0 until itemList.length()) {
+            val row = itemList.optJSONObject(i) ?: continue
+            val vid = row.optString("item_id", "").trim()
+            if (!Regex("^\\d{1,30}$").matches(vid) || !seen.add(vid)) continue
+            val epIdx = episodes.size + 1
+            val epTitle = cleanTitle(row.optString("title")).ifEmpty { "第${epIdx}集" }
+            episodes.add(EpisodeItem(vid = vid, index = epIdx, title = epTitle))
+        }
+        if (episodes.isEmpty()) return null
+        val bookInfo = data.optJSONObject("book_info")
+        val epLabel = cleanTitle(bookInfo?.optString("sub_info")).ifEmpty { "全${episodes.size}集" }
+        return DramaDetail(
+            seriesId = seriesId,
+            title = cleanTitle(bookInfo?.optString("book_name")).ifEmpty { "未命名短剧" },
+            cover = compatibleCover(bookInfo?.optString("thumb_url")),
+            description = cleanTitle(bookInfo?.optString("abstract")),
+            episodeLabel = epLabel,
             episodes = episodes
         )
     }
@@ -2000,30 +2134,46 @@ class HongguoApiClient(
             activeIdentity()
         }
         var activeCookie = if (anonymous) null else currentCookieHeader()
-        val bodyJson = JSONObject().apply {
+        val videoDetailBody = JSONObject().apply {
+            put("series_id", seriesId)
             put("biz_param", JSONObject().apply {
+                put("caller_scene", "single_col")
                 put("detail_page_version", 0)
-                put("disable_digg_stat", false)
+                put("from_video_id", "")
                 put("need_all_video_definition", false)
                 put("need_mp4_align", false)
-                put("source", 7)
-                put("use_os_player", false)
-                put("use_server_dns", false)
+                put("source", 4)
+                put("video_id_type", 1)
             })
-            put("dr_scene", "preload")
-            put("series_id", seriesId)
         }.toString()
 
         var lastErr: Exception? = null
         var refreshedDevice = false
-        for (host in LegacySigner.PRELOAD_PLAYBACK_HOSTS.take(4)) {
-            val signed = LegacySigner.buildV5PlaybackRequest(
-                payloadJson = bodyJson,
+        suspend fun rotateIdentityIfNeeded() {
+            if (refreshedDevice) return
+            refreshedDevice = true
+            activeCookie = null
+            runCatching {
+                identity = if (anonymous) {
+                    registrar.registerTemporary()
+                } else {
+                    registrar.getOrRegister(forceFresh = true, bypassCooldown = true)
+                }
+            }
+        }
+
+        // Route 1: Primary POST /novel/player/video_detail/v1/ with player signing (Argus + Ladon)
+        val playerDetailHosts = listOf(
+            "api5-normal-sinfonlineb.fqnovel.com",
+            "api5-normal-sinfonlinea.fqnovel.com",
+            "api5-normal-sinfonlinec.fqnovel.com"
+        )
+        for (host in playerDetailHosts) {
+            val signed = LegacySigner.buildPlayerVideoDetailRequest(
+                payloadJson = videoDetailBody,
                 identity = identity,
                 hostOverride = host,
-                cookieHeader = activeCookie,
-                apiPath = "/novel/player/multi_video_detail/v1/",
-                currentAppProfile = true
+                cookieHeader = activeCookie
             )
             try {
                 val res = executeSignedJson(
@@ -2032,83 +2182,74 @@ class HongguoApiClient(
                     timeoutMs = 10_000L,
                     preserveLargeFields = listOf("series_id", "vid")
                 )
-                if (res.optInt("code", -1) != 0) continue
-                val vd = res.optJSONObject("data")?.optJSONObject(seriesId)?.optJSONObject("video_data") ?: continue
-                val vl = vd.optJSONArray("video_list") ?: continue
-                val rawEps = ArrayList<Triple<Int, Boolean, EpisodeItem>>(vl.length())
-                for (i in 0 until vl.length()) {
-                    val item = vl.optJSONObject(i) ?: continue
-                    val vid = item.optString("vid", "").trim()
-                    if (!Regex("^\\d{1,30}$").matches(vid)) continue
-                    val idx = item.optInt("vid_index", i + 1).coerceAtLeast(1)
-                    val digg = item.optLong("digged_count", 0L).coerceAtLeast(0L)
-                    val cmt = item.optLong("comment_count", 0L).coerceAtLeast(0L)
-                    val isNewly = item.optBoolean("is_newly_update", false)
-                    rawEps.add(
-                        Triple(
-                            idx,
-                            isNewly,
-                            EpisodeItem(vid = vid, index = idx, title = "第${idx}集", diggCount = digg, commentCount = cmt)
-                        )
-                    )
+                val bizCode = res.optInt("code", -1)
+                if (bizCode == 110001) {
+                    rotateIdentityIfNeeded()
+                    continue
                 }
-                if (rawEps.isEmpty()) continue
-                val sortedRows = rawEps.sortedBy { it.first }
-                val sortedEps = sortedRows.mapIndexed { idx, pair ->
-                    pair.third.copy(index = idx + 1, title = "第${idx + 1}集")
-                }
-                val newlyCount = sortedRows.count { it.second }
-                val followedCnt = vd.optLong("followed_cnt", 0L).coerceAtLeast(0L)
-                val seriesPlayCnt = vd.optLong("series_play_cnt", 0L).coerceAtLeast(0L)
-                val epLabel = cleanTitle(vd.optString("episode_right_text")).ifEmpty { "全${sortedEps.size}集" }
-                val isCompleted = parseCompletedStatus(epLabel)
-                val createTimeSec = vd.optLong("create_time", 0L).coerceAtLeast(0L)
-                val rawCat = vd.opt("category_schema")
-                val categoryNames = DramaTagger.parseCategoryNames(rawCat)
-                val displayTags = DramaTagger.pickDisplayTags(categoryNames)
-                val parsedGender = DramaTagger.parseGender(rawCat)
-                val gender = if (parsedGender >= 0) parsedGender else (ratingCache.get(seriesId)?.gender ?: -1)
-                val quality = buildQuality(
-                    seriesId = seriesId,
-                    episodeDiggs = sortedEps.map { it.diggCount },
-                    episodeComments = sortedEps.map { it.commentCount },
-                    followedCount = followedCnt,
-                    seriesPlayCount = seriesPlayCnt,
-                    createTimeSec = createTimeSec,
-                    isCompleted = isCompleted,
-                    newlyUpdatedCount = newlyCount
-                )
-                return DramaDetail(
-                    seriesId = seriesId,
-                    title = cleanTitle(vd.optString("series_title")).ifEmpty { "未命名短剧" },
-                    cover = compatibleCover(vd.optString("series_cover").ifEmpty { vd.optString("cover_url") }),
-                    description = cleanTitle(vd.optString("series_intro")),
-                    episodeLabel = epLabel,
-                    episodes = sortedEps,
-                    followedCount = followedCnt,
-                    seriesPlayCount = seriesPlayCnt,
-                    quality = quality,
-                    categoryNames = categoryNames,
-                    displayTags = displayTags,
-                    gender = gender,
-                    createTimeSec = createTimeSec,
-                    isCompleted = isCompleted
-                )
+                if (bizCode != 0) continue
+                val vd = res.optJSONObject("data")?.optJSONObject("video_data") ?: continue
+                buildDramaDetailFromVideoData(vd, seriesId)?.let { return it }
             } catch (e: Exception) {
                 lastErr = e
-                if (e is EmptyResponseException && !refreshedDevice) {
-                    refreshedDevice = true
-                    activeCookie = null
-                    runCatching {
-                        identity = if (anonymous) {
-                            registrar.registerTemporary()
-                        } else {
-                            registrar.getOrRegister(forceFresh = true, bypassCooldown = true)
-                        }
-                    }
+                if (e is EmptyResponseException) {
+                    rotateIdentityIfNeeded()
                 }
             }
         }
+
+        // Route 2: Fallback GET /novel/player/multi_video_detail/v1/ with metadata signing
+        for (host in listOf("api5-normal-sinfonlineb.fqnovel.com", "api5-normal-sinfonlinea.fqnovel.com")) {
+            val signed = LegacySigner.signedMetadataRequest(
+                apiPath = LegacySigner.MULTI_VIDEO_DETAIL_PATH,
+                values = mapOf("series_id" to seriesId, "req_type" to "0"),
+                payloadJson = null,
+                host = host,
+                cookieHeader = activeCookie,
+                identity = identity
+            )
+            try {
+                val res = executeSignedJson(
+                    signed = signed,
+                    method = "GET",
+                    timeoutMs = 9_000L,
+                    preserveLargeFields = listOf("series_id", "vid")
+                )
+                if (res.optInt("code", -1) != 0) continue
+                val data = res.optJSONObject("data") ?: continue
+                val vd = data.optJSONObject(seriesId)?.optJSONObject("video_data")
+                    ?: data.optJSONObject("video_data")
+                    ?: continue
+                buildDramaDetailFromVideoData(vd, seriesId)?.let { return it }
+            } catch (e: Exception) {
+                lastErr = e
+            }
+        }
+
+        // Route 3: Directory items fallback GET /reading/bookapi/directory/all_items/v
+        runCatching {
+            val signed = LegacySigner.signedMetadataRequest(
+                apiPath = LegacySigner.DIRECTORY_ALL_ITEMS_PATH,
+                values = mapOf("book_id" to seriesId, "need_version" to "1"),
+                payloadJson = null,
+                host = "api5-normal-sinfonlineb.fqnovel.com",
+                cookieHeader = activeCookie,
+                identity = identity
+            )
+            val res = executeSignedJson(
+                signed = signed,
+                method = "GET",
+                timeoutMs = 8_000L,
+                preserveLargeFields = listOf("item_id", "book_id")
+            )
+            if (res.optInt("code", -1) == 0) {
+                val data = res.optJSONObject("data")
+                if (data != null) {
+                    parseDirectoryAllItemsDetail(data, seriesId)?.let { return it }
+                }
+            }
+        }.onFailure { if (it is Exception) lastErr = it }
+
         throw (lastErr ?: IllegalStateException("剧集分集列表加载失败"))
     }
 
@@ -2121,12 +2262,20 @@ class HongguoApiClient(
         bypassCooldown: Boolean = false,
         isBackground: Boolean = false
     ): EpisodePlayResult = withContext(Dispatchers.IO) {
-        require(Regex("^\\d{1,30}$").matches(vid)) { "分集编号无效" }
+        val isNumericVid = Regex("^\\d{1,30}$").matches(vid)
+        val isWebTokenVid = Regex("^v1_[A-Za-z0-9_-]{10,64}$").matches(vid)
+        require(isNumericVid || isWebTokenVid) { "分集编号无效" }
         val prefetched = prefetchedVariantsCache[vid]?.takeIf {
             System.currentTimeMillis() - it.first < 10 * 60_000L
         }?.second
         if (!bypassCooldown && !prefetched.isNullOrEmpty() && (isBackground || canReusePrefetchedVariants(prefetched, preferredQuality))) {
             return@withContext EpisodePlayResult(vid = vid, variants = rankPlayVariants(prefetched, preferredQuality))
+        }
+
+        if (isWebTokenVid) {
+            val webVariant = fetchPlayUrlFromWeb(vid, seriesId)
+                ?: throw IllegalStateException("该公开剧集片源暂不可用，请重试")
+            return@withContext EpisodePlayResult(vid = vid, variants = listOf(webVariant))
         }
 
         if (isBackground) {
@@ -2212,6 +2361,7 @@ class HongguoApiClient(
             }
             val shouldRefresh = allowRefresh && !refreshedDevice && (
                 e is EmptyResponseException ||
+                    e.message?.contains("(110001)") == true ||
                     (refreshOnBizUnavailable && e.message?.contains("接口暂未提供") == true)
                 )
             if (shouldRefresh) {
@@ -2229,200 +2379,187 @@ class HongguoApiClient(
         fun budgetAvailable(): Boolean = isBackground || System.currentTimeMillis() < cascadeDeadlineMs
 
         val reqTimeoutMs = if (isBackground) 3_500L else 6_000L
-        val tier1HostLimit = if (isBackground) 2 else 4
-        val tier2HostLimit = if (isBackground) 1 else 3
-        val tier3HostLimit = if (isBackground) 1 else 2
 
-        suspend fun tryTier1Host(host: String): EpisodePlayResult {
-            val signed = LegacySigner.buildV5PlaybackRequest(
-                payloadJson = singleVideoModelPayload,
-                identity = identity,
-                hostOverride = host,
-                cookieHeader = null,
-                apiPath = LegacySigner.VIDEO_MODEL_PATH,
-                currentAppProfile = true
-            )
-            val resp = executeSignedJson(signed, method = "POST", timeoutMs = remainingTimeoutMs(reqTimeoutMs))
-            return resolvePlayResponse(resp, vid, preferredQuality)
-        }
+        suspend fun runAppPlayTier(
+            hosts: List<String>,
+            method: String,
+            timeoutMs: Long = reqTimeoutMs,
+            enableHedgeRace: Boolean = false,
+            allowRefresh: Boolean = false,
+            refreshOnBizUnavailable: Boolean = false,
+            buildRequest: (host: String, currentIdentity: DeviceIdentity) -> MetadataSignedRequest
+        ): EpisodePlayResult? {
+            if (hosts.isEmpty()) return null
+            suspend fun callHost(host: String): EpisodePlayResult {
+                val signed = buildRequest(host, identity)
+                val resp = executeSignedJson(signed, method = method, timeoutMs = remainingTimeoutMs(timeoutMs))
+                return resolvePlayResponse(resp, vid, preferredQuality)
+            }
 
-        // Tier 1: Primary V5 POST /novel/player/video_model/v1/ with 7.4.5.32 profile (foreground hedged race at 1.2s)
-        val tier1Hosts = playbackHostSelector.orderedHosts(LegacySigner.PRELOAD_PLAYBACK_HOSTS, tier1HostLimit)
-        var tier1StartIdx = 0
-        if (!isBackground && tier1Hosts.size >= 2) {
-            val primaryHost = tier1Hosts[0]
-            val secondaryHost = tier1Hosts[1]
-            tier1StartIdx = 2
-            val hedgedWinner = coroutineScope {
-                val primaryStartMs = System.currentTimeMillis()
-                val primaryTask = async {
-                    try {
-                        Result.success(tryTier1Host(primaryHost))
-                    } catch (e: Exception) {
-                        if (e is CancellationException) throw e
-                        Result.failure(e)
-                    }
-                }
-                val fastOutcome = withTimeoutOrNull(1_200L) { primaryTask.await() }
-                if (fastOutcome != null) {
-                    fastOutcome.getOrNull()?.let { result ->
-                        playbackHostSelector.recordSuccess(primaryHost, (System.currentTimeMillis() - primaryStartMs).coerceAtLeast(1L))
-                        return@coroutineScope result
-                    }
-                    fastOutcome.exceptionOrNull()?.let { err ->
-                        val ex = (err as? Exception) ?: RuntimeException(err)
-                        if (ex !is ByteVc2OnlyException && ex !is IncompleteEncryptionException) {
-                            playbackHostSelector.recordFailure(primaryHost)
-                        }
-                        recordPlaybackFailure(ex, allowRefresh = true, refreshOnBizUnavailable = true)
-                    }
-                    null
-                } else {
-                    val secondaryStartMs = System.currentTimeMillis()
-                    val secondaryTask = async {
+            var startIdx = 0
+            if (enableHedgeRace && !isBackground && hosts.size >= 2) {
+                val primaryHost = hosts[0]
+                val secondaryHost = hosts[1]
+                startIdx = 2
+                val hedgedWinner = coroutineScope {
+                    val primaryStartMs = System.currentTimeMillis()
+                    val primaryTask = async {
                         try {
-                            Result.success(tryTier1Host(secondaryHost))
+                            Result.success(callHost(primaryHost))
                         } catch (e: Exception) {
                             if (e is CancellationException) throw e
                             Result.failure(e)
                         }
                     }
-                    val firstFinished = select {
-                        primaryTask.onAwait { true to it }
-                        secondaryTask.onAwait { false to it }
-                    }
-                    val (firstIsPrimary, firstOutcome) = firstFinished
-                    val firstHost = if (firstIsPrimary) primaryHost else secondaryHost
-                    val firstLatency = System.currentTimeMillis() - if (firstIsPrimary) primaryStartMs else secondaryStartMs
-                    val secondTask = if (firstIsPrimary) secondaryTask else primaryTask
-                    val secondHost = if (firstIsPrimary) secondaryHost else primaryHost
-                    val secondStart = if (firstIsPrimary) secondaryStartMs else primaryStartMs
-                    val winner = firstOutcome.getOrNull()
-                    if (winner != null) {
-                        secondTask.cancel()
-                        playbackHostSelector.recordSuccess(firstHost, firstLatency.coerceAtLeast(1L))
-                        return@coroutineScope winner
-                    }
-                    firstOutcome.exceptionOrNull()?.let { err ->
-                        val ex = (err as? Exception) ?: RuntimeException(err)
-                        if (ex !is ByteVc2OnlyException && ex !is IncompleteEncryptionException) {
-                            playbackHostSelector.recordFailure(firstHost)
+                    val fastOutcome = withTimeoutOrNull(1_200L) { primaryTask.await() }
+                    if (fastOutcome != null) {
+                        fastOutcome.getOrNull()?.let { result ->
+                            playbackHostSelector.recordSuccess(primaryHost, (System.currentTimeMillis() - primaryStartMs).coerceAtLeast(1L))
+                            return@coroutineScope result
                         }
-                    }
-                    val secondOutcome = secondTask.await()
-                    val secondWinner = secondOutcome.getOrNull()
-                    if (secondWinner != null) {
-                        playbackHostSelector.recordSuccess(secondHost, (System.currentTimeMillis() - secondStart).coerceAtLeast(1L))
-                        return@coroutineScope secondWinner
-                    }
-                    secondOutcome.exceptionOrNull()?.let { err ->
-                        val ex = (err as? Exception) ?: RuntimeException(err)
-                        if (ex !is ByteVc2OnlyException && ex !is IncompleteEncryptionException) {
-                            playbackHostSelector.recordFailure(secondHost)
+                        fastOutcome.exceptionOrNull()?.let { err ->
+                            val ex = (err as? Exception) ?: RuntimeException(err)
+                            if (ex !is ByteVc2OnlyException && ex !is IncompleteEncryptionException) {
+                                playbackHostSelector.recordFailure(primaryHost)
+                            }
+                            recordPlaybackFailure(ex, allowRefresh = allowRefresh, refreshOnBizUnavailable = refreshOnBizUnavailable)
                         }
-                        recordPlaybackFailure(ex, allowRefresh = true, refreshOnBizUnavailable = true)
+                        null
+                    } else {
+                        val secondaryStartMs = System.currentTimeMillis()
+                        val secondaryTask = async {
+                            try {
+                                Result.success(callHost(secondaryHost))
+                            } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                                Result.failure(e)
+                            }
+                        }
+                        val firstFinished = select {
+                            primaryTask.onAwait { true to it }
+                            secondaryTask.onAwait { false to it }
+                        }
+                        val (firstIsPrimary, firstOutcome) = firstFinished
+                        val firstHost = if (firstIsPrimary) primaryHost else secondaryHost
+                        val firstLatency = System.currentTimeMillis() - if (firstIsPrimary) primaryStartMs else secondaryStartMs
+                        val secondTask = if (firstIsPrimary) secondaryTask else primaryTask
+                        val secondHost = if (firstIsPrimary) secondaryHost else primaryHost
+                        val secondStart = if (firstIsPrimary) secondaryStartMs else primaryStartMs
+                        val winner = firstOutcome.getOrNull()
+                        if (winner != null) {
+                            secondTask.cancel()
+                            playbackHostSelector.recordSuccess(firstHost, firstLatency.coerceAtLeast(1L))
+                            return@coroutineScope winner
+                        }
+                        firstOutcome.exceptionOrNull()?.let { err ->
+                            val ex = (err as? Exception) ?: RuntimeException(err)
+                            if (ex !is ByteVc2OnlyException && ex !is IncompleteEncryptionException) {
+                                playbackHostSelector.recordFailure(firstHost)
+                            }
+                        }
+                        val secondOutcome = secondTask.await()
+                        val secondWinner = secondOutcome.getOrNull()
+                        if (secondWinner != null) {
+                            playbackHostSelector.recordSuccess(secondHost, (System.currentTimeMillis() - secondStart).coerceAtLeast(1L))
+                            return@coroutineScope secondWinner
+                        }
+                        secondOutcome.exceptionOrNull()?.let { err ->
+                            val ex = (err as? Exception) ?: RuntimeException(err)
+                            if (ex !is ByteVc2OnlyException && ex !is IncompleteEncryptionException) {
+                                playbackHostSelector.recordFailure(secondHost)
+                            }
+                            recordPlaybackFailure(ex, allowRefresh = allowRefresh, refreshOnBizUnavailable = refreshOnBizUnavailable)
+                        }
+                        null
                     }
-                    null
                 }
+                if (hedgedWinner != null) return hedgedWinner
             }
-            if (hedgedWinner != null) {
-                return@withContext hedgedWinner
-            }
-        }
-        for (i in tier1StartIdx until tier1Hosts.size) {
-            if (!budgetAvailable()) break
-            val host = tier1Hosts[i]
-            val startMs = System.currentTimeMillis()
-            try {
-                val result = tryTier1Host(host)
-                playbackHostSelector.recordSuccess(host, (System.currentTimeMillis() - startMs).coerceAtLeast(1L))
-                return@withContext result
-            } catch (e: Exception) {
-                if (e !is ByteVc2OnlyException && e !is IncompleteEncryptionException) {
-                    playbackHostSelector.recordFailure(host)
-                }
-                recordPlaybackFailure(e, allowRefresh = true, refreshOnBizUnavailable = true)
-            }
-        }
 
-        // Tier 2: V5 GET /novel/player/video_model/v1/ single-video fallback
-        if (!v5ReturnedDataButUnusable && budgetAvailable()) {
-            for (host in playbackHostSelector.orderedHosts(LegacySigner.PRELOAD_PLAYBACK_HOSTS, tier2HostLimit)) {
+            for (i in startIdx until hosts.size) {
                 if (!budgetAvailable()) break
+                val host = hosts[i]
                 val startMs = System.currentTimeMillis()
                 try {
-                    val signed = LegacySigner.buildV5SingleVideoModelGetRequest(
-                        vid = vid,
-                        identity = identity,
-                        hostOverride = host,
-                        cookieHeader = null
-                    )
-                    val resp = executeSignedJson(signed, method = "GET", timeoutMs = remainingTimeoutMs(reqTimeoutMs))
-                    val result = resolvePlayResponse(resp, vid, preferredQuality)
+                    val result = callHost(host)
                     playbackHostSelector.recordSuccess(host, (System.currentTimeMillis() - startMs).coerceAtLeast(1L))
-                    return@withContext result
+                    return result
                 } catch (e: Exception) {
                     if (e !is ByteVc2OnlyException && e !is IncompleteEncryptionException) {
                         playbackHostSelector.recordFailure(host)
                     }
-                    recordPlaybackFailure(e, allowRefresh = !isBackground, refreshOnBizUnavailable = false)
+                    recordPlaybackFailure(e, allowRefresh = allowRefresh, refreshOnBizUnavailable = refreshOnBizUnavailable)
                 }
             }
+            return null
+        }
+
+        // Tier 1: Primary GET /reading/bookapi/video_tab/multi_video_model/v1/ with player signing (Argus + Ladon)
+        runAppPlayTier(
+            hosts = playbackHostSelector.orderedHosts(LegacySigner.VIDEO_TAB_HOSTS, if (isBackground) 2 else 4),
+            method = "GET",
+            enableHedgeRace = true,
+            allowRefresh = true,
+            refreshOnBizUnavailable = true
+        ) { host, id ->
+            LegacySigner.buildPlayerVideoTabRequest(
+                vid = vid,
+                identity = id,
+                hostOverride = host,
+                cookieHeader = null
+            )
+        }?.let { return@withContext it }
+
+        // Tier 2: V5 POST /novel/player/video_model/v1/ fallback
+        if (!v5ReturnedDataButUnusable && budgetAvailable()) {
+            runAppPlayTier(
+                hosts = playbackHostSelector.orderedHosts(LegacySigner.PRELOAD_PLAYBACK_HOSTS, if (isBackground) 1 else 2),
+                method = "POST"
+            ) { host, id ->
+                LegacySigner.buildV5PlaybackRequest(
+                    payloadJson = singleVideoModelPayload,
+                    identity = id,
+                    hostOverride = host,
+                    cookieHeader = null,
+                    apiPath = LegacySigner.VIDEO_MODEL_PATH,
+                    currentAppProfile = true
+                )
+            }?.let { return@withContext it }
         }
 
         // Tier 3: V5 POST preload/v1 fallback
         if (!v5ReturnedDataButUnusable && budgetAvailable()) {
-            for (host in playbackHostSelector.orderedHosts(LegacySigner.PRELOAD_PLAYBACK_HOSTS, tier3HostLimit)) {
-                if (!budgetAvailable()) break
-                val startMs = System.currentTimeMillis()
-                try {
-                    val signed = LegacySigner.buildV5PlaybackRequest(
-                        payloadJson = preloadPayload,
-                        identity = identity,
-                        hostOverride = host,
-                        cookieHeader = null,
-                        apiPath = LegacySigner.PRELOAD_PLAYBACK_PATH,
-                        currentAppProfile = true
-                    )
-                    val resp = executeSignedJson(signed, method = "POST", timeoutMs = remainingTimeoutMs(reqTimeoutMs))
-                    val result = resolvePlayResponse(resp, vid, preferredQuality)
-                    playbackHostSelector.recordSuccess(host, (System.currentTimeMillis() - startMs).coerceAtLeast(1L))
-                    return@withContext result
-                } catch (e: Exception) {
-                    if (e !is ByteVc2OnlyException && e !is IncompleteEncryptionException) {
-                        playbackHostSelector.recordFailure(host)
-                    }
-                    recordPlaybackFailure(e, allowRefresh = false, refreshOnBizUnavailable = false)
-                }
-            }
+            runAppPlayTier(
+                hosts = playbackHostSelector.orderedHosts(LegacySigner.PRELOAD_PLAYBACK_HOSTS, if (isBackground) 1 else 2),
+                method = "POST"
+            ) { host, id ->
+                LegacySigner.buildV5PlaybackRequest(
+                    payloadJson = preloadPayload,
+                    identity = id,
+                    hostOverride = host,
+                    cookieHeader = null,
+                    apiPath = LegacySigner.PRELOAD_PLAYBACK_PATH,
+                    currentAppProfile = true
+                )
+            }?.let { return@withContext it }
         }
 
-        // Tier 4: Bodyless V5 GET on video_tab fallback (foreground only to avoid background rate-limit storms)
+        // Tier 4: V5 GET /novel/player/video_model/v1/ fallback (foreground only)
         if (!isBackground && !v5ReturnedDataButUnusable && budgetAvailable()) {
-            for (host in playbackHostSelector.orderedHosts(LegacySigner.VIDEO_TAB_HOSTS, 2)) {
-                if (!budgetAvailable()) break
-                val startMs = System.currentTimeMillis()
-                try {
-                    val signed = LegacySigner.buildV5VideoTabRequest(
-                        vid = vid,
-                        identity = identity,
-                        hostOverride = host,
-                        cookieHeader = null
-                    )
-                    val resp = executeSignedJson(signed, method = "GET", timeoutMs = remainingTimeoutMs(6_000L))
-                    val result = resolvePlayResponse(resp, vid, preferredQuality)
-                    playbackHostSelector.recordSuccess(host, (System.currentTimeMillis() - startMs).coerceAtLeast(1L))
-                    return@withContext result
-                } catch (e: Exception) {
-                    if (e !is ByteVc2OnlyException && e !is IncompleteEncryptionException) {
-                        playbackHostSelector.recordFailure(host)
-                    }
-                    recordPlaybackFailure(e, allowRefresh = false, refreshOnBizUnavailable = false)
-                }
-            }
+            runAppPlayTier(
+                hosts = playbackHostSelector.orderedHosts(LegacySigner.PRELOAD_PLAYBACK_HOSTS, 2),
+                method = "GET"
+            ) { host, id ->
+                LegacySigner.buildV5SingleVideoModelGetRequest(
+                    vid = vid,
+                    identity = id,
+                    hostOverride = host,
+                    cookieHeader = null
+                )
+            }?.let { return@withContext it }
         }
 
-        // Tier 5: Official Web Direct MP4 (rescues ByteVC2-only / App rate-limit / missing metadata)
+        // Tier 5: Official Web Direct MP4 (legacy VideoObject or protectedPlayback /api/video/protected/fallback-play-info)
         if (!isBackground || v5ReturnedDataButUnusable) {
             val webVariant = runCatching { fetchPlayUrlFromWeb(vid, seriesId) }.getOrNull()
             if (webVariant != null) {
@@ -2430,29 +2567,19 @@ class HongguoApiClient(
             }
         }
 
-        // Tier 6: App Legacy API only if V5 suffered transport/empty failures (foreground only)
+        // Tier 6: App Legacy API only if V5/video_tab suffered transport/empty failures (foreground only)
         if (!isBackground && !v5ReturnedDataButUnusable && budgetAvailable()) {
-            for (host in playbackHostSelector.orderedHosts(LegacySigner.PLAYBACK_HOSTS, 2)) {
-                if (!budgetAvailable()) break
-                val startMs = System.currentTimeMillis()
-                try {
-                    val signed = LegacySigner.buildLegacyPlaybackRequest(
-                        payloadJson = playerPayload,
-                        identity = identity,
-                        hostOverride = host,
-                        cookieHeader = null
-                    )
-                    val resp = executeSignedJson(signed, method = "POST", timeoutMs = remainingTimeoutMs(6_000L))
-                    val result = resolvePlayResponse(resp, vid, preferredQuality)
-                    playbackHostSelector.recordSuccess(host, (System.currentTimeMillis() - startMs).coerceAtLeast(1L))
-                    return@withContext result
-                } catch (e: Exception) {
-                    if (e !is ByteVc2OnlyException && e !is IncompleteEncryptionException) {
-                        playbackHostSelector.recordFailure(host)
-                    }
-                    if (e !is EmptyResponseException) lastErr = e
-                }
-            }
+            runAppPlayTier(
+                hosts = playbackHostSelector.orderedHosts(LegacySigner.PLAYBACK_HOSTS, 2),
+                method = "POST"
+            ) { host, id ->
+                LegacySigner.buildLegacyPlaybackRequest(
+                    payloadJson = playerPayload,
+                    identity = id,
+                    hostOverride = host,
+                    cookieHeader = null
+                )
+            }?.let { return@withContext it }
         }
 
         if (!prefetched.isNullOrEmpty()) {
@@ -2540,8 +2667,49 @@ class HongguoApiClient(
     }
 
     private fun fetchPlayUrlFromWeb(vid: String, seriesId: String?): PlayVariant? {
+        val hasNumericSid = !seriesId.isNullOrBlank() && Regex("^\\d{1,30}$").matches(seriesId)
+        val referer = if (hasNumericSid) "$SITE/player/$seriesId" else "$SITE/"
+        val fallbackBody = JSONObject().apply {
+            put("item_id", vid)
+            put("force_refresh", false)
+        }.toString()
+        val fallbackHeaders = mapOf(
+            "User-Agent" to WEB_UA,
+            "Referer" to referer,
+            "Origin" to SITE,
+            "Accept" to "application/json"
+        )
+        runCatching {
+            val res = executePlainPostJson(
+                "$SITE/api/video/protected/fallback-play-info",
+                fallbackBody,
+                fallbackHeaders,
+                timeoutMs = 5_000L
+            )
+            val baseResp = res.optJSONObject("base_resp")
+            if (baseResp == null || baseResp.optInt("StatusCode", 0) == 0) {
+                val urlExpire = res.optLong("url_expire", 0L)
+                val serverTime = res.optLong("server_time", 0L)
+                val expired = urlExpire > 0L && serverTime > 0L && urlExpire <= serverTime
+                val mainUrl = cleanUrl(res.optString("main_url"))
+                if (!expired && mainUrl.isNotEmpty()) {
+                    val checked = checkDomain(mainUrl, WEB_MEDIA_DOMAINS)
+                    return PlayVariant(
+                        url = checked,
+                        contentKeyHex = null,
+                        codec = "h264",
+                        quality = "官网直链",
+                        width = 0,
+                        height = 0,
+                        userAgent = WEB_UA,
+                        referer = "$SITE/"
+                    )
+                }
+            }
+        }
+
         val candidates = ArrayList<String>()
-        if (!seriesId.isNullOrBlank() && Regex("^\\d{1,30}$").matches(seriesId)) {
+        if (hasNumericSid) {
             candidates.add("$SITE/player/$seriesId/$vid")
         }
         candidates.add("$SITE/player/_/$vid")
@@ -2578,6 +2746,19 @@ class HongguoApiClient(
                     referer = "$SITE/"
                 )
             }
+        }
+        if (vid.startsWith("v1_")) {
+            val publicUrl = "$SITE/video/public/$vid/360p.mp4"
+            return PlayVariant(
+                url = publicUrl,
+                contentKeyHex = null,
+                codec = "h264",
+                quality = "360p",
+                width = 360,
+                height = 640,
+                userAgent = WEB_UA,
+                referer = referer
+            )
         }
         return null
     }

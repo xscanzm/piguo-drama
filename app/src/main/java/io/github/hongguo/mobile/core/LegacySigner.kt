@@ -29,6 +29,9 @@ object LegacySigner {
     const val CURRENT_PLAYBACK_HOST = "reading.snssdk.com"
     const val PRELOAD_PLAYBACK_PATH = "/novel/player/multi_video_model/preload/v1"
     const val VIDEO_MODEL_PATH = "/novel/player/video_model/v1/"
+    const val VIDEO_DETAIL_PATH = "/novel/player/video_detail/v1/"
+    const val MULTI_VIDEO_DETAIL_PATH = "/novel/player/multi_video_detail/v1/"
+    const val DIRECTORY_ALL_ITEMS_PATH = "/reading/bookapi/directory/all_items/v"
     const val SEARCH_API = "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v"
 
     val PRELOAD_PLAYBACK_HOSTS = listOf(
@@ -51,10 +54,11 @@ object LegacySigner {
 
     val VIDEO_TAB_HOSTS = listOf(
         "api5-normal-sinfonlinec.fqnovel.com",
+        "api5-normal-sinfonlineb.fqnovel.com",
+        "api5-normal-hl.fqnovel.com",
+        "api3-normal-lq.fqnovel.com",
         "api5-normal-lq.fqnovel.com",
         "api3-normal-lf.fqnovel.com",
-        "api3-normal-lq.fqnovel.com",
-        "api5-normal-sinfonlineb.fqnovel.com",
         "api5-normal-sinfonlinea.fqnovel.com"
     )
 
@@ -1188,9 +1192,6 @@ object LegacySigner {
         hostOverride: String = "api5-normal-sinfonlineb.fqnovel.com",
         cookieHeader: String? = null
     ): MetadataSignedRequest {
-        val gzipBody = ByteHelpers.gzip(payloadJson.toByteArray(StandardCharsets.UTF_8))
-        val nowMs = System.currentTimeMillis()
-        val khronos = nowMs / 1000L
         val params = LinkedHashMap(BASE_DEVICE).apply {
             this["version_code"] = "74332"
             this["version_name"] = "7.4.3.32"
@@ -1200,36 +1201,111 @@ object LegacySigner {
             this["device_id"] = identity.deviceId
             this["iid"] = identity.iid
             this["cdid"] = identity.cdid
+        }
+        return buildPlayerSignedRequest(
+            apiUrl = "https://$hostOverride/novel/player/multi_video_model/v1/",
+            queryParams = params,
+            rawBody = payloadJson.toByteArray(StandardCharsets.UTF_8),
+            gzip = true,
+            userAgent = VIDEO_UA.replace("71332", "74332"),
+            extraHeaders = mapOf(
+                "x-tt-dt" to "",
+                "x-tt-store-region" to "cn",
+                "x-tt-store-region-src" to "did",
+                "Connection" to "close"
+            ),
+            cookieHeader = cookieHeader
+        )
+    }
+
+    internal fun buildPlayerSignedRequest(
+        apiUrl: String,
+        queryParams: Map<String, String>,
+        rawBody: ByteArray? = null,
+        gzip: Boolean = rawBody != null,
+        userAgent: String = VIDEO_UA,
+        accept: String = "application/json; charset=utf-8,application/x-protobuf",
+        extraHeaders: Map<String, String> = emptyMap(),
+        cookieHeader: String? = null
+    ): MetadataSignedRequest {
+        val body = if (rawBody != null && gzip) ByteHelpers.gzip(rawBody) else rawBody
+        val nowMs = System.currentTimeMillis()
+        val khronos = nowMs / 1000L
+        val params = LinkedHashMap<String, String>(queryParams.size + 2).apply {
+            putAll(queryParams)
             this["ts"] = khronos.toString()
             this["_rticket"] = nowMs.toString()
         }
         val query = ByteHelpers.encodeQueryParams(params.entries.map { it.key to it.value })
-        val url = "https://$hostOverride/novel/player/multi_video_model/v1/?$query"
-        val stub = ByteHelpers.bytesToHex(ByteHelpers.md5(gzipBody), uppercase = false)
-        val ladon = ladonEncrypt(khronos, 8662L, ByteHelpers.randomBytes(4))
-        val argus = argusSign(query, stub, khronos, 8662L, identity.deviceId, ByteHelpers.randomUInt32())
+        val aid = params["aid"]?.toLongOrNull() ?: 8662L
+        val deviceId = params["device_id"].orEmpty()
+        val stub = if (body != null && body.isNotEmpty()) ByteHelpers.bytesToHex(ByteHelpers.md5(body), uppercase = false) else ""
+        val ladon = ladonEncrypt(khronos, aid, ByteHelpers.randomBytes(4))
+        val argus = argusSign(query, stub, khronos, aid, deviceId, ByteHelpers.randomUInt32())
         val headers = linkedMapOf(
-            "User-Agent" to VIDEO_UA.replace("71332", "74332"),
-            "Accept" to "application/json; charset=utf-8,application/x-protobuf",
+            "User-Agent" to userAgent,
+            "Accept" to accept,
             "x-ss-req-ticket" to (khronos * 1000L).toString(),
             "sdk-version" to "2",
             "x-xs-from-web" to "0",
             "passport-sdk-version" to "5051452",
-            "x-ss-dp" to "8662",
+            "x-ss-dp" to aid.toString(),
             "x-khronos" to khronos.toString(),
             "x-ladon" to ladon,
             "x-argus" to argus,
-            "x-tt-dt" to "",
-            "x-tt-store-region" to "cn",
-            "x-tt-store-region-src" to "did",
-            "Content-Type" to "application/json; charset=UTF-8",
-            "Content-Encoding" to "gzip",
-            "x-ss-stub" to stub,
-            "Connection" to "close"
+            "Content-Type" to "application/json; charset=UTF-8"
         )
+        if (stub.isNotEmpty()) {
+            headers["x-ss-stub"] = stub
+        }
+        if (body != null && gzip) {
+            headers["Content-Encoding"] = "gzip"
+        }
+        extraHeaders.forEach { (k, v) -> headers[k] = v }
         if (!cookieHeader.isNullOrBlank()) {
             headers["Cookie"] = cookieHeader
         }
-        return MetadataSignedRequest(url, headers, gzipBody)
+        return MetadataSignedRequest("$apiUrl?$query", headers, body)
     }
+
+    internal fun buildPlayerVideoTabRequest(
+        vid: String,
+        identity: DeviceIdentity,
+        hostOverride: String = VIDEO_TAB_HOSTS.first(),
+        cookieHeader: String? = null
+    ): MetadataSignedRequest {
+        val values = v5ProfileParams(identity, currentAppProfile = false).apply {
+            this["video_id"] = vid
+            this["video_id_type"] = "0"
+            this["device_level"] = "1"
+            this["need_all_video_definition"] = "1"
+            this["need_mp4_align"] = "0"
+            this["use_os_player"] = "0"
+            this["video_platform"] = "1024"
+            this["source"] = "0"
+            this["from_video_id"] = ""
+        }
+        return buildPlayerSignedRequest(
+            apiUrl = "https://$hostOverride/reading/bookapi/video_tab/multi_video_model/v1/",
+            queryParams = values,
+            rawBody = null,
+            gzip = false,
+            userAgent = VIDEO_UA,
+            cookieHeader = cookieHeader
+        )
+    }
+
+    internal fun buildPlayerVideoDetailRequest(
+        payloadJson: String,
+        identity: DeviceIdentity,
+        hostOverride: String = "api5-normal-sinfonlineb.fqnovel.com",
+        cookieHeader: String? = null
+    ): MetadataSignedRequest = buildPlayerSignedRequest(
+        apiUrl = "https://$hostOverride$VIDEO_DETAIL_PATH",
+        queryParams = v5ProfileParams(identity, currentAppProfile = true),
+        rawBody = payloadJson.toByteArray(StandardCharsets.UTF_8),
+        gzip = true,
+        userAgent = VIDEO_UA,
+        cookieHeader = cookieHeader
+    )
 }

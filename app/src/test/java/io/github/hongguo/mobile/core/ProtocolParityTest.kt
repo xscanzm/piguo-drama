@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.hongguo.mobile.core
 
+import kotlinx.coroutines.runBlocking
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -14,6 +20,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -448,5 +455,196 @@ class ProtocolParityTest {
         assertEquals("hevc", multiResult.variants[0].codec)
         assertEquals("1080p", multiResult.variants[0].quality)
         assertEquals(expectedKey, multiResult.variants[0].contentKeyHex)
+    }
+
+    @Test
+    fun playerVideoTabAndVideoDetailRequestsUsePlayerSigning() {
+        val identity = DeviceIdentity("9876543210", "1234567890", "11111111-1111-4111-8111-111111111111")
+        val tabReq = LegacySigner.buildPlayerVideoTabRequest(
+            vid = "7680666554572229656",
+            identity = identity,
+            hostOverride = "api5-normal-sinfonlineb.fqnovel.com"
+        )
+        assertTrue(tabReq.url.contains("https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v1/?"))
+        assertTrue(tabReq.url.contains("version_code=74332"))
+        assertTrue(tabReq.url.contains("video_id=7680666554572229656"))
+        assertTrue(tabReq.url.contains("ts="))
+        assertNull(tabReq.body)
+        assertEquals(LegacySigner.VIDEO_UA, tabReq.headers["User-Agent"])
+        assertTrue(!tabReq.headers["x-argus"].isNullOrEmpty())
+        assertTrue(!tabReq.headers["x-ladon"].isNullOrEmpty())
+        assertTrue(!tabReq.headers["x-khronos"].isNullOrEmpty())
+        assertTrue(!tabReq.headers["x-ss-req-ticket"].isNullOrEmpty())
+        assertEquals("8662", tabReq.headers["x-ss-dp"])
+        assertNull(tabReq.headers["x-medusa"])
+        assertNull(tabReq.headers["x-ss-stub"])
+
+        val detailReq = LegacySigner.buildPlayerVideoDetailRequest(
+            payloadJson = """{"series_id":"7647123569717021720"}""",
+            identity = identity
+        )
+        assertTrue(detailReq.url.contains("https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/?"))
+        assertTrue(detailReq.url.contains("version_code=74532"))
+        assertNotNull(detailReq.body)
+        assertEquals("gzip", detailReq.headers["Content-Encoding"])
+        assertTrue(!detailReq.headers["x-argus"].isNullOrEmpty())
+        assertTrue(!detailReq.headers["x-ladon"].isNullOrEmpty())
+        assertTrue(!detailReq.headers["x-ss-stub"].isNullOrEmpty())
+        assertNull(detailReq.headers["x-medusa"])
+    }
+
+    @Test
+    fun fetchSeriesDetailFallsBackAcrossAppRoutesAndProtectedWebTokens() {
+        val dir = Files.createTempDirectory("detail_fallback_test").toFile()
+        try {
+            val idFile = dir.resolve("device_identity.json")
+            idFile.writeText("""{"deviceId":"1234567890123","iid":"9876543210987","cdid":"11111111-1111-4111-8111-111111111111"}""")
+            val seriesId = "7647123569717021720"
+            var mode = "multi_detail_get"
+
+            val mockClient = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                val body = when {
+                    path == "/novel/player/video_detail/v1/" -> ""
+                    path == "/novel/player/multi_video_detail/v1/" && req.method == "GET" -> {
+                        if (mode == "multi_detail_get") {
+                            """{"code":0,"data":{"$seriesId":{"video_data":{"series_id":"$seriesId","series_title":"东北2","episode_right_text":"全2集","video_list":[{"vid":"111111111","vid_index":1},{"vid":"222222222","vid_index":2}]}}}}"""
+                        } else ""
+                    }
+                    path == "/reading/bookapi/directory/all_items/v" -> {
+                        if (mode == "directory") {
+                            """{"code":0,"data":{"book_info":{"book_name":"目录兜底剧","thumb_url":"https://p3-novel.byteimg.com/cover.image"},"item_data_list":[{"item_id":"333333333","title":"第1集"},{"item_id":"444444444","title":"第2集"}]}}"""
+                        } else ""
+                    }
+                    path.startsWith("/player/") || path.startsWith("/detail") -> {
+                        val routerJson = """{"loaderData":{"player_(series_id)/page":{"isSuccess":true,"protectedPlayback":true,"seriesDetail":{"series_id":"$seriesId","series_name":"网页Token剧","accessible_episode_cnt":2,"vid_list":["v1_tokenEpOne1234567890123456","v1_tokenEpTwo1234567890123456","v1_tokenEpThree12345678901234"]}}}}"""
+                        "<html><script>_ROUTER_DATA = $routerJson;</script></html>"
+                    }
+                    else -> ""
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }).build()
+
+            val api = HongguoApiClient(mockClient, deviceIdentityFile = idFile)
+            runBlocking {
+                val r1 = api.fetchSeriesDetail(seriesId, forceRefresh = true, anonymous = true)
+                assertEquals(listOf("111111111", "222222222"), r1.episodes.map { it.vid })
+
+                mode = "directory"
+                val r2 = api.fetchSeriesDetail(seriesId, forceRefresh = true, anonymous = true)
+                assertEquals("目录兜底剧", r2.title)
+                assertEquals(listOf("333333333", "444444444"), r2.episodes.map { it.vid })
+
+                mode = "web_only"
+                val r3 = api.fetchSeriesDetail(seriesId, forceRefresh = true, anonymous = true)
+                assertEquals("网页Token剧", r3.title)
+                assertEquals(
+                    listOf("v1_tokenEpOne1234567890123456", "v1_tokenEpTwo1234567890123456"),
+                    r3.episodes.map { it.vid }
+                )
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fetchEpisodePlayInfoUsesVideoTabInBackgroundAndProtectedWebFallback() {
+        val dir = Files.createTempDirectory("playback_tab_fallback_test").toFile()
+        try {
+            val idFile = dir.resolve("device_identity.json")
+            idFile.writeText("""{"deviceId":"1234567890123","iid":"9876543210987","cdid":"11111111-1111-4111-8111-111111111111"}""")
+            val vid = "7647125545859157016"
+            val spadeA = buildSyntheticSpadeA("00112233445566778899aabbccddeeff")
+            var allowAppVideoTab = true
+            var sawBgVideoTabArgus = false
+
+            val mockClient = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                val body = when {
+                    path == "/reading/bookapi/video_tab/multi_video_model/v1/" && allowAppVideoTab -> {
+                        if (!req.header("x-argus").isNullOrEmpty() && !req.header("x-ladon").isNullOrEmpty()) {
+                            sawBgVideoTabArgus = true
+                        }
+                        """{"code":0,"data":{"video_model_data":{"$vid":{"video_model":{"video_id":"vTest","video_duration":120.0,"video_list":[{"video_meta":{"codec_type":"h264","definition":"720p","vwidth":720,"vheight":1280},"encrypt_info":{"encrypt":true,"spade_a":"$spadeA"},"main_url":"https://v3-default.qznovelvod.com/sample720.mp4"}]}}}}}"""
+                    }
+                    path == "/api/video/protected/fallback-play-info" -> {
+                        """{"main_url":"https://v3-hgweb.qznovelvod.com/protected-fallback.mp4","url_expire":1899999999,"server_time":1797593560,"base_resp":{"StatusCode":0,"StatusMessage":""}}"""
+                    }
+                    else -> ""
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }).build()
+
+            val api = HongguoApiClient(mockClient, deviceIdentityFile = idFile)
+            runBlocking {
+                val bg = api.fetchEpisodePlayInfo(vid, QualityPreference.P720, bypassCooldown = true, isBackground = true)
+                assertTrue(sawBgVideoTabArgus)
+                assertEquals("https://v3-default.qznovelvod.com/sample720.mp4", bg.variants.first().url)
+
+                allowAppVideoTab = false
+                val webFallback = api.fetchEpisodePlayInfo(vid, QualityPreference.P720, seriesId = "7647123569717021720", bypassCooldown = true, isBackground = false)
+                assertEquals("https://v3-hgweb.qznovelvod.com/protected-fallback.mp4", webFallback.variants.first().url)
+
+                val webTokenPlay = api.fetchEpisodePlayInfo("v1_tokenEpOne1234567890123456", QualityPreference.P720, seriesId = "7647123569717021720", bypassCooldown = true)
+                assertEquals("https://v3-hgweb.qznovelvod.com/protected-fallback.mp4", webTokenPlay.variants.first().url)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fetchCatalogUsesV5PlaybackSigningForCategoryLandpage() {
+        val dir = Files.createTempDirectory("catalog_v5_test").toFile()
+        try {
+            val idFile = dir.resolve("device_identity.json")
+            idFile.writeText("""{"deviceId":"1234567890123","iid":"9876543210987","cdid":"11111111-1111-4111-8111-111111111111"}""")
+            var sawMedusa = false
+            var sawGzip = false
+            var saw74532 = false
+
+            val mockClient = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                if (req.url.encodedPath == "/reading/distribution/category/landpage/v/") {
+                    sawMedusa = !req.header("x-medusa").isNullOrEmpty()
+                    sawGzip = req.header("Content-Encoding") == "gzip"
+                    saw74532 = req.url.queryParameter("version_code") == "74532"
+                }
+                val body = """{"code":0,"data":{"has_more":false,"next_offset":0,"session_id":"s1","video_data":[{"series_id":"7647123569717021720","title":"测试好剧","content_type":1,"episode_cnt":10,"cover":"https://p3-novel.byteimg.com/cover.image"}]}}"""
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }).build()
+
+            val api = HongguoApiClient(mockClient, deviceIdentityFile = idFile)
+            runBlocking {
+                val res = api.fetchCatalog(CatalogCategory.REAL_DRAMA, page = 1, forceRefresh = true)
+                assertTrue(sawMedusa)
+                assertTrue(sawGzip)
+                assertTrue(saw74532)
+                assertEquals(listOf("7647123569717021720"), res.items.map { it.seriesId })
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }
