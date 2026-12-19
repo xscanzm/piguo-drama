@@ -689,6 +689,13 @@ fun DramaSeriesPlayerScreen(
                     onBufferedAheadUpdate = { ahead ->
                         if (isActive) curEpBufferedAheadMs = ahead
                     },
+                    enableFullscreenEpisodeSwipe = true,
+                    onSwipePrevEpisode = if (page > 0) {
+                        { navigateToEpisodePage(page - 1) }
+                    } else null,
+                    onSwipeNextEpisode = if (page + 1 < loadedDetail.episodes.size) {
+                        { navigateToEpisodePage(page + 1) }
+                    } else null,
                     initialPositionMs = startPos,
                     playbackSpeed = settings.playbackSpeed,
                     mediaCache = container.mediaCache,

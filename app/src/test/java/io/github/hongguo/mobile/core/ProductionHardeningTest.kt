@@ -561,6 +561,20 @@ class ProductionHardeningTest {
             homeText.contains("resolveStandbyTargetPage") && homeText.contains("isForegroundSafeToPreload")
         )
 
+        val poolText = File(mainJavaDir, "io/github/hongguo/mobile/player/ExoPlayerPool.kt").readText()
+        assertFalse(
+            "ExoPlayerPool must disable per-player AudioFocus handling so adjacent players never steal focus from each other",
+            poolText.contains(".setAudioAttributes(MEDIA_AUDIO_ATTRIBUTES, true)")
+        )
+        assertTrue(
+            "VerticalDramaPlayer must route focus through ExoPlayerPool and support 3-zone fullscreen episode swipe",
+            vdpText.contains("playerPool.activatePlayer(") && vdpText.contains("resolveFullscreenVerticalZone(")
+        )
+        assertFalse(
+            "VerticalDramaPlayer must not enable per-player AudioFocus handling",
+            vdpText.contains("setAudioAttributes(ExoPlayerPool.MEDIA_AUDIO_ATTRIBUTES, true)")
+        )
+
         val resLayoutDir = File(mainJavaDir.parentFile, "res/layout")
         val shutterXml = File(resLayoutDir, "player_texture_view.xml").readText()
         assertTrue(

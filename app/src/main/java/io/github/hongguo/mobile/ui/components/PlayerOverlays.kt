@@ -30,6 +30,8 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -62,12 +64,14 @@ import androidx.compose.ui.unit.sp
 import io.github.hongguo.mobile.ui.theme.CoralRed
 import kotlin.math.roundToInt
 
-internal enum class GestureHudKind { NONE, SEEK, BRIGHTNESS, VOLUME }
+internal enum class GestureHudKind { NONE, SEEK, BRIGHTNESS, VOLUME, EPISODE_SWITCH }
 
 internal data class GestureHudState(
     val kind: GestureHudKind = GestureHudKind.NONE,
     val text: String = "",
-    val progress: Float = 0f
+    val progress: Float = 0f,
+    val swipeDirection: Int = 0,
+    val swipeCommitted: Boolean = false
 )
 
 @Composable
@@ -163,6 +167,35 @@ internal fun PlayerGestureHud(
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold
                 )
+            }
+            GestureHudKind.EPISODE_SWITCH -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val accent = if (state.swipeCommitted) CoralRed else Color.White.copy(alpha = 0.85f)
+                    if (state.swipeDirection > 0) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowUp,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    } else if (state.swipeDirection < 0) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Text(
+                        text = state.text,
+                        color = Color.White,
+                        fontSize = 14.5.sp,
+                        fontWeight = if (state.swipeCommitted) FontWeight.SemiBold else FontWeight.Medium
+                    )
+                }
             }
             GestureHudKind.NONE -> Unit
         }

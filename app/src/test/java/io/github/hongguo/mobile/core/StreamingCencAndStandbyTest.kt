@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.hongguo.mobile.core
 
+import io.github.hongguo.mobile.player.AUDIO_DUCK_MULTIPLIER
+import io.github.hongguo.mobile.player.AUDIO_FOCUS_GAIN
+import io.github.hongguo.mobile.player.AUDIO_FOCUS_LOSS
+import io.github.hongguo.mobile.player.AUDIO_FOCUS_LOSS_TRANSIENT
+import io.github.hongguo.mobile.player.AUDIO_FOCUS_LOSS_TRANSIENT_CAN_DUCK
+import io.github.hongguo.mobile.player.AudioFocusPlatformBridge
+import io.github.hongguo.mobile.player.PlaybackAudioFocusController
 import io.github.hongguo.mobile.player.PlayerPageRole
 import io.github.hongguo.mobile.player.attachPlaybackRefererRetry
 import io.github.hongguo.mobile.player.effectivePlaybackVolume
@@ -8,6 +15,10 @@ import io.github.hongguo.mobile.player.isForegroundSafeToPreload
 import io.github.hongguo.mobile.player.resolvePlayerPageRole
 import io.github.hongguo.mobile.player.resolveStandbyTargetPage
 import io.github.hongguo.mobile.player.shouldRequestAudioFocus
+import io.github.hongguo.mobile.ui.components.FullscreenEpisodeSwipeAction
+import io.github.hongguo.mobile.ui.components.FullscreenVerticalZone
+import io.github.hongguo.mobile.ui.components.resolveFullscreenVerticalSwipeAction
+import io.github.hongguo.mobile.ui.components.resolveFullscreenVerticalZone
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -692,6 +703,131 @@ class StreamingCencAndStandbyTest {
             assertEquals(403, resp.code)
         }
         assertEquals(2, callCount)
+    }
+
+    @Test
+    fun playbackAudioFocusController_transfersBetweenAdjacentPlayersWithoutSelfLoss() {
+        var nextGrant = true
+        var reqCount = 0
+        var abandonCount = 0
+        var sysListener: ((Int) -> Unit)? = null
+        val bridge = object : AudioFocusPlatformBridge {
+            override fun requestGain(listener: (Int) -> Unit): Boolean {
+                reqCount++
+                sysListener = listener
+                return nextGrant
+            }
+            override fun abandon() {
+                abandonCount++
+            }
+        }
+        val playWhenReady = mutableMapOf("p1" to false, "p2" to false)
+        val volumes = mutableMapOf<String, Float>()
+        val yielded = mutableListOf<String>()
+        val paused = mutableListOf<String>()
+        val resumed = mutableListOf<String>()
+        val controller = PlaybackAudioFocusController<String>(
+            bridge = bridge,
+            onYieldPreviousPlayer = { prev ->
+                yielded.add(prev)
+                playWhenReady[prev] = false
+                volumes[prev] = 0f
+            },
+            onPausePlayer = { p ->
+                paused.add(p)
+                playWhenReady[p] = false
+            },
+            onResumePlayer = { p ->
+                resumed.add(p)
+                playWhenReady[p] = true
+            },
+            onVolumeMultiplier = { p, mult -> volumes[p] = mult },
+            isPlayerPlayWhenReady = { p -> playWhenReady[p] == true }
+        )
+
+        // 1. Activate Ep 1 -> acquires system focus once
+        assertTrue(controller.activate("p1"))
+        playWhenReady["p1"] = true
+        assertEquals(1, reqCount)
+        assertEquals(0, abandonCount)
+        assertTrue(controller.isOwner("p1"))
+
+        // 2. Promote Ep 2 -> yields Ep 1 synchronously, reuses system focus (zero extra IPC or self-loss)
+        assertTrue(controller.activate("p2"))
+        playWhenReady["p2"] = true
+        assertEquals(listOf("p1"), yielded)
+        assertEquals(1, reqCount)
+        assertEquals(0, abandonCount)
+        assertFalse(controller.isOwner("p1"))
+        assertTrue(controller.isOwner("p2"))
+        assertEquals(1f, volumes["p2"]!!, 0.001f)
+
+        // 3. Stale Ep 1 deactivation arriving AFTER Ep 2 activation must be a safe no-op
+        controller.deactivate("p1")
+        assertEquals(0, abandonCount)
+        assertTrue(controller.isOwner("p2"))
+
+        // 4. External duck -> lowers Ep 2 volume multiplier; GAIN restores it without extra resume
+        sysListener?.invoke(AUDIO_FOCUS_LOSS_TRANSIENT_CAN_DUCK)
+        assertEquals(AUDIO_DUCK_MULTIPLIER, controller.duckMultiplierFor("p2"), 0.001f)
+        assertEquals(AUDIO_DUCK_MULTIPLIER, volumes["p2"]!!, 0.001f)
+        sysListener?.invoke(AUDIO_FOCUS_GAIN)
+        assertEquals(1f, controller.duckMultiplierFor("p2"), 0.001f)
+        assertEquals(1f, volumes["p2"]!!, 0.001f)
+        assertTrue(resumed.isEmpty())
+
+        // 5. External transient loss pauses Ep 2 and resumes automatically on GAIN
+        sysListener?.invoke(AUDIO_FOCUS_LOSS_TRANSIENT)
+        assertEquals(listOf("p2"), paused)
+        assertFalse(controller.isOwner("p2"))
+        sysListener?.invoke(AUDIO_FOCUS_GAIN)
+        assertEquals(listOf("p2"), resumed)
+        assertTrue(controller.isOwner("p2"))
+
+        // 6. Permanent external loss pauses Ep 2 and does NOT auto-resume on later GAIN
+        paused.clear()
+        resumed.clear()
+        sysListener?.invoke(AUDIO_FOCUS_LOSS)
+        assertEquals(listOf("p2"), paused)
+        sysListener?.invoke(AUDIO_FOCUS_GAIN)
+        assertTrue(resumed.isEmpty())
+
+        // 7. Denied focus request returns false cleanly
+        controller.clear()
+        assertEquals(1, abandonCount)
+        nextGrant = false
+        assertFalse(controller.activate("p1"))
+        assertFalse(controller.isOwner("p1"))
+    }
+
+    @Test
+    fun fullscreenVerticalZoneAndSwipeAction_handlesThreeZonesThresholdsAndBoundaries() {
+        // 3-zone split when episode swipe is enabled
+        assertEquals(FullscreenVerticalZone.LEFT_BRIGHTNESS, resolveFullscreenVerticalZone(0f, 1000f, true))
+        assertEquals(FullscreenVerticalZone.LEFT_BRIGHTNESS, resolveFullscreenVerticalZone(299f, 1000f, true))
+        assertEquals(FullscreenVerticalZone.CENTER_EPISODE, resolveFullscreenVerticalZone(300f, 1000f, true))
+        assertEquals(FullscreenVerticalZone.CENTER_EPISODE, resolveFullscreenVerticalZone(500f, 1000f, true))
+        assertEquals(FullscreenVerticalZone.CENTER_EPISODE, resolveFullscreenVerticalZone(700f, 1000f, true))
+        assertEquals(FullscreenVerticalZone.RIGHT_VOLUME, resolveFullscreenVerticalZone(701f, 1000f, true))
+        assertEquals(FullscreenVerticalZone.RIGHT_VOLUME, resolveFullscreenVerticalZone(1000f, 1000f, true))
+
+        // Disabled fallback reverts to 50/50 brightness/volume split
+        assertEquals(FullscreenVerticalZone.LEFT_BRIGHTNESS, resolveFullscreenVerticalZone(499f, 1000f, false))
+        assertEquals(FullscreenVerticalZone.RIGHT_VOLUME, resolveFullscreenVerticalZone(501f, 1000f, false))
+
+        // Tiny drag ignored
+        assertEquals(FullscreenEpisodeSwipeAction.NONE, resolveFullscreenVerticalSwipeAction(5f, 80f, 20f, true, true))
+        assertEquals(FullscreenEpisodeSwipeAction.NONE, resolveFullscreenVerticalSwipeAction(-10f, 80f, 20f, true, true))
+
+        // Swipe up (negative dy) -> next episode; swipe down (positive dy) -> previous episode
+        assertEquals(FullscreenEpisodeSwipeAction.PREVIEW_NEXT, resolveFullscreenVerticalSwipeAction(-40f, 80f, 20f, true, true))
+        assertEquals(FullscreenEpisodeSwipeAction.COMMIT_NEXT, resolveFullscreenVerticalSwipeAction(-80f, 80f, 20f, true, true))
+        assertEquals(FullscreenEpisodeSwipeAction.PREVIEW_PREV, resolveFullscreenVerticalSwipeAction(40f, 80f, 20f, true, true))
+        assertEquals(FullscreenEpisodeSwipeAction.COMMIT_PREV, resolveFullscreenVerticalSwipeAction(90f, 80f, 20f, true, true))
+
+        // Boundaries report first/last cleanly without committing
+        assertEquals(FullscreenEpisodeSwipeAction.BOUNDARY_FIRST, resolveFullscreenVerticalSwipeAction(90f, 80f, 20f, canPrev = false, canNext = true))
+        assertEquals(FullscreenEpisodeSwipeAction.BOUNDARY_LAST, resolveFullscreenVerticalSwipeAction(-90f, 80f, 20f, canPrev = true, canNext = false))
     }
 
     @Test

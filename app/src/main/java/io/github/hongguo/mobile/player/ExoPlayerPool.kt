@@ -2,6 +2,9 @@
 package io.github.hongguo.mobile.player
 
 import android.content.Context
+import android.media.AudioAttributes as PlatformAudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.OptIn
@@ -95,10 +98,191 @@ internal class StandbyCapableLoadControl(
     }
 }
 
+internal const val AUDIO_FOCUS_GAIN = 1
+internal const val AUDIO_FOCUS_LOSS = -1
+internal const val AUDIO_FOCUS_LOSS_TRANSIENT = -2
+internal const val AUDIO_FOCUS_LOSS_TRANSIENT_CAN_DUCK = -3
+internal const val AUDIO_DUCK_MULTIPLIER = 0.2f
+
+internal interface AudioFocusPlatformBridge {
+    fun requestGain(listener: (Int) -> Unit): Boolean
+    fun abandon()
+}
+
+internal class PlaybackAudioFocusController<T : Any>(
+    private val bridge: AudioFocusPlatformBridge,
+    private val onYieldPreviousPlayer: (prev: T) -> Unit,
+    private val onPausePlayer: (player: T) -> Unit,
+    private val onResumePlayer: (player: T) -> Unit,
+    private val onVolumeMultiplier: (player: T, multiplier: Float) -> Unit,
+    private val isPlayerPlayWhenReady: (player: T) -> Boolean
+) {
+    private var activeOwner: T? = null
+    private var hasSystemFocus: Boolean = false
+    private var resumeOnTransientGain: Boolean = false
+    private var ducked: Boolean = false
+
+    fun activate(player: T): Boolean {
+        val prevToYield: T?
+        val needRequest: Boolean
+        synchronized(this) {
+            val prev = activeOwner
+            prevToYield = if (prev != null && prev !== player) prev else null
+            activeOwner = player
+            resumeOnTransientGain = false
+            ducked = false
+            needRequest = !hasSystemFocus
+        }
+        prevToYield?.let(onYieldPreviousPlayer)
+        if (needRequest) {
+            val granted = bridge.requestGain { change -> handleFocusChange(change) }
+            synchronized(this) {
+                if (activeOwner !== player) {
+                    // Ownership already changed while requesting focus.
+                    if (granted && activeOwner == null) {
+                        hasSystemFocus = false
+                        bridge.abandon()
+                    }
+                    return false
+                }
+                if (!granted) {
+                    hasSystemFocus = false
+                    return false
+                }
+                hasSystemFocus = true
+            }
+        }
+        onVolumeMultiplier(player, 1f)
+        return true
+    }
+
+    fun deactivate(player: T) {
+        var shouldAbandon = false
+        synchronized(this) {
+            if (activeOwner !== player) return
+            activeOwner = null
+            resumeOnTransientGain = false
+            ducked = false
+            if (hasSystemFocus) {
+                hasSystemFocus = false
+                shouldAbandon = true
+            }
+        }
+        if (shouldAbandon) {
+            bridge.abandon()
+        }
+    }
+
+    @Synchronized
+    fun isOwner(player: T): Boolean = activeOwner === player && hasSystemFocus
+
+    @Synchronized
+    fun duckMultiplierFor(player: T): Float =
+        if (activeOwner === player && ducked) AUDIO_DUCK_MULTIPLIER else 1f
+
+    fun clear() {
+        var shouldAbandon = false
+        synchronized(this) {
+            activeOwner = null
+            resumeOnTransientGain = false
+            ducked = false
+            if (hasSystemFocus) {
+                hasSystemFocus = false
+                shouldAbandon = true
+            }
+        }
+        if (shouldAbandon) {
+            bridge.abandon()
+        }
+    }
+
+    fun handleFocusChange(focusChange: Int) {
+        val owner: T?
+        var shouldPause = false
+        var shouldResume = false
+        var volumeMult: Float? = null
+        synchronized(this) {
+            owner = activeOwner
+            when (focusChange) {
+                AUDIO_FOCUS_GAIN -> {
+                    hasSystemFocus = true
+                    ducked = false
+                    volumeMult = 1f
+                    if (resumeOnTransientGain && owner != null) {
+                        resumeOnTransientGain = false
+                        shouldResume = true
+                    }
+                }
+                AUDIO_FOCUS_LOSS -> {
+                    hasSystemFocus = false
+                    resumeOnTransientGain = false
+                    ducked = false
+                    shouldPause = true
+                }
+                AUDIO_FOCUS_LOSS_TRANSIENT -> {
+                    hasSystemFocus = false
+                    resumeOnTransientGain = owner != null && isPlayerPlayWhenReady(owner)
+                    ducked = false
+                    shouldPause = true
+                }
+                AUDIO_FOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    if (owner != null) {
+                        ducked = true
+                        volumeMult = AUDIO_DUCK_MULTIPLIER
+                    }
+                }
+            }
+        }
+        if (owner == null) return
+        volumeMult?.let { onVolumeMultiplier(owner, it) }
+        if (shouldPause) onPausePlayer(owner)
+        if (shouldResume) onResumePlayer(owner)
+    }
+}
+
+private class AndroidAudioFocusPlatformBridge(
+    private val context: Context,
+    private val mainHandler: Handler
+) : AudioFocusPlatformBridge {
+    private var audioManager: AudioManager? = null
+    private var activeRequest: AudioFocusRequest? = null
+
+    private fun manager(): AudioManager? {
+        if (audioManager == null) {
+            audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        }
+        return audioManager
+    }
+
+    override fun requestGain(listener: (Int) -> Unit): Boolean {
+        val am = manager() ?: return true
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                PlatformAudioAttributes.Builder()
+                    .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
+                    .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build()
+            )
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener({ change -> listener(change) }, mainHandler)
+            .build()
+        activeRequest = req
+        return am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    override fun abandon() {
+        val am = manager() ?: return
+        val req = activeRequest ?: return
+        activeRequest = null
+        runCatching { am.abandonAudioFocusRequest(req) }
+    }
+}
+
 /**
  * Reuses up to [maxPoolSize] warm ExoPlayer instances across VerticalPager pages
  * to reduce hardware decoder allocation churn during rapid episode swiping.
- * Tracks checked-out instances to prevent double-release or concurrent sharing.
+ * Owns a single app-wide AudioFocus coordinator so hot-standby promotion never
+ * triggers self-inflicted AUDIOFOCUS_LOSS across adjacent players.
  */
 @OptIn(UnstableApi::class)
 class ExoPlayerPool(private val maxPoolSize: Int = 3) {
@@ -112,9 +296,44 @@ class ExoPlayerPool(private val maxPoolSize: Int = 3) {
     private val available = ArrayDeque<ExoPlayer>()
     private val checkedOut = Collections.newSetFromMap(IdentityHashMap<ExoPlayer, Boolean>())
     private val loadControls = IdentityHashMap<ExoPlayer, StandbyCapableLoadControl>()
+    private val baseVolumes = IdentityHashMap<ExoPlayer, Float>()
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val _hotStandbySupported = MutableStateFlow(true)
     val hotStandbySupported: StateFlow<Boolean> = _hotStandbySupported.asStateFlow()
+
+    @Volatile
+    private var appContextRef: Context? = null
+    private val focusController by lazy {
+        PlaybackAudioFocusController<ExoPlayer>(
+            bridge = AndroidAudioFocusPlatformBridge(
+                context = checkNotNull(appContextRef) { "ExoPlayerPool not initialized with Context" },
+                mainHandler = mainHandler
+            ),
+            onYieldPreviousPlayer = { prev ->
+                setStandbyMode(prev, true)
+                prev.volume = 0f
+                prev.playWhenReady = false
+                prev.pause()
+            },
+            onPausePlayer = { p ->
+                p.playWhenReady = false
+                p.pause()
+            },
+            onResumePlayer = { p ->
+                val base = synchronized(available) { baseVolumes[p] ?: 1f }
+                p.volume = base
+                p.playWhenReady = true
+                if (p.playbackState == Player.STATE_READY && !p.isPlaying) {
+                    p.play()
+                }
+            },
+            onVolumeMultiplier = { p, mult ->
+                val base = synchronized(available) { baseVolumes[p] ?: 1f }
+                p.volume = (base * mult).coerceIn(0f, 1f)
+            },
+            isPlayerPlayWhenReady = { p -> p.playWhenReady }
+        )
+    }
 
     fun markHotStandbyDecoderUnsupported() {
         _hotStandbySupported.value = false
@@ -126,7 +345,43 @@ class ExoPlayerPool(private val maxPoolSize: Int = 3) {
         }?.standbyMode = standby
     }
 
+    fun activatePlayer(player: ExoPlayer, baseVolume: Float): Boolean {
+        val clamped = baseVolume.coerceIn(0f, 1f)
+        synchronized(available) {
+            baseVolumes[player] = clamped
+        }
+        setStandbyMode(player, false)
+        val granted = focusController.activate(player)
+        if (granted) {
+            player.volume = (clamped * focusController.duckMultiplierFor(player)).coerceIn(0f, 1f)
+        }
+        return granted
+    }
+
+    fun updateActiveVolume(player: ExoPlayer, baseVolume: Float) {
+        val clamped = baseVolume.coerceIn(0f, 1f)
+        synchronized(available) {
+            baseVolumes[player] = clamped
+        }
+        if (focusController.isOwner(player)) {
+            player.volume = (clamped * focusController.duckMultiplierFor(player)).coerceIn(0f, 1f)
+        }
+    }
+
+    fun deactivatePlayer(player: ExoPlayer) {
+        if (appContextRef != null) {
+            focusController.deactivate(player)
+        }
+    }
+
+    fun isAudioFocusOwner(player: ExoPlayer): Boolean =
+        appContextRef != null && focusController.isOwner(player)
+
     fun acquire(context: Context): ExoPlayer {
+        val appCtx = context.applicationContext
+        if (appContextRef == null) {
+            appContextRef = appCtx
+        }
         val pooled = synchronized(available) {
             var candidate = available.removeFirstOrNull()
             while (candidate != null && checkedOut.contains(candidate)) {
@@ -135,19 +390,19 @@ class ExoPlayerPool(private val maxPoolSize: Int = 3) {
             if (candidate != null) {
                 checkedOut.add(candidate)
                 loadControls[candidate]?.standbyMode = false
+                baseVolumes[candidate] = 1f
             }
             candidate
         }
         if (pooled != null) return pooled
 
-        val appCtx = context.applicationContext
         val loadControl = StandbyCapableLoadControl()
         val renderersFactory = DefaultRenderersFactory(appCtx)
             .setEnableDecoderFallback(true)
 
         return ExoPlayer.Builder(appCtx, renderersFactory)
             .setLoadControl(loadControl)
-            .setAudioAttributes(MEDIA_AUDIO_ATTRIBUTES, true)
+            .setAudioAttributes(MEDIA_AUDIO_ATTRIBUTES, false)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
@@ -157,6 +412,7 @@ class ExoPlayerPool(private val maxPoolSize: Int = 3) {
                 synchronized(available) {
                     checkedOut.add(created)
                     loadControls[created] = loadControl
+                    baseVolumes[created] = 1f
                 }
             }
     }
@@ -172,7 +428,9 @@ class ExoPlayerPool(private val maxPoolSize: Int = 3) {
     }
 
     private fun releaseOnMain(player: ExoPlayer) {
+        deactivatePlayer(player)
         setStandbyMode(player, false)
+        synchronized(available) { baseVolumes.remove(player) }
         val resetOk = runCatching {
             player.playWhenReady = false
             player.stop()
@@ -205,10 +463,16 @@ class ExoPlayerPool(private val maxPoolSize: Int = 3) {
     }
 
     fun clear() {
+        if (appContextRef != null) {
+            focusController.clear()
+        }
         val toRelease = synchronized(available) {
             available.toList().also {
                 available.clear()
-                it.forEach { p -> loadControls.remove(p) }
+                it.forEach { p ->
+                    loadControls.remove(p)
+                    baseVolumes.remove(p)
+                }
             }
         }
         if (toRelease.isEmpty()) return

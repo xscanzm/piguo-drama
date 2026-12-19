@@ -780,6 +780,26 @@ fun HomeFeedScreen(
                     onBufferedAheadUpdate = { ahead ->
                         if (isPageActive) state.curBufferedAheadMs = ahead
                     },
+                    onSwipePrevDrama = if (page > 0) {
+                        {
+                            scope.launch {
+                                pagerState.animateScrollToPage(
+                                    page - 1,
+                                    animationSpec = tween(180, easing = FastOutSlowInEasing)
+                                )
+                            }
+                        }
+                    } else null,
+                    onSwipeNextDrama = if (page + 1 < state.feedItems.size) {
+                        {
+                            scope.launch {
+                                pagerState.animateScrollToPage(
+                                    page + 1,
+                                    animationSpec = tween(180, easing = FastOutSlowInEasing)
+                                )
+                            }
+                        }
+                    } else null,
                     onAutoRecover = {
                         val count = state.autoRecoveredSeries[drama.seriesId] ?: 0
                         if (count < 1) {
@@ -1736,6 +1756,8 @@ private fun HomeFeedPagerPage(
     canAutoRecover: Boolean,
     livePositionMs: Long?,
     onBufferedAheadUpdate: ((Long) -> Unit)? = null,
+    onSwipePrevDrama: (() -> Unit)? = null,
+    onSwipeNextDrama: (() -> Unit)? = null,
     onAutoRecover: () -> Unit,
     onRetry: () -> Unit,
     onEnded: () -> Unit,
@@ -1766,6 +1788,13 @@ private fun HomeFeedPagerPage(
             isActive = isPageActive,
             isWarmStandby = isWarmStandby,
             onBufferedAheadUpdate = onBufferedAheadUpdate,
+            enableFullscreenEpisodeSwipe = true,
+            onSwipePrevEpisode = onSwipePrevDrama,
+            onSwipeNextEpisode = onSwipeNextDrama,
+            swipePrevLabel = "上一部",
+            swipeNextLabel = "下一部",
+            swipeFirstLabel = "已是第一部",
+            swipeLastLabel = "已是最后一部",
             initialPositionMs = resumePos,
             playbackSpeed = settings.playbackSpeed,
             mediaCache = container.mediaCache,

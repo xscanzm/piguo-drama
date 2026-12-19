@@ -1,12 +1,12 @@
 <div align="center">
   <img src="app/src/main/res/drawable-nodpi/ic_brand_logo.png" width="96" alt="皮果刷剧" />
   <h1>皮果刷剧</h1>
-  <p><strong>仅 3.26 MB · 彻底零广告 · 用真实数据帮你筛出好剧的纯净 Android 刷剧 App</strong></p>
+  <p><strong>仅 3.28 MB · 彻底零广告 · 用真实数据帮你筛出好剧的纯净 Android 刷剧 App</strong></p>
   <p>
-    无开屏无贴片广告 · 无商城/无小游戏/无领金币 · 安装包仅 3.26 MB · S/A/B/C 数据选好剧 · 开源免费
+    无开屏无贴片广告 · 无商城/无小游戏/无领金币 · 安装包仅 3.28 MB · S/A/B/C 数据选好剧 · 开源免费
   </p>
   <p>
-    <a href="https://github.com/xscanzm/piguo-drama/releases/latest"><strong>👉 前往 Releases 下载最新版 APK（v1.7.3 · 仅 3.26 MB）</strong></a>
+    <a href="https://github.com/xscanzm/piguo-drama/releases/latest"><strong>👉 前往 Releases 下载最新版 APK（v1.7.4 · 仅 3.28 MB）</strong></a>
   </p>
 </div>
 
@@ -26,8 +26,8 @@
 - **没有商城、没有小游戏、没有刷金币红包、没有花哨推广页**。
 - 界面清爽直观，长辈拿在手里也能一秒上手，只为安安静静看剧服务。
 
-### 3. 极致轻巧，安装包仅 3.26 MB
-- 对比动辄两三百 MB 的常规视频客户端，**安装包体积经 R8 深度裁剪后仅约 3.26 MB**，小了几十倍。
+### 3. 极致轻巧，安装包仅 3.28 MB
+- 对比动辄两三百 MB 的常规视频客户端，**安装包体积经 R8 深度裁剪后仅约 3.28 MB**，小了几十倍。
 - 几秒钟就能下载装好，几乎不占手机存储，流式分段解密与按需缓存，低配老手机刷剧也同样轻快省电。
 
 ### 4. 用多维留存与官方口碑挑好剧，拒绝踩雷与烂尾
@@ -60,7 +60,7 @@
 ## 下载与安装
 
 - **系统要求**：Android 8.0 及以上手机
-- **下载方式**：打开 [Releases 发布页](https://github.com/xscanzm/piguo-drama/releases/latest) → 下载 `app-release.apk`（当前 `v1.7.3`，仅约 `3.26 MB`）安装即可使用。
+- **下载方式**：打开 [Releases 发布页](https://github.com/xscanzm/piguo-drama/releases/latest) → 下载 `app-release.apk`（当前 `v1.7.4`，仅约 `3.28 MB`）安装即可使用。
 
 ---
 

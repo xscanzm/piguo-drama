@@ -92,14 +92,58 @@ import io.github.hongguo.mobile.player.PlaybackRemoteCommand
 import io.github.hongguo.mobile.player.PlayerPageRole
 import io.github.hongguo.mobile.player.ResolvedMediaSource
 import io.github.hongguo.mobile.player.ScreenWakeController
-import io.github.hongguo.mobile.player.effectivePlaybackVolume
-import io.github.hongguo.mobile.player.shouldRequestAudioFocus
 import io.github.hongguo.mobile.ui.theme.CoralRed
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private enum class FullscreenGestureMode { NONE, SEEK, BRIGHTNESS, VOLUME }
+private enum class FullscreenGestureMode { NONE, SEEK, BRIGHTNESS, VOLUME, EPISODE_SWITCH }
+
+internal enum class FullscreenVerticalZone { LEFT_BRIGHTNESS, CENTER_EPISODE, RIGHT_VOLUME }
+
+internal enum class FullscreenEpisodeSwipeAction {
+    NONE,
+    PREVIEW_PREV,
+    PREVIEW_NEXT,
+    COMMIT_PREV,
+    COMMIT_NEXT,
+    BOUNDARY_FIRST,
+    BOUNDARY_LAST
+}
+
+internal fun resolveFullscreenVerticalZone(
+    startX: Float,
+    widthPx: Float,
+    episodeSwipeEnabled: Boolean
+): FullscreenVerticalZone {
+    if (widthPx <= 0f) return FullscreenVerticalZone.LEFT_BRIGHTNESS
+    val ratio = (startX / widthPx).coerceIn(0f, 1f)
+    if (!episodeSwipeEnabled) {
+        return if (ratio < 0.5f) FullscreenVerticalZone.LEFT_BRIGHTNESS else FullscreenVerticalZone.RIGHT_VOLUME
+    }
+    return when {
+        ratio < 0.30f -> FullscreenVerticalZone.LEFT_BRIGHTNESS
+        ratio > 0.70f -> FullscreenVerticalZone.RIGHT_VOLUME
+        else -> FullscreenVerticalZone.CENTER_EPISODE
+    }
+}
+
+internal fun resolveFullscreenVerticalSwipeAction(
+    totalDy: Float,
+    thresholdPx: Float,
+    minPreviewPx: Float,
+    canPrev: Boolean,
+    canNext: Boolean
+): FullscreenEpisodeSwipeAction {
+    if (abs(totalDy) < minPreviewPx) return FullscreenEpisodeSwipeAction.NONE
+    val wantNext = totalDy < 0f
+    if (wantNext) {
+        if (!canNext) return FullscreenEpisodeSwipeAction.BOUNDARY_LAST
+        return if (abs(totalDy) >= thresholdPx) FullscreenEpisodeSwipeAction.COMMIT_NEXT else FullscreenEpisodeSwipeAction.PREVIEW_NEXT
+    }
+    if (!canPrev) return FullscreenEpisodeSwipeAction.BOUNDARY_FIRST
+    return if (abs(totalDy) >= thresholdPx) FullscreenEpisodeSwipeAction.COMMIT_PREV else FullscreenEpisodeSwipeAction.PREVIEW_PREV
+}
 
 internal fun shouldShowFullscreenControls(
     isInPipMode: Boolean,
@@ -217,6 +261,9 @@ private class PlayerLatestProps {
     var onQuickDowngrade: (() -> Unit)? = null
     var topControlsVisible: Boolean = false
     var controlsVisibleInFullscreen: Boolean = false
+    var sleepVolumeMultiplier: Float = 1.0f
+    var onSwipePrevEpisode: (() -> Unit)? = null
+    var onSwipeNextEpisode: (() -> Unit)? = null
 }
 
 @OptIn(UnstableApi::class)
@@ -271,6 +318,13 @@ fun VerticalDramaPlayer(
     onRevealHudTransient: () -> Unit = {},
     isWarmStandby: Boolean = false,
     onBufferedAheadUpdate: ((Long) -> Unit)? = null,
+    enableFullscreenEpisodeSwipe: Boolean = false,
+    onSwipePrevEpisode: (() -> Unit)? = null,
+    onSwipeNextEpisode: (() -> Unit)? = null,
+    swipePrevLabel: String = "上一集",
+    swipeNextLabel: String = "下一集",
+    swipeFirstLabel: String = "已是第一集",
+    swipeLastLabel: String = "已是最后一集",
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -339,6 +393,9 @@ fun VerticalDramaPlayer(
     latest.onQuickDowngrade = onQuickDowngradeQuality
     latest.topControlsVisible = topControlsVisible
     latest.controlsVisibleInFullscreen = controlsVisibleInFullscreen
+    latest.sleepVolumeMultiplier = sleepVolumeMultiplier
+    latest.onSwipePrevEpisode = onSwipePrevEpisode
+    latest.onSwipeNextEpisode = onSwipeNextEpisode
 
     val canShowEpisodeBadge = !isInPipMode && totalEpisodes > 0 && currentEpisodeIndex >= 1 && mediaSource != null && ui.playerError == null
 
@@ -423,8 +480,12 @@ fun VerticalDramaPlayer(
             exoPlayer.seekTo(0L)
             ui.currentPosMs = 0L
             ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
-            exoPlayer.playWhenReady = isActive
-            if (isActive) exoPlayer.play()
+            if (isActive && playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
+                exoPlayer.playWhenReady = true
+                exoPlayer.play()
+            } else {
+                exoPlayer.playWhenReady = false
+            }
         }
     }
 
@@ -438,12 +499,15 @@ fun VerticalDramaPlayer(
                     ui.currentPosMs = 0L
                 }
                 ui.isUserPaused = false
-                exoPlayer.playWhenReady = true
-                exoPlayer.play()
+                if (playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
+                    exoPlayer.playWhenReady = true
+                    exoPlayer.play()
+                }
             }
             PlaybackRemoteCommand.PAUSE, PlaybackRemoteCommand.STOP -> {
                 ui.isUserPaused = true
                 exoPlayer.playWhenReady = false
+                playerPool.deactivatePlayer(exoPlayer)
                 latest.onFlushProgress()
             }
             PlaybackRemoteCommand.TOGGLE_PLAY_PAUSE -> {
@@ -451,12 +515,21 @@ fun VerticalDramaPlayer(
                     exoPlayer.seekTo(0L)
                     ui.currentPosMs = 0L
                     ui.isUserPaused = false
-                    exoPlayer.playWhenReady = true
-                    exoPlayer.play()
+                    if (playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
+                        exoPlayer.playWhenReady = true
+                        exoPlayer.play()
+                    }
                 } else {
-                    ui.isUserPaused = !ui.isUserPaused
-                    exoPlayer.playWhenReady = !ui.isUserPaused
-                    if (ui.isUserPaused) latest.onFlushProgress() else exoPlayer.play()
+                    val shouldPlay = ui.isUserPaused || !exoPlayer.playWhenReady
+                    ui.isUserPaused = !shouldPlay
+                    if (shouldPlay && playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
+                        exoPlayer.playWhenReady = true
+                        exoPlayer.play()
+                    } else if (!shouldPlay) {
+                        exoPlayer.playWhenReady = false
+                        playerPool.deactivatePlayer(exoPlayer)
+                        latest.onFlushProgress()
+                    }
                 }
             }
             is PlaybackRemoteCommand.SeekTo -> {
@@ -477,6 +550,7 @@ fun VerticalDramaPlayer(
             if (isActive && mediaSource != null) {
                 ui.isUserPaused = true
                 exoPlayer.playWhenReady = false
+                playerPool.deactivatePlayer(exoPlayer)
                 latest.onFlushProgress()
             }
         }
@@ -497,6 +571,7 @@ fun VerticalDramaPlayer(
             ui.videoPixelRatio = 1f
             ui.playerError = null
             ui.preparedSourceKey = null
+            playerPool.deactivatePlayer(exoPlayer)
             playerPool.setStandbyMode(exoPlayer, false)
             ui.playerViewRef?.player = null
             exoPlayer.playWhenReady = false
@@ -541,11 +616,10 @@ fun VerticalDramaPlayer(
         ui.bufferedPosMs = 0L
 
         playerPool.setStandbyMode(exoPlayer, !isForegroundNow)
-        exoPlayer.setAudioAttributes(
-            ExoPlayerPool.MEDIA_AUDIO_ATTRIBUTES,
-            shouldRequestAudioFocus(latest.role)
-        )
-        exoPlayer.volume = effectivePlaybackVolume(latest.role, sleepVolumeMultiplier)
+        exoPlayer.setAudioAttributes(ExoPlayerPool.MEDIA_AUDIO_ATTRIBUTES, false)
+        if (!isForegroundNow) {
+            exoPlayer.volume = 0f
+        }
 
         val dataSourceFactory = mediaCache.createPlaybackDataSourceFactory(
             source = prepSource,
@@ -571,24 +645,22 @@ fun VerticalDramaPlayer(
         ui.playerViewRef?.let { pv ->
             if (pv.player !== exoPlayer) pv.player = exoPlayer
         }
-        exoPlayer.playWhenReady = isForegroundNow && !ui.isUserPaused
+        val shouldPlayNow = isForegroundNow && !ui.isUserPaused &&
+            playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)
+        exoPlayer.playWhenReady = shouldPlayNow
         exoPlayer.prepare()
-        if (isForegroundNow && !ui.isUserPaused) {
+        if (shouldPlayNow) {
             exoPlayer.play()
         }
     }
 
-    LaunchedEffect(role, ui.isUserPaused, activeSource, sleepVolumeMultiplier) {
+    LaunchedEffect(role, ui.isUserPaused, activeSource) {
         if (role == PlayerPageRole.INACTIVE || activeSource == null) return@LaunchedEffect
         val isStandby = role == PlayerPageRole.HOT_STANDBY
-        playerPool.setStandbyMode(exoPlayer, isStandby)
-        exoPlayer.setAudioAttributes(
-            ExoPlayerPool.MEDIA_AUDIO_ATTRIBUTES,
-            shouldRequestAudioFocus(role)
-        )
-        exoPlayer.volume = effectivePlaybackVolume(role, sleepVolumeMultiplier)
+        exoPlayer.setAudioAttributes(ExoPlayerPool.MEDIA_AUDIO_ATTRIBUTES, false)
 
         if (role == PlayerPageRole.ACTIVE) {
+            playerPool.setStandbyMode(exoPlayer, false)
             ui.playerViewRef?.let { pv ->
                 if (pv.player !== exoPlayer) pv.player = exoPlayer
             }
@@ -596,21 +668,38 @@ fun VerticalDramaPlayer(
                 if (exoPlayer.playbackState == Player.STATE_IDLE) {
                     exoPlayer.prepare()
                 }
-                exoPlayer.playWhenReady = true
-                if (exoPlayer.playbackState == Player.STATE_READY && !exoPlayer.isPlaying) {
+                if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                    exoPlayer.seekTo(0L)
+                    ui.currentPosMs = 0L
+                }
+                val focusOk = playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)
+                exoPlayer.playWhenReady = focusOk
+                if (focusOk && exoPlayer.playbackState == Player.STATE_READY && !exoPlayer.isPlaying) {
                     exoPlayer.play()
                 }
             } else {
                 exoPlayer.playWhenReady = false
+                playerPool.deactivatePlayer(exoPlayer)
             }
             latest.onPlaybackPlayingChange(exoPlayer.isPlaying)
         } else {
             ui.isLongPressing = false
             onLongPressSpeedChange(false)
+            playerPool.setStandbyMode(exoPlayer, isStandby)
+            exoPlayer.volume = 0f
             exoPlayer.playWhenReady = false
             exoPlayer.pause()
+            playerPool.deactivatePlayer(exoPlayer)
             latest.onPlaybackPlayingChange(false)
             latest.onFlushProgress()
+        }
+    }
+
+    LaunchedEffect(sleepVolumeMultiplier, role) {
+        if (role == PlayerPageRole.ACTIVE) {
+            playerPool.updateActiveVolume(exoPlayer, sleepVolumeMultiplier)
+        } else {
+            exoPlayer.volume = 0f
         }
     }
 
@@ -630,7 +719,7 @@ fun VerticalDramaPlayer(
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
+                if (latest.isActive && !playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
                     ui.isUserPaused = true
                 }
             }
@@ -651,6 +740,15 @@ fun VerticalDramaPlayer(
                 ui.isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     ui.durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                    if (latest.role == PlayerPageRole.ACTIVE &&
+                        !ui.isUserPaused &&
+                        ui.playerError == null &&
+                        playerPool.isAudioFocusOwner(exoPlayer) &&
+                        (!exoPlayer.playWhenReady || !exoPlayer.isPlaying)
+                    ) {
+                        exoPlayer.playWhenReady = true
+                        exoPlayer.play()
+                    }
                 } else if (playbackState == Player.STATE_ENDED && latest.isActive) {
                     val endedDur = exoPlayer.duration.coerceAtLeast(0L)
                     latest.onProgressUpdate(endedDur, endedDur)
@@ -716,6 +814,7 @@ fun VerticalDramaPlayer(
                     latest.onFlushProgress()
                     if (!latest.backgroundAudio && !latest.inPip) {
                         exoPlayer.pause()
+                        playerPool.deactivatePlayer(exoPlayer)
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> {
@@ -734,8 +833,10 @@ fun VerticalDramaPlayer(
                             exoPlayer.seekTo(0L)
                             ui.currentPosMs = 0L
                         }
-                        exoPlayer.playWhenReady = true
-                        exoPlayer.play()
+                        if (playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
+                            exoPlayer.playWhenReady = true
+                            exoPlayer.play()
+                        }
                     }
                 }
                 else -> {}
@@ -841,28 +942,44 @@ fun VerticalDramaPlayer(
                             latest.onRevealHudTransient()
                             return@detectTapGestures
                         }
-                        if (mediaSource != null && ui.playerError == null) {
+                        if (latest.isActive && mediaSource != null && ui.playerError == null) {
                             if (exoPlayer.playbackState == Player.STATE_ENDED) {
                                 exoPlayer.seekTo(0L)
                                 ui.currentPosMs = 0L
                                 ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
                                 ui.isUserPaused = false
-                                exoPlayer.playWhenReady = true
-                                exoPlayer.play()
+                                if (playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
+                                    exoPlayer.playWhenReady = true
+                                    exoPlayer.play()
+                                }
                             } else {
-                                ui.isUserPaused = !ui.isUserPaused
-                                exoPlayer.playWhenReady = !ui.isUserPaused
-                                if (ui.isUserPaused) latest.onFlushProgress()
+                                val shouldPlay = ui.isUserPaused || !exoPlayer.playWhenReady
+                                ui.isUserPaused = !shouldPlay
+                                if (shouldPlay && playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
+                                    exoPlayer.playWhenReady = true
+                                    exoPlayer.play()
+                                } else if (!shouldPlay) {
+                                    exoPlayer.playWhenReady = false
+                                    playerPool.deactivatePlayer(exoPlayer)
+                                    latest.onFlushProgress()
+                                }
                             }
                         }
                         onTapScreen()
                     },
                     onDoubleTap = if (isFullscreen) {
                         {
-                            if (!isInPipMode && !latest.isScreenLocked && mediaSource != null && ui.playerError == null) {
-                                ui.isUserPaused = !ui.isUserPaused
-                                exoPlayer.playWhenReady = !ui.isUserPaused
-                                if (ui.isUserPaused) latest.onFlushProgress()
+                            if (latest.isActive && !isInPipMode && !latest.isScreenLocked && mediaSource != null && ui.playerError == null) {
+                                val shouldPlay = ui.isUserPaused || !exoPlayer.playWhenReady
+                                ui.isUserPaused = !shouldPlay
+                                if (shouldPlay && playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
+                                    exoPlayer.playWhenReady = true
+                                    exoPlayer.play()
+                                } else if (!shouldPlay) {
+                                    exoPlayer.playWhenReady = false
+                                    playerPool.deactivatePlayer(exoPlayer)
+                                    latest.onFlushProgress()
+                                }
                                 updateFullscreenHudVisible(true)
                                 ui.fullscreenHudPulse++
                             }
@@ -935,6 +1052,15 @@ fun VerticalDramaPlayer(
                 latestControlsVisible = latest.controlsVisibleInFullscreen,
                 latestCurrentPosMs = ui.currentPosMs,
                 latestDurationMs = ui.durationMs,
+                episodeSwipeEnabled = enableFullscreenEpisodeSwipe,
+                canSwipePrev = onSwipePrevEpisode != null,
+                canSwipeNext = onSwipeNextEpisode != null,
+                swipePrevLabel = swipePrevLabel,
+                swipeNextLabel = swipeNextLabel,
+                swipeFirstLabel = swipeFirstLabel,
+                swipeLastLabel = swipeLastLabel,
+                onCommitSwipePrev = { latest.onSwipePrevEpisode?.invoke() },
+                onCommitSwipeNext = { latest.onSwipeNextEpisode?.invoke() },
                 onScrubFractionChange = { f ->
                     ui.isScrubbing = true
                     ui.scrubFraction = f
@@ -1026,12 +1152,20 @@ fun VerticalDramaPlayer(
                     ui.currentPosMs = 0L
                     ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
                     ui.isUserPaused = false
-                    exoPlayer.playWhenReady = true
-                    exoPlayer.play()
+                    if (playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
+                        exoPlayer.playWhenReady = true
+                        exoPlayer.play()
+                    }
                 } else {
                     ui.isUserPaused = !showPlay
-                    exoPlayer.playWhenReady = showPlay
-                    if (!showPlay) latest.onFlushProgress()
+                    if (showPlay && playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
+                        exoPlayer.playWhenReady = true
+                        exoPlayer.play()
+                    } else if (!showPlay) {
+                        exoPlayer.playWhenReady = false
+                        playerPool.deactivatePlayer(exoPlayer)
+                        latest.onFlushProgress()
+                    }
                 }
                 ui.fullscreenHudPulse++
             },
@@ -1120,7 +1254,10 @@ fun VerticalDramaPlayer(
                         updateScreenLocked(true)
                         ui.lockHintVisible = true
                         ui.isUserPaused = false
-                        exoPlayer.playWhenReady = true
+                        if (playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
+                            exoPlayer.playWhenReady = true
+                            exoPlayer.play()
+                        }
                     }
                 },
                 modifier = Modifier
@@ -1360,6 +1497,15 @@ private fun FullscreenGestureLayer(
     latestControlsVisible: Boolean,
     latestCurrentPosMs: Long,
     latestDurationMs: Long,
+    episodeSwipeEnabled: Boolean,
+    canSwipePrev: Boolean,
+    canSwipeNext: Boolean,
+    swipePrevLabel: String,
+    swipeNextLabel: String,
+    swipeFirstLabel: String,
+    swipeLastLabel: String,
+    onCommitSwipePrev: () -> Unit,
+    onCommitSwipeNext: () -> Unit,
     onScrubFractionChange: (Float) -> Unit,
     onHudStateChange: (GestureHudState) -> Unit,
     onCommitSeek: (Long) -> Unit,
@@ -1367,28 +1513,49 @@ private fun FullscreenGestureLayer(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val controlsState by rememberUpdatedState(latestControlsVisible)
     val curPosState by rememberUpdatedState(latestCurrentPosMs)
     val durState by rememberUpdatedState(latestDurationMs)
+    val canPrevState by rememberUpdatedState(canSwipePrev)
+    val canNextState by rememberUpdatedState(canSwipeNext)
+    val prevLabelState by rememberUpdatedState(swipePrevLabel)
+    val nextLabelState by rememberUpdatedState(swipeNextLabel)
+    val firstLabelState by rememberUpdatedState(swipeFirstLabel)
+    val lastLabelState by rememberUpdatedState(swipeLastLabel)
+    val topBarExclPx = with(density) { 64.dp.toPx() }
     val bottomSeekZonePx = with(density) { 56.dp.toPx() }
+    val minPreviewPx = with(density) { 12.dp.toPx() }
+    val swipeThresholdPx = minOf(with(density) { 48.dp.toPx() }, boxHpx * 0.16f).coerceAtLeast(minPreviewPx + 12f)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(mediaSource, boxWpx, boxHpx) {
+            .pointerInput(mediaSource, boxWpx, boxHpx, episodeSwipeEnabled) {
                 var mode = FullscreenGestureMode.NONE
+                var dragStartX = 0f
                 var totalDx = 0f
+                var totalDy = 0f
                 var seekBaseMs = 0L
                 var seekTargetMs = 0L
                 var brightnessVal = 0.5f
                 var volumeFloat = 0f
                 var maxVol = 15
                 var ignoreGesture = false
+                var episodeAction = FullscreenEpisodeSwipeAction.NONE
+                var commitHapticFired = false
 
                 detectDragGestures(
                     onDragStart = { startOffset ->
                         mode = FullscreenGestureMode.NONE
+                        dragStartX = startOffset.x
                         totalDx = 0f
-                        ignoreGesture = controlsState && startOffset.y > (boxHpx - bottomSeekZonePx)
+                        totalDy = 0f
+                        episodeAction = FullscreenEpisodeSwipeAction.NONE
+                        commitHapticFired = false
+                        ignoreGesture = controlsState && (
+                            startOffset.y > (boxHpx - bottomSeekZonePx) ||
+                                startOffset.y < topBarExclPx
+                            )
                         if (!ignoreGesture) {
                             seekBaseMs = curPosState
                             seekTargetMs = seekBaseMs
@@ -1409,17 +1576,22 @@ private fun FullscreenGestureLayer(
                     onDrag = { change, dragAmount ->
                         if (ignoreGesture) return@detectDragGestures
                         change.consume()
+                        totalDx += dragAmount.x
+                        totalDy += dragAmount.y
                         if (mode == FullscreenGestureMode.NONE) {
-                            if (abs(dragAmount.x) + abs(dragAmount.y) < 3f) return@detectDragGestures
-                            mode = when {
-                                abs(dragAmount.x) > abs(dragAmount.y) -> FullscreenGestureMode.SEEK
-                                change.position.x < boxWpx * 0.5f -> FullscreenGestureMode.BRIGHTNESS
-                                else -> FullscreenGestureMode.VOLUME
+                            if (abs(totalDx) + abs(totalDy) < 10f) return@detectDragGestures
+                            mode = if (abs(totalDx) > abs(totalDy) * 1.15f) {
+                                FullscreenGestureMode.SEEK
+                            } else {
+                                when (resolveFullscreenVerticalZone(dragStartX, boxWpx, episodeSwipeEnabled)) {
+                                    FullscreenVerticalZone.LEFT_BRIGHTNESS -> FullscreenGestureMode.BRIGHTNESS
+                                    FullscreenVerticalZone.CENTER_EPISODE -> FullscreenGestureMode.EPISODE_SWITCH
+                                    FullscreenVerticalZone.RIGHT_VOLUME -> FullscreenGestureMode.VOLUME
+                                }
                             }
                         }
                         when (mode) {
                             FullscreenGestureMode.SEEK -> {
-                                totalDx += dragAmount.x
                                 val dur = durState.coerceAtLeast(1L)
                                 val spanMs = minOf(dur.coerceAtLeast(15_000L), 90_000L)
                                 val deltaMs = ((totalDx / boxWpx) * spanMs).toLong()
@@ -1465,21 +1637,100 @@ private fun FullscreenGestureLayer(
                                     )
                                 )
                             }
+                            FullscreenGestureMode.EPISODE_SWITCH -> {
+                                val nextAction = resolveFullscreenVerticalSwipeAction(
+                                    totalDy = totalDy,
+                                    thresholdPx = swipeThresholdPx,
+                                    minPreviewPx = minPreviewPx,
+                                    canPrev = canPrevState,
+                                    canNext = canNextState
+                                )
+                                val isCommit = nextAction == FullscreenEpisodeSwipeAction.COMMIT_PREV ||
+                                    nextAction == FullscreenEpisodeSwipeAction.COMMIT_NEXT
+                                if (isCommit && !commitHapticFired) {
+                                    commitHapticFired = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                } else if (!isCommit) {
+                                    commitHapticFired = false
+                                }
+                                episodeAction = nextAction
+                                when (nextAction) {
+                                    FullscreenEpisodeSwipeAction.PREVIEW_NEXT -> onHudStateChange(
+                                        GestureHudState(
+                                            kind = GestureHudKind.EPISODE_SWITCH,
+                                            text = "继续上滑 切换$nextLabelState",
+                                            swipeDirection = 1,
+                                            swipeCommitted = false
+                                        )
+                                    )
+                                    FullscreenEpisodeSwipeAction.COMMIT_NEXT -> onHudStateChange(
+                                        GestureHudState(
+                                            kind = GestureHudKind.EPISODE_SWITCH,
+                                            text = "松开切换 $nextLabelState",
+                                            swipeDirection = 1,
+                                            swipeCommitted = true
+                                        )
+                                    )
+                                    FullscreenEpisodeSwipeAction.PREVIEW_PREV -> onHudStateChange(
+                                        GestureHudState(
+                                            kind = GestureHudKind.EPISODE_SWITCH,
+                                            text = "继续下滑 切换$prevLabelState",
+                                            swipeDirection = -1,
+                                            swipeCommitted = false
+                                        )
+                                    )
+                                    FullscreenEpisodeSwipeAction.COMMIT_PREV -> onHudStateChange(
+                                        GestureHudState(
+                                            kind = GestureHudKind.EPISODE_SWITCH,
+                                            text = "松开切换 $prevLabelState",
+                                            swipeDirection = -1,
+                                            swipeCommitted = true
+                                        )
+                                    )
+                                    FullscreenEpisodeSwipeAction.BOUNDARY_FIRST -> onHudStateChange(
+                                        GestureHudState(
+                                            kind = GestureHudKind.EPISODE_SWITCH,
+                                            text = firstLabelState,
+                                            swipeDirection = 0,
+                                            swipeCommitted = false
+                                        )
+                                    )
+                                    FullscreenEpisodeSwipeAction.BOUNDARY_LAST -> onHudStateChange(
+                                        GestureHudState(
+                                            kind = GestureHudKind.EPISODE_SWITCH,
+                                            text = lastLabelState,
+                                            swipeDirection = 0,
+                                            swipeCommitted = false
+                                        )
+                                    )
+                                    FullscreenEpisodeSwipeAction.NONE -> onHudStateChange(GestureHudState())
+                                }
+                            }
                             FullscreenGestureMode.NONE -> {}
                         }
                     },
                     onDragEnd = {
-                        if (!ignoreGesture && mode == FullscreenGestureMode.SEEK) {
-                            onCommitSeek(seekTargetMs)
+                        if (!ignoreGesture) {
+                            when (mode) {
+                                FullscreenGestureMode.SEEK -> onCommitSeek(seekTargetMs)
+                                FullscreenGestureMode.EPISODE_SWITCH -> when (episodeAction) {
+                                    FullscreenEpisodeSwipeAction.COMMIT_PREV -> onCommitSwipePrev()
+                                    FullscreenEpisodeSwipeAction.COMMIT_NEXT -> onCommitSwipeNext()
+                                    else -> Unit
+                                }
+                                else -> Unit
+                            }
                         } else if (mode == FullscreenGestureMode.SEEK) {
                             onCancelSeek()
                         }
                         mode = FullscreenGestureMode.NONE
+                        episodeAction = FullscreenEpisodeSwipeAction.NONE
                         onHudStateChange(GestureHudState())
                     },
                     onDragCancel = {
                         if (mode == FullscreenGestureMode.SEEK) onCancelSeek()
                         mode = FullscreenGestureMode.NONE
+                        episodeAction = FullscreenEpisodeSwipeAction.NONE
                         onHudStateChange(GestureHudState())
                     }
                 )
