@@ -505,6 +505,10 @@ class MediaCacheManager(
         }
     }
 
+    fun cancelBackgroundWriters(cacheKey: String) {
+        cancelActiveWritersForKey(cacheKey)
+    }
+
     private fun cancelActiveWritersForKey(cacheKey: String) {
         if (cacheKey.isBlank()) return
         activeCacheWriterCancels[cacheKey]?.let { set ->

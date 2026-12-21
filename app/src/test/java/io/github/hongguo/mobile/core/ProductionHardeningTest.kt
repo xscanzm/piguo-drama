@@ -567,8 +567,22 @@ class ProductionHardeningTest {
             poolText.contains(".setAudioAttributes(MEDIA_AUDIO_ATTRIBUTES, true)")
         )
         assertTrue(
-            "VerticalDramaPlayer must route focus through ExoPlayerPool and support 3-zone fullscreen episode swipe",
-            vdpText.contains("playerPool.activatePlayer(") && vdpText.contains("resolveFullscreenVerticalZone(")
+            "ExoPlayerPool must guard focus callbacks by generation, support delayed focus gain, and defer abandon across page switches",
+            poolText.contains("if (requestGen != currentRequestGen) return") &&
+                poolText.contains(".setAcceptsDelayedFocusGain(true)") &&
+                poolText.contains("scheduleDeferredAbandon(")
+        )
+        assertTrue(
+            "VerticalDramaPlayer must route focus through ExoPlayerPool, defer abandon on page exit, rebuild failed standby source, and support 3-zone fullscreen episode swipe",
+            vdpText.contains("playerPool.activatePlayer(") &&
+                vdpText.contains("deferAbandon = true") &&
+                vdpText.contains("samePreparedAsset") &&
+                vdpText.contains("mediaCache.cancelBackgroundWriters(") &&
+                vdpText.contains("resolveFullscreenVerticalZone(")
+        )
+        assertTrue(
+            "DramaSeriesPlayerScreen must clear bgActiveEpisodeIdx on sheet jumps",
+            seriesText.split("bgActiveEpisodeIdx = null").size >= 5
         )
         assertFalse(
             "VerticalDramaPlayer must not enable per-player AudioFocus handling",

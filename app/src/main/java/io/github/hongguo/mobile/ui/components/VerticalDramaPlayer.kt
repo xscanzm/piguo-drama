@@ -232,6 +232,7 @@ private class PlayerUiState(
     var gestureHudState by mutableStateOf(GestureHudState())
     var playerViewRef: PlayerView? = null
     var preparedSourceKey: SourcePrepKey? = null
+    var prepareRetryTick by mutableIntStateOf(0)
     var lastHandledSleepTrigger: Int = initialSleepTriggerCount
     var showEpisodeBadgePulse by mutableStateOf(false)
 }
@@ -557,7 +558,7 @@ fun VerticalDramaPlayer(
     }
 
     val shouldPrepare = role != PlayerPageRole.INACTIVE && activeSource != null
-    LaunchedEffect(shouldPrepare, activeSource, ui.fallbackIndex, initialPositionMs) {
+    LaunchedEffect(shouldPrepare, activeSource, ui.fallbackIndex, initialPositionMs, ui.prepareRetryTick) {
         val prepSource = if (shouldPrepare) activeSource else null
         if (prepSource == null) {
             ui.isLongPressing = false
@@ -571,7 +572,7 @@ fun VerticalDramaPlayer(
             ui.videoPixelRatio = 1f
             ui.playerError = null
             ui.preparedSourceKey = null
-            playerPool.deactivatePlayer(exoPlayer)
+            playerPool.deactivatePlayer(exoPlayer, deferAbandon = true)
             playerPool.setStandbyMode(exoPlayer, false)
             ui.playerViewRef?.player = null
             exoPlayer.playWhenReady = false
@@ -596,7 +597,12 @@ fun VerticalDramaPlayer(
             fallbackIndex = ui.fallbackIndex,
             targetSeekMs = targetSeekMs
         )
-        if (ui.preparedSourceKey == prepKey && exoPlayer.playbackState != Player.STATE_IDLE) {
+        val samePreparedAsset = ui.preparedSourceKey?.let {
+            it.cacheKey == prepKey.cacheKey &&
+                it.uri == prepKey.uri &&
+                it.fallbackIndex == prepKey.fallbackIndex
+        } == true
+        if (samePreparedAsset && exoPlayer.playbackState != Player.STATE_IDLE) {
             return@LaunchedEffect
         }
 
@@ -661,11 +667,18 @@ fun VerticalDramaPlayer(
 
         if (role == PlayerPageRole.ACTIVE) {
             playerPool.setStandbyMode(exoPlayer, false)
+            if (activeSource.cacheKey.isNotBlank()) {
+                mediaCache.cancelBackgroundWriters(activeSource.cacheKey)
+            }
             ui.playerViewRef?.let { pv ->
                 if (pv.player !== exoPlayer) pv.player = exoPlayer
             }
             if (!ui.isUserPaused && ui.playerError == null) {
                 if (exoPlayer.playbackState == Player.STATE_IDLE) {
+                    if (ui.preparedSourceKey == null) {
+                        ui.prepareRetryTick++
+                        return@LaunchedEffect
+                    }
                     exoPlayer.prepare()
                 }
                 if (exoPlayer.playbackState == Player.STATE_ENDED) {
@@ -685,12 +698,14 @@ fun VerticalDramaPlayer(
         } else {
             ui.isLongPressing = false
             onLongPressSpeedChange(false)
+            ui.isUserPaused = false
             playerPool.setStandbyMode(exoPlayer, isStandby)
             exoPlayer.volume = 0f
             exoPlayer.playWhenReady = false
             exoPlayer.pause()
-            playerPool.deactivatePlayer(exoPlayer)
+            playerPool.deactivatePlayer(exoPlayer, deferAbandon = true)
             latest.onPlaybackPlayingChange(false)
+            latest.onUserPausedChange(false)
             latest.onFlushProgress()
         }
     }
@@ -1137,16 +1152,19 @@ fun VerticalDramaPlayer(
         }
 
         val showCenterOverlay = if (isFullscreen) {
-            !isInPipMode && !isScreenLocked && controlsVisibleInFullscreen && !isLoading && ui.playerError == null && mediaSource != null
+            !isInPipMode && !isScreenLocked && controlsVisibleInFullscreen && !isLoading &&
+                !(ui.isBuffering && !ui.isUserPaused && !ui.firstFrameRendered) &&
+                ui.playerError == null && mediaSource != null
         } else {
             !isInPipMode && ui.isUserPaused && !isLoading && ui.playerError == null && mediaSource != null
         }
-        val showPlay = ui.isUserPaused || !ui.isPlaying
+        val showPlay = ui.isUserPaused || (!ui.isPlaying && !ui.isBuffering)
         PlayerCenterPlayPauseOverlay(
             isFullscreen = isFullscreen,
             visible = showCenterOverlay,
             showPlayIcon = showPlay,
             onToggleFullscreenPlay = {
+                if (!latest.isActive) return@PlayerCenterPlayPauseOverlay
                 if (exoPlayer.playbackState == Player.STATE_ENDED) {
                     exoPlayer.seekTo(0L)
                     ui.currentPosMs = 0L

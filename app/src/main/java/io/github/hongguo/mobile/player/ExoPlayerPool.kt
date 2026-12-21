@@ -104,9 +104,17 @@ internal const val AUDIO_FOCUS_LOSS_TRANSIENT = -2
 internal const val AUDIO_FOCUS_LOSS_TRANSIENT_CAN_DUCK = -3
 internal const val AUDIO_DUCK_MULTIPLIER = 0.2f
 
+internal enum class AudioFocusRequestResult {
+    GRANTED,
+    DELAYED,
+    FAILED
+}
+
 internal interface AudioFocusPlatformBridge {
-    fun requestGain(listener: (Int) -> Unit): Boolean
+    fun requestGain(requestGen: Long, listener: (requestGen: Long, focusChange: Int) -> Unit): AudioFocusRequestResult
     fun abandon()
+    fun scheduleDeferredAbandon(delayMs: Long, action: () -> Unit)
+    fun cancelDeferredAbandon()
 }
 
 internal class PlaybackAudioFocusController<T : Any>(
@@ -115,61 +123,108 @@ internal class PlaybackAudioFocusController<T : Any>(
     private val onPausePlayer: (player: T) -> Unit,
     private val onResumePlayer: (player: T) -> Unit,
     private val onVolumeMultiplier: (player: T, multiplier: Float) -> Unit,
-    private val isPlayerPlayWhenReady: (player: T) -> Boolean
+    private val isPlayerPlayWhenReady: (player: T) -> Boolean,
+    private val deferredAbandonDelayMs: Long = DEFERRED_ABANDON_DELAY_MS
 ) {
+    companion object {
+        internal const val DEFERRED_ABANDON_DELAY_MS = 350L
+    }
+
     private var activeOwner: T? = null
     private var hasSystemFocus: Boolean = false
     private var resumeOnTransientGain: Boolean = false
     private var ducked: Boolean = false
+    private var currentRequestGen: Long = 0L
 
     fun activate(player: T): Boolean {
+        bridge.cancelDeferredAbandon()
         val prevToYield: T?
         val needRequest: Boolean
+        val myGen: Long
         synchronized(this) {
             val prev = activeOwner
             prevToYield = if (prev != null && prev !== player) prev else null
             activeOwner = player
-            resumeOnTransientGain = false
             ducked = false
             needRequest = !hasSystemFocus
+            myGen = if (needRequest) ++currentRequestGen else currentRequestGen
+            if (!needRequest) {
+                resumeOnTransientGain = false
+            }
         }
         prevToYield?.let(onYieldPreviousPlayer)
         if (needRequest) {
-            val granted = bridge.requestGain { change -> handleFocusChange(change) }
+            val result = bridge.requestGain(myGen) { gen, change -> handleFocusChange(gen, change) }
+            var shouldAbandonOrphan = false
+            var granted = false
             synchronized(this) {
-                if (activeOwner !== player) {
-                    // Ownership already changed while requesting focus.
-                    if (granted && activeOwner == null) {
+                if (myGen != currentRequestGen || activeOwner !== player) {
+                    if (result != AudioFocusRequestResult.FAILED && activeOwner == null && myGen == currentRequestGen) {
                         hasSystemFocus = false
-                        bridge.abandon()
+                        currentRequestGen++
+                        shouldAbandonOrphan = true
                     }
-                    return false
+                } else {
+                    when (result) {
+                        AudioFocusRequestResult.GRANTED -> {
+                            hasSystemFocus = true
+                            resumeOnTransientGain = false
+                            granted = true
+                        }
+                        AudioFocusRequestResult.DELAYED -> {
+                            hasSystemFocus = false
+                            resumeOnTransientGain = true
+                        }
+                        AudioFocusRequestResult.FAILED -> {
+                            hasSystemFocus = false
+                            resumeOnTransientGain = false
+                        }
+                    }
                 }
-                if (!granted) {
-                    hasSystemFocus = false
-                    return false
-                }
-                hasSystemFocus = true
             }
+            if (shouldAbandonOrphan) {
+                bridge.abandon()
+            }
+            if (!granted) return false
         }
         onVolumeMultiplier(player, 1f)
         return true
     }
 
-    fun deactivate(player: T) {
-        var shouldAbandon = false
+    fun deactivate(player: T, deferAbandon: Boolean = false) {
+        var abandonImmediately = false
+        var deferredGen: Long? = null
         synchronized(this) {
             if (activeOwner !== player) return
             activeOwner = null
             resumeOnTransientGain = false
             ducked = false
-            if (hasSystemFocus) {
+            if (deferAbandon && hasSystemFocus) {
+                deferredGen = currentRequestGen
+            } else {
                 hasSystemFocus = false
-                shouldAbandon = true
+                currentRequestGen++
+                abandonImmediately = true
             }
         }
-        if (shouldAbandon) {
+        if (abandonImmediately) {
+            bridge.cancelDeferredAbandon()
             bridge.abandon()
+        } else if (deferredGen != null) {
+            val expectedGen = deferredGen!!
+            bridge.scheduleDeferredAbandon(deferredAbandonDelayMs) {
+                var shouldAbandon = false
+                synchronized(this) {
+                    if (activeOwner == null && hasSystemFocus && currentRequestGen == expectedGen) {
+                        hasSystemFocus = false
+                        currentRequestGen++
+                        shouldAbandon = true
+                    }
+                }
+                if (shouldAbandon) {
+                    bridge.abandon()
+                }
+            }
         }
     }
 
@@ -181,27 +236,25 @@ internal class PlaybackAudioFocusController<T : Any>(
         if (activeOwner === player && ducked) AUDIO_DUCK_MULTIPLIER else 1f
 
     fun clear() {
-        var shouldAbandon = false
         synchronized(this) {
             activeOwner = null
             resumeOnTransientGain = false
             ducked = false
-            if (hasSystemFocus) {
-                hasSystemFocus = false
-                shouldAbandon = true
-            }
+            hasSystemFocus = false
+            currentRequestGen++
         }
-        if (shouldAbandon) {
-            bridge.abandon()
-        }
+        bridge.cancelDeferredAbandon()
+        bridge.abandon()
     }
 
-    fun handleFocusChange(focusChange: Int) {
+    fun handleFocusChange(requestGen: Long, focusChange: Int) {
         val owner: T?
         var shouldPause = false
         var shouldResume = false
         var volumeMult: Float? = null
+        var cancelDeferred = false
         synchronized(this) {
+            if (requestGen != currentRequestGen) return
             owner = activeOwner
             when (focusChange) {
                 AUDIO_FOCUS_GAIN -> {
@@ -218,10 +271,11 @@ internal class PlaybackAudioFocusController<T : Any>(
                     resumeOnTransientGain = false
                     ducked = false
                     shouldPause = true
+                    cancelDeferred = owner == null
                 }
                 AUDIO_FOCUS_LOSS_TRANSIENT -> {
                     hasSystemFocus = false
-                    resumeOnTransientGain = owner != null && isPlayerPlayWhenReady(owner)
+                    resumeOnTransientGain = owner != null && (isPlayerPlayWhenReady(owner) || resumeOnTransientGain)
                     ducked = false
                     shouldPause = true
                 }
@@ -232,6 +286,9 @@ internal class PlaybackAudioFocusController<T : Any>(
                     }
                 }
             }
+        }
+        if (cancelDeferred) {
+            bridge.cancelDeferredAbandon()
         }
         if (owner == null) return
         volumeMult?.let { onVolumeMultiplier(owner, it) }
@@ -246,6 +303,7 @@ private class AndroidAudioFocusPlatformBridge(
 ) : AudioFocusPlatformBridge {
     private var audioManager: AudioManager? = null
     private var activeRequest: AudioFocusRequest? = null
+    private var pendingAbandonRunnable: Runnable? = null
 
     private fun manager(): AudioManager? {
         if (audioManager == null) {
@@ -254,8 +312,9 @@ private class AndroidAudioFocusPlatformBridge(
         return audioManager
     }
 
-    override fun requestGain(listener: (Int) -> Unit): Boolean {
-        val am = manager() ?: return true
+    override fun requestGain(requestGen: Long, listener: (Long, Int) -> Unit): AudioFocusRequestResult {
+        val am = manager() ?: return AudioFocusRequestResult.GRANTED
+        abandon()
         val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(
                 PlatformAudioAttributes.Builder()
@@ -263,11 +322,24 @@ private class AndroidAudioFocusPlatformBridge(
                     .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MOVIE)
                     .build()
             )
+            .setAcceptsDelayedFocusGain(true)
             .setWillPauseWhenDucked(false)
-            .setOnAudioFocusChangeListener({ change -> listener(change) }, mainHandler)
+            .setOnAudioFocusChangeListener({ change -> listener(requestGen, change) }, mainHandler)
             .build()
-        activeRequest = req
-        return am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        return when (am.requestAudioFocus(req)) {
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                activeRequest = req
+                AudioFocusRequestResult.GRANTED
+            }
+            AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                activeRequest = req
+                AudioFocusRequestResult.DELAYED
+            }
+            else -> {
+                activeRequest = null
+                AudioFocusRequestResult.FAILED
+            }
+        }
     }
 
     override fun abandon() {
@@ -275,6 +347,22 @@ private class AndroidAudioFocusPlatformBridge(
         val req = activeRequest ?: return
         activeRequest = null
         runCatching { am.abandonAudioFocusRequest(req) }
+    }
+
+    override fun scheduleDeferredAbandon(delayMs: Long, action: () -> Unit) {
+        cancelDeferredAbandon()
+        val r = Runnable {
+            pendingAbandonRunnable = null
+            action()
+        }
+        pendingAbandonRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    override fun cancelDeferredAbandon() {
+        val r = pendingAbandonRunnable ?: return
+        pendingAbandonRunnable = null
+        mainHandler.removeCallbacks(r)
     }
 }
 
@@ -368,9 +456,9 @@ class ExoPlayerPool(private val maxPoolSize: Int = 3) {
         }
     }
 
-    fun deactivatePlayer(player: ExoPlayer) {
+    fun deactivatePlayer(player: ExoPlayer, deferAbandon: Boolean = false) {
         if (appContextRef != null) {
-            focusController.deactivate(player)
+            focusController.deactivate(player, deferAbandon = deferAbandon)
         }
     }
 
@@ -428,7 +516,7 @@ class ExoPlayerPool(private val maxPoolSize: Int = 3) {
     }
 
     private fun releaseOnMain(player: ExoPlayer) {
-        deactivatePlayer(player)
+        deactivatePlayer(player, deferAbandon = true)
         setStandbyMode(player, false)
         synchronized(available) { baseVolumes.remove(player) }
         val resetOk = runCatching {

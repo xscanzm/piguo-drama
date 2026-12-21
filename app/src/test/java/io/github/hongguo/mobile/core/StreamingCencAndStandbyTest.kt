@@ -7,6 +7,7 @@ import io.github.hongguo.mobile.player.AUDIO_FOCUS_LOSS
 import io.github.hongguo.mobile.player.AUDIO_FOCUS_LOSS_TRANSIENT
 import io.github.hongguo.mobile.player.AUDIO_FOCUS_LOSS_TRANSIENT_CAN_DUCK
 import io.github.hongguo.mobile.player.AudioFocusPlatformBridge
+import io.github.hongguo.mobile.player.AudioFocusRequestResult
 import io.github.hongguo.mobile.player.PlaybackAudioFocusController
 import io.github.hongguo.mobile.player.PlayerPageRole
 import io.github.hongguo.mobile.player.attachPlaybackRefererRetry
@@ -707,18 +708,35 @@ class StreamingCencAndStandbyTest {
 
     @Test
     fun playbackAudioFocusController_transfersBetweenAdjacentPlayersWithoutSelfLoss() {
-        var nextGrant = true
+        var nextResult = AudioFocusRequestResult.GRANTED
         var reqCount = 0
         var abandonCount = 0
-        var sysListener: ((Int) -> Unit)? = null
+        var lastGen = 0L
+        var lastListener: ((Long, Int) -> Unit)? = null
+        var staleGen = 0L
+        var staleListener: ((Long, Int) -> Unit)? = null
+        var pendingDeferred: (() -> Unit)? = null
+        var cancelledDeferred = 0
         val bridge = object : AudioFocusPlatformBridge {
-            override fun requestGain(listener: (Int) -> Unit): Boolean {
+            override fun requestGain(requestGen: Long, listener: (Long, Int) -> Unit): AudioFocusRequestResult {
                 reqCount++
-                sysListener = listener
-                return nextGrant
+                staleGen = lastGen
+                staleListener = lastListener
+                lastGen = requestGen
+                lastListener = listener
+                return nextResult
             }
             override fun abandon() {
                 abandonCount++
+            }
+            override fun scheduleDeferredAbandon(delayMs: Long, action: () -> Unit) {
+                pendingDeferred = action
+            }
+            override fun cancelDeferredAbandon() {
+                if (pendingDeferred != null) {
+                    cancelledDeferred++
+                    pendingDeferred = null
+                }
             }
         }
         val playWhenReady = mutableMapOf("p1" to false, "p2" to false)
@@ -752,7 +770,7 @@ class StreamingCencAndStandbyTest {
         assertEquals(0, abandonCount)
         assertTrue(controller.isOwner("p1"))
 
-        // 2. Promote Ep 2 -> yields Ep 1 synchronously, reuses system focus (zero extra IPC or self-loss)
+        // 2. Promote Ep 2 BEFORE Ep 1 deactivates -> yields Ep 1 synchronously, reuses system focus
         assertTrue(controller.activate("p2"))
         playWhenReady["p2"] = true
         assertEquals(listOf("p1"), yielded)
@@ -763,41 +781,89 @@ class StreamingCencAndStandbyTest {
         assertEquals(1f, volumes["p2"]!!, 0.001f)
 
         // 3. Stale Ep 1 deactivation arriving AFTER Ep 2 activation must be a safe no-op
-        controller.deactivate("p1")
+        controller.deactivate("p1", deferAbandon = true)
         assertEquals(0, abandonCount)
         assertTrue(controller.isOwner("p2"))
 
-        // 4. External duck -> lowers Ep 2 volume multiplier; GAIN restores it without extra resume
-        sysListener?.invoke(AUDIO_FOCUS_LOSS_TRANSIENT_CAN_DUCK)
+        // 4. Reverse Compose order: Ep 2 deactivates (deferred) BEFORE Ep 1 activates -> ZERO abandon, ZERO re-request!
+        controller.deactivate("p2", deferAbandon = true)
+        assertEquals(0, abandonCount)
+        assertTrue(controller.activate("p1"))
+        playWhenReady["p1"] = true
+        assertEquals(1, cancelledDeferred)
+        assertEquals(1, reqCount)
+        assertEquals(0, abandonCount)
+        assertTrue(controller.isOwner("p1"))
+
+        // 5. Deferred abandon DOES fire when no new player arrives within the window
+        controller.deactivate("p1", deferAbandon = true)
+        assertEquals(0, abandonCount)
+        val fired = pendingDeferred
+        assertNotNull(fired)
+        pendingDeferred = null
+        fired!!.invoke()
+        assertEquals(1, abandonCount)
+
+        // 6. Immediate deactivate (explicit user pause / ON_STOP) abandons right away
+        assertTrue(controller.activate("p2"))
+        playWhenReady["p2"] = true
+        assertEquals(2, reqCount)
+        controller.deactivate("p2", deferAbandon = false)
+        assertEquals(2, abandonCount)
+
+        // 7. Re-activate -> stale AUDIO_FOCUS_LOSS from old requestGen MUST be ignored!
+        assertTrue(controller.activate("p2"))
+        playWhenReady["p2"] = true
+        assertEquals(3, reqCount)
+        assertNotNull(staleListener)
+        staleListener!!.invoke(staleGen, AUDIO_FOCUS_LOSS)
+        assertTrue("Stale focus loss must NOT pause new active owner", paused.isEmpty())
+        assertTrue(controller.isOwner("p2"))
+
+        // 8. External duck -> lowers Ep 2 volume multiplier; GAIN restores it without extra resume
+        lastListener?.invoke(lastGen, AUDIO_FOCUS_LOSS_TRANSIENT_CAN_DUCK)
         assertEquals(AUDIO_DUCK_MULTIPLIER, controller.duckMultiplierFor("p2"), 0.001f)
         assertEquals(AUDIO_DUCK_MULTIPLIER, volumes["p2"]!!, 0.001f)
-        sysListener?.invoke(AUDIO_FOCUS_GAIN)
+        lastListener?.invoke(lastGen, AUDIO_FOCUS_GAIN)
         assertEquals(1f, controller.duckMultiplierFor("p2"), 0.001f)
         assertEquals(1f, volumes["p2"]!!, 0.001f)
         assertTrue(resumed.isEmpty())
 
-        // 5. External transient loss pauses Ep 2 and resumes automatically on GAIN
-        sysListener?.invoke(AUDIO_FOCUS_LOSS_TRANSIENT)
+        // 9. External transient loss pauses Ep 2 and resumes automatically on GAIN
+        lastListener?.invoke(lastGen, AUDIO_FOCUS_LOSS_TRANSIENT)
         assertEquals(listOf("p2"), paused)
         assertFalse(controller.isOwner("p2"))
-        sysListener?.invoke(AUDIO_FOCUS_GAIN)
+        lastListener?.invoke(lastGen, AUDIO_FOCUS_GAIN)
         assertEquals(listOf("p2"), resumed)
         assertTrue(controller.isOwner("p2"))
 
-        // 6. Permanent external loss pauses Ep 2 and does NOT auto-resume on later GAIN
+        // 10. Permanent external loss pauses Ep 2 and does NOT auto-resume on later GAIN
         paused.clear()
         resumed.clear()
-        sysListener?.invoke(AUDIO_FOCUS_LOSS)
+        lastListener?.invoke(lastGen, AUDIO_FOCUS_LOSS)
         assertEquals(listOf("p2"), paused)
-        sysListener?.invoke(AUDIO_FOCUS_GAIN)
+        lastListener?.invoke(lastGen, AUDIO_FOCUS_GAIN)
         assertTrue(resumed.isEmpty())
 
-        // 7. Denied focus request returns false cleanly
+        // 11. DELAYED focus request returns false initially, then auto-resumes on subsequent GAIN
         controller.clear()
-        assertEquals(1, abandonCount)
-        nextGrant = false
+        paused.clear()
+        resumed.clear()
+        nextResult = AudioFocusRequestResult.DELAYED
         assertFalse(controller.activate("p1"))
         assertFalse(controller.isOwner("p1"))
+        lastListener?.invoke(lastGen, AUDIO_FOCUS_GAIN)
+        assertEquals(listOf("p1"), resumed)
+        assertTrue(controller.isOwner("p1"))
+
+        // 12. FAILED focus request returns false cleanly and does NOT auto-resume on GAIN
+        controller.clear()
+        resumed.clear()
+        nextResult = AudioFocusRequestResult.FAILED
+        assertFalse(controller.activate("p1"))
+        assertFalse(controller.isOwner("p1"))
+        lastListener?.invoke(lastGen, AUDIO_FOCUS_GAIN)
+        assertTrue(resumed.isEmpty())
     }
 
     @Test

@@ -411,7 +411,8 @@ fun DramaSeriesPlayerScreen(
     }
 
     LaunchedEffect(pagerState.currentPage) {
-        if (bgActiveEpisodeIdx != null && bgActiveEpisodeIdx == pagerState.currentPage + 1) {
+        val fgNow = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        if (bgActiveEpisodeIdx != null && (fgNow || bgActiveEpisodeIdx == pagerState.currentPage + 1)) {
             bgActiveEpisodeIdx = null
         }
         curPositionMs = livePositions[pagerState.currentPage + 1] ?: 0L
@@ -468,6 +469,12 @@ fun DramaSeriesPlayerScreen(
                             seriesId = loadedDetail.seriesId
                         )
                         episodeStates[targetEp.vid] = EpisodeLoadState(media = resolved, loading = false)
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        episodeStates[targetEp.vid] = EpisodeLoadState(
+                            loading = false,
+                            error = friendlyErrorMessage(err, "片源加载失败，请点击重试")
+                        )
                     }
                 }
                 pagerState.scrollToPage(safeTarget)
@@ -1177,6 +1184,7 @@ fun DramaSeriesPlayerScreen(
             },
             onSelectEpisode = { chosen ->
                 val target = (chosen - 1).coerceIn(0, (loadedDetail.episodes.size - 1).coerceAtLeast(0))
+                bgActiveEpisodeIdx = null
                 scope.launch { pagerState.scrollToPage(target) }
             },
             onDismiss = { showEpisodeSheet = false }
@@ -1195,6 +1203,7 @@ fun DramaSeriesPlayerScreen(
             episodeComments = loadedDetail.episodes.map { it.commentCount },
             onJumpToEpisode = { chosen ->
                 val target = (chosen - 1).coerceIn(0, (loadedDetail.episodes.size - 1).coerceAtLeast(0))
+                bgActiveEpisodeIdx = null
                 scope.launch { pagerState.scrollToPage(target) }
             },
             onDismiss = { showQualitySheet = false }
