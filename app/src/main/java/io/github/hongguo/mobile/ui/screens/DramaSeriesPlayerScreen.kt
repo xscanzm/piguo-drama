@@ -49,7 +49,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -95,7 +94,6 @@ import io.github.hongguo.mobile.player.SleepTimerManager
 import io.github.hongguo.mobile.player.SleepTimerMode
 import io.github.hongguo.mobile.player.SleepTimerState
 import io.github.hongguo.mobile.player.isForegroundSafeToPreload
-import io.github.hongguo.mobile.player.resolveStandbyTargetPage
 import io.github.hongguo.mobile.ui.components.DramaDetailSheet
 import io.github.hongguo.mobile.ui.components.DramaQualitySheet
 import io.github.hongguo.mobile.ui.components.EpisodePickerSheet
@@ -235,8 +233,6 @@ fun DramaSeriesPlayerScreen(
     var curDurationMs by remember(loadedDetail.seriesId) { mutableLongStateOf(0L) }
     var curEpBufferedAheadMs by remember(loadedDetail.seriesId) { mutableLongStateOf(0L) }
     var bgActiveEpisodeIdx by remember(loadedDetail.seriesId) { mutableStateOf<Int?>(null) }
-    val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsState()
-    val hotStandbySupported by container.playerPool.hotStandbySupported.collectAsState()
     var autoCleanHidden by remember(loadedDetail.seriesId) { mutableStateOf(false) }
     var isInitialAutoCleanPending by remember(loadedDetail.seriesId) { mutableStateOf(true) }
     var remoteCmdSeq by remember(loadedDetail.seriesId) { mutableIntStateOf(0) }
@@ -641,17 +637,6 @@ fun DramaSeriesPlayerScreen(
 
     val isFav = favorites.any { it.seriesId == loadedDetail.seriesId }
     val topBarVisible = !effectiveCleanMode && !longPressActive && !inPip && (!isFullscreen || fullscreenControlsVisible)
-    val allowStandbyHere = hotStandbySupported && lifecycleState.isAtLeast(Lifecycle.State.STARTED) && !inPip
-    val standbyPage by remember(pagerState, loadedDetail.episodes.size, allowStandbyHere) {
-        derivedStateOf {
-            resolveStandbyTargetPage(
-                currentPage = pagerState.currentPage,
-                pageCount = loadedDetail.episodes.size,
-                currentPageOffsetFraction = pagerState.currentPageOffsetFraction,
-                allowStandby = allowStandbyHere
-            )
-        }
-    }
 
     Box(
         modifier = Modifier
@@ -668,7 +653,6 @@ fun DramaSeriesPlayerScreen(
             val ep = loadedDetail.episodes[page]
             val st = episodeStates[ep.vid] ?: EpisodeLoadState()
             val isActive = page == activeMetaPage
-            val isWarmStandby = allowStandbyHere && page == standbyPage && page != activeMetaPage
             val qResume = qualityResumePos
             val startPos = when {
                 qResume != null && qResume.first == page -> qResume.second
@@ -692,7 +676,6 @@ fun DramaSeriesPlayerScreen(
                     errorMessage = st.error,
                     coverUrl = loadedDetail.cover,
                     isActive = isActive,
-                    isWarmStandby = isWarmStandby,
                     onBufferedAheadUpdate = { ahead ->
                         if (isActive) curEpBufferedAheadMs = ahead
                     },

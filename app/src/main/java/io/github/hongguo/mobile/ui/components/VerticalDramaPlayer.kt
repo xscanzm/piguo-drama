@@ -89,7 +89,6 @@ import io.github.hongguo.mobile.core.friendlyPlaybackError
 import io.github.hongguo.mobile.player.ExoPlayerPool
 import io.github.hongguo.mobile.player.MediaCacheManager
 import io.github.hongguo.mobile.player.PlaybackRemoteCommand
-import io.github.hongguo.mobile.player.PlayerPageRole
 import io.github.hongguo.mobile.player.ResolvedMediaSource
 import io.github.hongguo.mobile.player.ScreenWakeController
 import io.github.hongguo.mobile.ui.theme.CoralRed
@@ -242,7 +241,6 @@ private class PlayerLatestProps {
     var mediaSource: ResolvedMediaSource? = null
     var activeSource: ResolvedMediaSource? = null
     var isActive: Boolean = false
-    var role: PlayerPageRole = PlayerPageRole.INACTIVE
     var isScreenLocked: Boolean = false
     var fullscreenHudVisible: Boolean = true
     var onFullscreenHudVisibleChange: ((Boolean) -> Unit)? = null
@@ -317,7 +315,6 @@ fun VerticalDramaPlayer(
     showAutoCleanProgressLine: Boolean = true,
     screenWakeController: ScreenWakeController? = null,
     onRevealHudTransient: () -> Unit = {},
-    isWarmStandby: Boolean = false,
     onBufferedAheadUpdate: ((Long) -> Unit)? = null,
     enableFullscreenEpisodeSwipe: Boolean = false,
     onSwipePrevEpisode: (() -> Unit)? = null,
@@ -366,15 +363,9 @@ fun VerticalDramaPlayer(
         isScrubbing = ui.isScrubbing,
         hasError = ui.playerError != null || errorMessage != null
     )
-    val role = when {
-        isActive -> PlayerPageRole.ACTIVE
-        isWarmStandby -> PlayerPageRole.HOT_STANDBY
-        else -> PlayerPageRole.INACTIVE
-    }
     latest.mediaSource = mediaSource
     latest.activeSource = activeSource
     latest.isActive = isActive
-    latest.role = role
     latest.isScreenLocked = isScreenLocked
     latest.fullscreenHudVisible = effectiveFullscreenHudVisible
     latest.onFullscreenHudVisibleChange = onFullscreenHudVisibleChange
@@ -481,12 +472,8 @@ fun VerticalDramaPlayer(
             exoPlayer.seekTo(0L)
             ui.currentPosMs = 0L
             ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
-            if (isActive && playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
-                exoPlayer.playWhenReady = true
-                exoPlayer.play()
-            } else {
-                exoPlayer.playWhenReady = false
-            }
+            exoPlayer.playWhenReady = isActive
+            if (isActive) exoPlayer.play()
         }
     }
 
@@ -500,15 +487,12 @@ fun VerticalDramaPlayer(
                     ui.currentPosMs = 0L
                 }
                 ui.isUserPaused = false
-                if (playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
-                    exoPlayer.playWhenReady = true
-                    exoPlayer.play()
-                }
+                exoPlayer.playWhenReady = true
+                exoPlayer.play()
             }
             PlaybackRemoteCommand.PAUSE, PlaybackRemoteCommand.STOP -> {
                 ui.isUserPaused = true
                 exoPlayer.playWhenReady = false
-                playerPool.deactivatePlayer(exoPlayer)
                 latest.onFlushProgress()
             }
             PlaybackRemoteCommand.TOGGLE_PLAY_PAUSE -> {
@@ -516,21 +500,13 @@ fun VerticalDramaPlayer(
                     exoPlayer.seekTo(0L)
                     ui.currentPosMs = 0L
                     ui.isUserPaused = false
-                    if (playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
-                        exoPlayer.playWhenReady = true
-                        exoPlayer.play()
-                    }
+                    exoPlayer.playWhenReady = true
+                    exoPlayer.play()
                 } else {
                     val shouldPlay = ui.isUserPaused || !exoPlayer.playWhenReady
                     ui.isUserPaused = !shouldPlay
-                    if (shouldPlay && playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
-                        exoPlayer.playWhenReady = true
-                        exoPlayer.play()
-                    } else if (!shouldPlay) {
-                        exoPlayer.playWhenReady = false
-                        playerPool.deactivatePlayer(exoPlayer)
-                        latest.onFlushProgress()
-                    }
+                    exoPlayer.playWhenReady = shouldPlay
+                    if (shouldPlay) exoPlayer.play() else latest.onFlushProgress()
                 }
             }
             is PlaybackRemoteCommand.SeekTo -> {
@@ -551,13 +527,12 @@ fun VerticalDramaPlayer(
             if (isActive && mediaSource != null) {
                 ui.isUserPaused = true
                 exoPlayer.playWhenReady = false
-                playerPool.deactivatePlayer(exoPlayer)
                 latest.onFlushProgress()
             }
         }
     }
 
-    val shouldPrepare = role != PlayerPageRole.INACTIVE && activeSource != null
+    val shouldPrepare = isActive && activeSource != null
     LaunchedEffect(shouldPrepare, activeSource, ui.fallbackIndex, initialPositionMs, ui.prepareRetryTick) {
         val prepSource = if (shouldPrepare) activeSource else null
         if (prepSource == null) {
@@ -572,8 +547,6 @@ fun VerticalDramaPlayer(
             ui.videoPixelRatio = 1f
             ui.playerError = null
             ui.preparedSourceKey = null
-            playerPool.deactivatePlayer(exoPlayer, deferAbandon = true)
-            playerPool.setStandbyMode(exoPlayer, false)
             ui.playerViewRef?.player = null
             exoPlayer.playWhenReady = false
             exoPlayer.stop()
@@ -606,7 +579,6 @@ fun VerticalDramaPlayer(
             return@LaunchedEffect
         }
 
-        val isForegroundNow = latest.role == PlayerPageRole.ACTIVE
         ui.preparedSourceKey = prepKey
         ui.playerError = null
         if (ui.fallbackIndex == 0) {
@@ -621,15 +593,15 @@ fun VerticalDramaPlayer(
         ui.isUserPaused = false
         ui.bufferedPosMs = 0L
 
-        playerPool.setStandbyMode(exoPlayer, !isForegroundNow)
-        exoPlayer.setAudioAttributes(ExoPlayerPool.MEDIA_AUDIO_ATTRIBUTES, false)
-        if (!isForegroundNow) {
-            exoPlayer.volume = 0f
+        if (prepSource.cacheKey.isNotBlank()) {
+            mediaCache.cancelBackgroundWriters(prepSource.cacheKey)
         }
+        exoPlayer.setAudioAttributes(ExoPlayerPool.MEDIA_AUDIO_ATTRIBUTES, true)
+        exoPlayer.volume = latest.sleepVolumeMultiplier.coerceIn(0f, 1f)
 
         val dataSourceFactory = mediaCache.createPlaybackDataSourceFactory(
             source = prepSource,
-            isForeground = isForegroundNow
+            isForeground = true
         )
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
         val item = MediaItem.Builder()
@@ -651,70 +623,38 @@ fun VerticalDramaPlayer(
         ui.playerViewRef?.let { pv ->
             if (pv.player !== exoPlayer) pv.player = exoPlayer
         }
-        val shouldPlayNow = isForegroundNow && !ui.isUserPaused &&
-            playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)
-        exoPlayer.playWhenReady = shouldPlayNow
         exoPlayer.prepare()
-        if (shouldPlayNow) {
-            exoPlayer.play()
-        }
+        exoPlayer.playWhenReady = true
+        exoPlayer.play()
     }
 
-    LaunchedEffect(role, ui.isUserPaused, activeSource) {
-        if (role == PlayerPageRole.INACTIVE || activeSource == null) return@LaunchedEffect
-        val isStandby = role == PlayerPageRole.HOT_STANDBY
-        exoPlayer.setAudioAttributes(ExoPlayerPool.MEDIA_AUDIO_ATTRIBUTES, false)
-
-        if (role == PlayerPageRole.ACTIVE) {
-            playerPool.setStandbyMode(exoPlayer, false)
-            if (activeSource.cacheKey.isNotBlank()) {
-                mediaCache.cancelBackgroundWriters(activeSource.cacheKey)
-            }
-            ui.playerViewRef?.let { pv ->
-                if (pv.player !== exoPlayer) pv.player = exoPlayer
-            }
-            if (!ui.isUserPaused && ui.playerError == null) {
-                if (exoPlayer.playbackState == Player.STATE_IDLE) {
-                    if (ui.preparedSourceKey == null) {
-                        ui.prepareRetryTick++
-                        return@LaunchedEffect
-                    }
-                    exoPlayer.prepare()
+    LaunchedEffect(isActive, ui.isUserPaused, activeSource) {
+        if (!isActive || activeSource == null) return@LaunchedEffect
+        if (!ui.isUserPaused && ui.playerError == null) {
+            if (exoPlayer.playbackState == Player.STATE_IDLE) {
+                if (ui.preparedSourceKey == null) {
+                    ui.prepareRetryTick++
+                    return@LaunchedEffect
                 }
-                if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                    exoPlayer.seekTo(0L)
-                    ui.currentPosMs = 0L
-                }
-                val focusOk = playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)
-                exoPlayer.playWhenReady = focusOk
-                if (focusOk && exoPlayer.playbackState == Player.STATE_READY && !exoPlayer.isPlaying) {
-                    exoPlayer.play()
-                }
-            } else {
-                exoPlayer.playWhenReady = false
-                playerPool.deactivatePlayer(exoPlayer)
+                exoPlayer.prepare()
             }
-            latest.onPlaybackPlayingChange(exoPlayer.isPlaying)
+            if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                exoPlayer.seekTo(0L)
+                ui.currentPosMs = 0L
+            }
+            exoPlayer.playWhenReady = true
+            if (exoPlayer.playbackState == Player.STATE_READY && !exoPlayer.isPlaying) {
+                exoPlayer.play()
+            }
         } else {
-            ui.isLongPressing = false
-            onLongPressSpeedChange(false)
-            ui.isUserPaused = false
-            playerPool.setStandbyMode(exoPlayer, isStandby)
-            exoPlayer.volume = 0f
             exoPlayer.playWhenReady = false
-            exoPlayer.pause()
-            playerPool.deactivatePlayer(exoPlayer, deferAbandon = true)
-            latest.onPlaybackPlayingChange(false)
-            latest.onUserPausedChange(false)
-            latest.onFlushProgress()
         }
+        latest.onPlaybackPlayingChange(exoPlayer.isPlaying)
     }
 
-    LaunchedEffect(sleepVolumeMultiplier, role) {
-        if (role == PlayerPageRole.ACTIVE) {
-            playerPool.updateActiveVolume(exoPlayer, sleepVolumeMultiplier)
-        } else {
-            exoPlayer.volume = 0f
+    LaunchedEffect(sleepVolumeMultiplier, isActive) {
+        if (isActive) {
+            exoPlayer.volume = sleepVolumeMultiplier.coerceIn(0f, 1f)
         }
     }
 
@@ -755,15 +695,6 @@ fun VerticalDramaPlayer(
                 ui.isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     ui.durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                    if (latest.role == PlayerPageRole.ACTIVE &&
-                        !ui.isUserPaused &&
-                        ui.playerError == null &&
-                        playerPool.isAudioFocusOwner(exoPlayer) &&
-                        (!exoPlayer.playWhenReady || !exoPlayer.isPlaying)
-                    ) {
-                        exoPlayer.playWhenReady = true
-                        exoPlayer.play()
-                    }
                 } else if (playbackState == Player.STATE_ENDED && latest.isActive) {
                     val endedDur = exoPlayer.duration.coerceAtLeast(0L)
                     latest.onProgressUpdate(endedDur, endedDur)
@@ -777,23 +708,8 @@ fun VerticalDramaPlayer(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                val isDecoderErr = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
-                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED
+                if (!latest.isActive) return
                 val maxFallbacks = latest.mediaSource?.fallbackSources?.size ?: 0
-                if (!latest.isActive) {
-                    if (isDecoderErr) {
-                        playerPool.markHotStandbyDecoderUnsupported()
-                        ui.preparedSourceKey = null
-                    } else if (ui.fallbackIndex < maxFallbacks) {
-                        ui.fallbackIndex += 1
-                    } else {
-                        ui.preparedSourceKey = null
-                    }
-                    return
-                }
-                if (isDecoderErr && playerPool.hotStandbySupported.value) {
-                    playerPool.markHotStandbyDecoderUnsupported()
-                }
                 if (ui.fallbackIndex < maxFallbacks) {
                     ui.fallbackResumePosMs = maxOf(
                         ui.fallbackResumePosMs,
@@ -829,7 +745,6 @@ fun VerticalDramaPlayer(
                     latest.onFlushProgress()
                     if (!latest.backgroundAudio && !latest.inPip) {
                         exoPlayer.pause()
-                        playerPool.deactivatePlayer(exoPlayer)
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> {
@@ -848,10 +763,8 @@ fun VerticalDramaPlayer(
                             exoPlayer.seekTo(0L)
                             ui.currentPosMs = 0L
                         }
-                        if (playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
-                            exoPlayer.playWhenReady = true
-                            exoPlayer.play()
-                        }
+                        exoPlayer.playWhenReady = true
+                        exoPlayer.play()
                     }
                 }
                 else -> {}
@@ -963,21 +876,13 @@ fun VerticalDramaPlayer(
                                 ui.currentPosMs = 0L
                                 ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
                                 ui.isUserPaused = false
-                                if (playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
-                                    exoPlayer.playWhenReady = true
-                                    exoPlayer.play()
-                                }
+                                exoPlayer.playWhenReady = true
+                                exoPlayer.play()
                             } else {
                                 val shouldPlay = ui.isUserPaused || !exoPlayer.playWhenReady
                                 ui.isUserPaused = !shouldPlay
-                                if (shouldPlay && playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
-                                    exoPlayer.playWhenReady = true
-                                    exoPlayer.play()
-                                } else if (!shouldPlay) {
-                                    exoPlayer.playWhenReady = false
-                                    playerPool.deactivatePlayer(exoPlayer)
-                                    latest.onFlushProgress()
-                                }
+                                exoPlayer.playWhenReady = shouldPlay
+                                if (shouldPlay) exoPlayer.play() else latest.onFlushProgress()
                             }
                         }
                         onTapScreen()
@@ -987,14 +892,8 @@ fun VerticalDramaPlayer(
                             if (latest.isActive && !isInPipMode && !latest.isScreenLocked && mediaSource != null && ui.playerError == null) {
                                 val shouldPlay = ui.isUserPaused || !exoPlayer.playWhenReady
                                 ui.isUserPaused = !shouldPlay
-                                if (shouldPlay && playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
-                                    exoPlayer.playWhenReady = true
-                                    exoPlayer.play()
-                                } else if (!shouldPlay) {
-                                    exoPlayer.playWhenReady = false
-                                    playerPool.deactivatePlayer(exoPlayer)
-                                    latest.onFlushProgress()
-                                }
+                                exoPlayer.playWhenReady = shouldPlay
+                                if (shouldPlay) exoPlayer.play() else latest.onFlushProgress()
                                 updateFullscreenHudVisible(true)
                                 ui.fullscreenHudPulse++
                             }
@@ -1170,20 +1069,12 @@ fun VerticalDramaPlayer(
                     ui.currentPosMs = 0L
                     ui.seekUiLockUntilMs = System.currentTimeMillis() + 400L
                     ui.isUserPaused = false
-                    if (playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
-                        exoPlayer.playWhenReady = true
-                        exoPlayer.play()
-                    }
+                    exoPlayer.playWhenReady = true
+                    exoPlayer.play()
                 } else {
                     ui.isUserPaused = !showPlay
-                    if (showPlay && playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
-                        exoPlayer.playWhenReady = true
-                        exoPlayer.play()
-                    } else if (!showPlay) {
-                        exoPlayer.playWhenReady = false
-                        playerPool.deactivatePlayer(exoPlayer)
-                        latest.onFlushProgress()
-                    }
+                    exoPlayer.playWhenReady = showPlay
+                    if (showPlay) exoPlayer.play() else latest.onFlushProgress()
                 }
                 ui.fullscreenHudPulse++
             },
@@ -1272,10 +1163,8 @@ fun VerticalDramaPlayer(
                         updateScreenLocked(true)
                         ui.lockHintVisible = true
                         ui.isUserPaused = false
-                        if (playerPool.activatePlayer(exoPlayer, latest.sleepVolumeMultiplier)) {
-                            exoPlayer.playWhenReady = true
-                            exoPlayer.play()
-                        }
+                        exoPlayer.playWhenReady = true
+                        exoPlayer.play()
                     }
                 },
                 modifier = Modifier

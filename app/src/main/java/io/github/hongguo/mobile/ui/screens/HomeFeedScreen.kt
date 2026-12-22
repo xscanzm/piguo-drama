@@ -55,7 +55,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -79,7 +78,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.currentStateAsState
 import coil.imageLoader
 import coil.request.ImageRequest
 import io.github.hongguo.mobile.AppContainer
@@ -112,7 +110,6 @@ import io.github.hongguo.mobile.player.SleepTimerMode
 import io.github.hongguo.mobile.player.SleepTimerState
 import io.github.hongguo.mobile.player.computeFeedLowWaterMark
 import io.github.hongguo.mobile.player.isForegroundSafeToPreload
-import io.github.hongguo.mobile.player.resolveStandbyTargetPage
 import io.github.hongguo.mobile.player.shouldSoftRefreshFeedSession
 import io.github.hongguo.mobile.ui.components.CategoryTagChips
 import io.github.hongguo.mobile.ui.components.DarkHorseBadge
@@ -726,22 +723,6 @@ fun HomeFeedScreen(
                 }
             }
         } else {
-            val hotStandbySupported by container.playerPool.hotStandbySupported.collectAsState()
-            val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-            val allowStandbyHere = isRouteVisible &&
-                hotStandbySupported &&
-                lifecycleState.isAtLeast(Lifecycle.State.STARTED) &&
-                !inPip
-            val standbyPage by remember(pagerState, state.feedItems.size, allowStandbyHere) {
-                derivedStateOf {
-                    resolveStandbyTargetPage(
-                        currentPage = pagerState.currentPage,
-                        pageCount = state.feedItems.size,
-                        currentPageOffsetFraction = pagerState.currentPageOffsetFraction,
-                        allowStandby = allowStandbyHere
-                    )
-                }
-            }
             VerticalPager(
                 state = pagerState,
                 beyondViewportPageCount = 1,
@@ -752,7 +733,6 @@ fun HomeFeedScreen(
                 val drama = state.feedItems[page]
                 val epState = state.episodeStates[drama.seriesId] ?: FeedEpisodeState(episodeIndex = drama.initialEpisodeIndex)
                 val isPageActive = isRouteVisible && page == pagerState.currentPage
-                val isWarmStandby = allowStandbyHere && page == standbyPage && !isPageActive
                 val totalEps = epState.detail?.episodes?.size ?: drama.episodeCount
                 val lastHist = history.firstOrNull { it.seriesId == drama.seriesId }
                 val resumePos = when {
@@ -766,7 +746,6 @@ fun HomeFeedScreen(
                     drama = drama,
                     epState = epState,
                     isPageActive = isPageActive,
-                    isWarmStandby = isWarmStandby,
                     isFav = favorites.any { it.seriesId == drama.seriesId },
                     inPip = inPip,
                     topBarVisible = topBarVisible,
@@ -1744,7 +1723,6 @@ private fun HomeFeedPagerPage(
     drama: DramaSummary,
     epState: FeedEpisodeState,
     isPageActive: Boolean,
-    isWarmStandby: Boolean = false,
     isFav: Boolean,
     inPip: Boolean,
     topBarVisible: Boolean,
@@ -1786,7 +1764,6 @@ private fun HomeFeedPagerPage(
             errorMessage = epState.error,
             coverUrl = epState.detail?.cover?.ifEmpty { drama.cover } ?: drama.cover,
             isActive = isPageActive,
-            isWarmStandby = isWarmStandby,
             onBufferedAheadUpdate = onBufferedAheadUpdate,
             enableFullscreenEpisodeSwipe = true,
             onSwipePrevEpisode = onSwipePrevDrama,

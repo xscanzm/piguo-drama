@@ -553,40 +553,34 @@ class ProductionHardeningTest {
             seriesText.contains("key = { idx -> loadedDetail.episodes.getOrNull(idx)?.vid ?: idx }")
         )
         assertTrue(
-            "DramaSeriesPlayerScreen must wire hot standby & foreground yield gates",
-            seriesText.contains("resolveStandbyTargetPage") && seriesText.contains("isForegroundSafeToPreload")
+            "DramaSeriesPlayerScreen must wire foreground preload yield gate",
+            seriesText.contains("isForegroundSafeToPreload") && !seriesText.contains("isWarmStandby")
         )
         assertTrue(
-            "HomeFeedScreen must wire hot standby & foreground yield gates",
-            homeText.contains("resolveStandbyTargetPage") && homeText.contains("isForegroundSafeToPreload")
+            "HomeFeedScreen must wire foreground preload yield gate",
+            homeText.contains("isForegroundSafeToPreload") && !homeText.contains("isWarmStandby")
         )
 
         val poolText = File(mainJavaDir, "io/github/hongguo/mobile/player/ExoPlayerPool.kt").readText()
-        assertFalse(
-            "ExoPlayerPool must disable per-player AudioFocus handling so adjacent players never steal focus from each other",
-            poolText.contains(".setAudioAttributes(MEDIA_AUDIO_ATTRIBUTES, true)")
+        assertTrue(
+            "ExoPlayerPool must use Media3 native AudioFocus handling in single-active-player mode",
+            poolText.contains(".setAudioAttributes(MEDIA_AUDIO_ATTRIBUTES, true)") &&
+                !poolText.contains("PlaybackAudioFocusController") &&
+                !poolText.contains("setAcceptsDelayedFocusGain")
         )
         assertTrue(
-            "ExoPlayerPool must guard focus callbacks by generation, support delayed focus gain, and defer abandon across page switches",
-            poolText.contains("if (requestGen != currentRequestGen) return") &&
-                poolText.contains(".setAcceptsDelayedFocusGain(true)") &&
-                poolText.contains("scheduleDeferredAbandon(")
-        )
-        assertTrue(
-            "VerticalDramaPlayer must route focus through ExoPlayerPool, defer abandon on page exit, rebuild failed standby source, and support 3-zone fullscreen episode swipe",
-            vdpText.contains("playerPool.activatePlayer(") &&
-                vdpText.contains("deferAbandon = true") &&
+            "VerticalDramaPlayer must stay single-active-player, cancel bg writers, keep samePreparedAsset guard, and support 3-zone fullscreen episode swipe",
+            vdpText.contains("val shouldPrepare = isActive && activeSource != null") &&
+                vdpText.contains("exoPlayer.setAudioAttributes(ExoPlayerPool.MEDIA_AUDIO_ATTRIBUTES, true)") &&
                 vdpText.contains("samePreparedAsset") &&
                 vdpText.contains("mediaCache.cancelBackgroundWriters(") &&
-                vdpText.contains("resolveFullscreenVerticalZone(")
+                vdpText.contains("resolveFullscreenVerticalZone(") &&
+                !vdpText.contains("isWarmStandby") &&
+                !vdpText.contains("HOT_STANDBY")
         )
         assertTrue(
             "DramaSeriesPlayerScreen must clear bgActiveEpisodeIdx on sheet jumps",
             seriesText.split("bgActiveEpisodeIdx = null").size >= 5
-        )
-        assertFalse(
-            "VerticalDramaPlayer must not enable per-player AudioFocus handling",
-            vdpText.contains("setAudioAttributes(ExoPlayerPool.MEDIA_AUDIO_ATTRIBUTES, true)")
         )
 
         val resLayoutDir = File(mainJavaDir.parentFile, "res/layout")

@@ -1,21 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.hongguo.mobile.core
 
-import io.github.hongguo.mobile.player.AUDIO_DUCK_MULTIPLIER
-import io.github.hongguo.mobile.player.AUDIO_FOCUS_GAIN
-import io.github.hongguo.mobile.player.AUDIO_FOCUS_LOSS
-import io.github.hongguo.mobile.player.AUDIO_FOCUS_LOSS_TRANSIENT
-import io.github.hongguo.mobile.player.AUDIO_FOCUS_LOSS_TRANSIENT_CAN_DUCK
-import io.github.hongguo.mobile.player.AudioFocusPlatformBridge
-import io.github.hongguo.mobile.player.AudioFocusRequestResult
-import io.github.hongguo.mobile.player.PlaybackAudioFocusController
-import io.github.hongguo.mobile.player.PlayerPageRole
 import io.github.hongguo.mobile.player.attachPlaybackRefererRetry
-import io.github.hongguo.mobile.player.effectivePlaybackVolume
 import io.github.hongguo.mobile.player.isForegroundSafeToPreload
-import io.github.hongguo.mobile.player.resolvePlayerPageRole
-import io.github.hongguo.mobile.player.resolveStandbyTargetPage
-import io.github.hongguo.mobile.player.shouldRequestAudioFocus
 import io.github.hongguo.mobile.ui.components.FullscreenEpisodeSwipeAction
 import io.github.hongguo.mobile.ui.components.FullscreenVerticalZone
 import io.github.hongguo.mobile.ui.components.resolveFullscreenVerticalSwipeAction
@@ -620,35 +607,7 @@ class StreamingCencAndStandbyTest {
     }
 
     @Test
-    fun playerRolePlanner_selectsAdjacentStandbyFocusVolumeAndPreloadGate() {
-        // Middle page resting or scrolling forward targets page + 1
-        assertEquals(2, resolveStandbyTargetPage(currentPage = 1, pageCount = 10, currentPageOffsetFraction = 0f, allowStandby = true))
-        assertEquals(2, resolveStandbyTargetPage(currentPage = 1, pageCount = 10, currentPageOffsetFraction = 0.05f, allowStandby = true))
-
-        // Dragging backward from middle page prepares page - 1
-        assertEquals(0, resolveStandbyTargetPage(currentPage = 1, pageCount = 10, currentPageOffsetFraction = -0.05f, allowStandby = true))
-        // Dragging backward on page 0 falls back cleanly to page 1
-        assertEquals(1, resolveStandbyTargetPage(currentPage = 0, pageCount = 10, currentPageOffsetFraction = -0.05f, allowStandby = true))
-
-        // Last page resting has no next standby page; disallowed or single page returns null
-        assertNull(resolveStandbyTargetPage(currentPage = 9, pageCount = 10, currentPageOffsetFraction = 0f, allowStandby = true))
-        assertNull(resolveStandbyTargetPage(currentPage = 1, pageCount = 10, currentPageOffsetFraction = 0f, allowStandby = false))
-        assertNull(resolveStandbyTargetPage(currentPage = 0, pageCount = 1, currentPageOffsetFraction = 0f, allowStandby = true))
-
-        assertEquals(PlayerPageRole.ACTIVE, resolvePlayerPageRole(page = 3, activePage = 3, standbyPage = 4, routePlaybackAllowed = true, allowStandby = true))
-        assertEquals(PlayerPageRole.HOT_STANDBY, resolvePlayerPageRole(page = 4, activePage = 3, standbyPage = 4, routePlaybackAllowed = true, allowStandby = true))
-        assertEquals(PlayerPageRole.INACTIVE, resolvePlayerPageRole(page = 5, activePage = 3, standbyPage = 4, routePlaybackAllowed = true, allowStandby = true))
-        assertEquals(PlayerPageRole.INACTIVE, resolvePlayerPageRole(page = 3, activePage = 3, standbyPage = 4, routePlaybackAllowed = false, allowStandby = true))
-        assertEquals(PlayerPageRole.INACTIVE, resolvePlayerPageRole(page = 4, activePage = 3, standbyPage = 4, routePlaybackAllowed = true, allowStandby = false))
-
-        assertTrue(shouldRequestAudioFocus(PlayerPageRole.ACTIVE))
-        assertFalse(shouldRequestAudioFocus(PlayerPageRole.HOT_STANDBY))
-        assertFalse(shouldRequestAudioFocus(PlayerPageRole.INACTIVE))
-
-        assertEquals(0.7f, effectivePlaybackVolume(PlayerPageRole.ACTIVE, 0.7f), 0.001f)
-        assertEquals(0f, effectivePlaybackVolume(PlayerPageRole.HOT_STANDBY, 1.0f), 0.001f)
-        assertEquals(0f, effectivePlaybackVolume(PlayerPageRole.INACTIVE, 1.0f), 0.001f)
-
+    fun foregroundPreloadGate_blocksWhileLoadingOrUnderBufferedAndReleasesWhenReady() {
         // Preload gate blocks while loading or buffered ahead < 3.5s, releases once >= 3.5s or paused/error/local
         assertFalse(isForegroundSafeToPreload(isLoading = true, hasError = false, isUserPaused = false, isLocalFile = false, firstFrameRendered = false, bufferedAheadMs = 5_000L))
         assertFalse(isForegroundSafeToPreload(isLoading = false, hasError = false, isUserPaused = false, isLocalFile = false, firstFrameRendered = false, bufferedAheadMs = 5_000L))
@@ -704,166 +663,6 @@ class StreamingCencAndStandbyTest {
             assertEquals(403, resp.code)
         }
         assertEquals(2, callCount)
-    }
-
-    @Test
-    fun playbackAudioFocusController_transfersBetweenAdjacentPlayersWithoutSelfLoss() {
-        var nextResult = AudioFocusRequestResult.GRANTED
-        var reqCount = 0
-        var abandonCount = 0
-        var lastGen = 0L
-        var lastListener: ((Long, Int) -> Unit)? = null
-        var staleGen = 0L
-        var staleListener: ((Long, Int) -> Unit)? = null
-        var pendingDeferred: (() -> Unit)? = null
-        var cancelledDeferred = 0
-        val bridge = object : AudioFocusPlatformBridge {
-            override fun requestGain(requestGen: Long, listener: (Long, Int) -> Unit): AudioFocusRequestResult {
-                reqCount++
-                staleGen = lastGen
-                staleListener = lastListener
-                lastGen = requestGen
-                lastListener = listener
-                return nextResult
-            }
-            override fun abandon() {
-                abandonCount++
-            }
-            override fun scheduleDeferredAbandon(delayMs: Long, action: () -> Unit) {
-                pendingDeferred = action
-            }
-            override fun cancelDeferredAbandon() {
-                if (pendingDeferred != null) {
-                    cancelledDeferred++
-                    pendingDeferred = null
-                }
-            }
-        }
-        val playWhenReady = mutableMapOf("p1" to false, "p2" to false)
-        val volumes = mutableMapOf<String, Float>()
-        val yielded = mutableListOf<String>()
-        val paused = mutableListOf<String>()
-        val resumed = mutableListOf<String>()
-        val controller = PlaybackAudioFocusController<String>(
-            bridge = bridge,
-            onYieldPreviousPlayer = { prev ->
-                yielded.add(prev)
-                playWhenReady[prev] = false
-                volumes[prev] = 0f
-            },
-            onPausePlayer = { p ->
-                paused.add(p)
-                playWhenReady[p] = false
-            },
-            onResumePlayer = { p ->
-                resumed.add(p)
-                playWhenReady[p] = true
-            },
-            onVolumeMultiplier = { p, mult -> volumes[p] = mult },
-            isPlayerPlayWhenReady = { p -> playWhenReady[p] == true }
-        )
-
-        // 1. Activate Ep 1 -> acquires system focus once
-        assertTrue(controller.activate("p1"))
-        playWhenReady["p1"] = true
-        assertEquals(1, reqCount)
-        assertEquals(0, abandonCount)
-        assertTrue(controller.isOwner("p1"))
-
-        // 2. Promote Ep 2 BEFORE Ep 1 deactivates -> yields Ep 1 synchronously, reuses system focus
-        assertTrue(controller.activate("p2"))
-        playWhenReady["p2"] = true
-        assertEquals(listOf("p1"), yielded)
-        assertEquals(1, reqCount)
-        assertEquals(0, abandonCount)
-        assertFalse(controller.isOwner("p1"))
-        assertTrue(controller.isOwner("p2"))
-        assertEquals(1f, volumes["p2"]!!, 0.001f)
-
-        // 3. Stale Ep 1 deactivation arriving AFTER Ep 2 activation must be a safe no-op
-        controller.deactivate("p1", deferAbandon = true)
-        assertEquals(0, abandonCount)
-        assertTrue(controller.isOwner("p2"))
-
-        // 4. Reverse Compose order: Ep 2 deactivates (deferred) BEFORE Ep 1 activates -> ZERO abandon, ZERO re-request!
-        controller.deactivate("p2", deferAbandon = true)
-        assertEquals(0, abandonCount)
-        assertTrue(controller.activate("p1"))
-        playWhenReady["p1"] = true
-        assertEquals(1, cancelledDeferred)
-        assertEquals(1, reqCount)
-        assertEquals(0, abandonCount)
-        assertTrue(controller.isOwner("p1"))
-
-        // 5. Deferred abandon DOES fire when no new player arrives within the window
-        controller.deactivate("p1", deferAbandon = true)
-        assertEquals(0, abandonCount)
-        val fired = pendingDeferred
-        assertNotNull(fired)
-        pendingDeferred = null
-        fired!!.invoke()
-        assertEquals(1, abandonCount)
-
-        // 6. Immediate deactivate (explicit user pause / ON_STOP) abandons right away
-        assertTrue(controller.activate("p2"))
-        playWhenReady["p2"] = true
-        assertEquals(2, reqCount)
-        controller.deactivate("p2", deferAbandon = false)
-        assertEquals(2, abandonCount)
-
-        // 7. Re-activate -> stale AUDIO_FOCUS_LOSS from old requestGen MUST be ignored!
-        assertTrue(controller.activate("p2"))
-        playWhenReady["p2"] = true
-        assertEquals(3, reqCount)
-        assertNotNull(staleListener)
-        staleListener!!.invoke(staleGen, AUDIO_FOCUS_LOSS)
-        assertTrue("Stale focus loss must NOT pause new active owner", paused.isEmpty())
-        assertTrue(controller.isOwner("p2"))
-
-        // 8. External duck -> lowers Ep 2 volume multiplier; GAIN restores it without extra resume
-        lastListener?.invoke(lastGen, AUDIO_FOCUS_LOSS_TRANSIENT_CAN_DUCK)
-        assertEquals(AUDIO_DUCK_MULTIPLIER, controller.duckMultiplierFor("p2"), 0.001f)
-        assertEquals(AUDIO_DUCK_MULTIPLIER, volumes["p2"]!!, 0.001f)
-        lastListener?.invoke(lastGen, AUDIO_FOCUS_GAIN)
-        assertEquals(1f, controller.duckMultiplierFor("p2"), 0.001f)
-        assertEquals(1f, volumes["p2"]!!, 0.001f)
-        assertTrue(resumed.isEmpty())
-
-        // 9. External transient loss pauses Ep 2 and resumes automatically on GAIN
-        lastListener?.invoke(lastGen, AUDIO_FOCUS_LOSS_TRANSIENT)
-        assertEquals(listOf("p2"), paused)
-        assertFalse(controller.isOwner("p2"))
-        lastListener?.invoke(lastGen, AUDIO_FOCUS_GAIN)
-        assertEquals(listOf("p2"), resumed)
-        assertTrue(controller.isOwner("p2"))
-
-        // 10. Permanent external loss pauses Ep 2 and does NOT auto-resume on later GAIN
-        paused.clear()
-        resumed.clear()
-        lastListener?.invoke(lastGen, AUDIO_FOCUS_LOSS)
-        assertEquals(listOf("p2"), paused)
-        lastListener?.invoke(lastGen, AUDIO_FOCUS_GAIN)
-        assertTrue(resumed.isEmpty())
-
-        // 11. DELAYED focus request returns false initially, then auto-resumes on subsequent GAIN
-        controller.clear()
-        paused.clear()
-        resumed.clear()
-        nextResult = AudioFocusRequestResult.DELAYED
-        assertFalse(controller.activate("p1"))
-        assertFalse(controller.isOwner("p1"))
-        lastListener?.invoke(lastGen, AUDIO_FOCUS_GAIN)
-        assertEquals(listOf("p1"), resumed)
-        assertTrue(controller.isOwner("p1"))
-
-        // 12. FAILED focus request returns false cleanly and does NOT auto-resume on GAIN
-        controller.clear()
-        resumed.clear()
-        nextResult = AudioFocusRequestResult.FAILED
-        assertFalse(controller.activate("p1"))
-        assertFalse(controller.isOwner("p1"))
-        lastListener?.invoke(lastGen, AUDIO_FOCUS_GAIN)
-        assertTrue(resumed.isEmpty())
     }
 
     @Test
