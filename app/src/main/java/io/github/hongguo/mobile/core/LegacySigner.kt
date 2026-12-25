@@ -32,6 +32,8 @@ object LegacySigner {
     const val VIDEO_DETAIL_PATH = "/novel/player/video_detail/v1/"
     const val MULTI_VIDEO_DETAIL_PATH = "/novel/player/multi_video_detail/v1/"
     const val DIRECTORY_ALL_ITEMS_PATH = "/reading/bookapi/directory/all_items/v"
+    const val SINGLE_TAB_HOST = "api5-normal-sinfonlinea.fqnovel.com"
+    const val SINGLE_TAB_PATH = "/reading/bookapi/video_tab/video_model/v1/"
     const val SEARCH_API = "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v"
 
     val PRELOAD_PLAYBACK_HOSTS = listOf(
@@ -1291,6 +1293,33 @@ object LegacySigner {
             rawBody = null,
             gzip = false,
             userAgent = VIDEO_UA,
+            cookieHeader = cookieHeader
+        )
+    }
+
+    internal fun buildPlayerSingleTabRequest(
+        vid: String,
+        identity: DeviceIdentity,
+        hostOverride: String = SINGLE_TAB_HOST,
+        cookieHeader: String? = null
+    ): MetadataSignedRequest {
+        val values = v5ProfileParams(identity, currentAppProfile = false).apply {
+            this["video_id"] = vid
+            this["video_id_type"] = "0"
+            this["device_level"] = "1"
+            this["need_all_video_definition"] = "true"
+            this["need_mp4_align"] = "false"
+            this["use_os_player"] = "false"
+            this["video_platform"] = "1024"
+            this["source"] = "0"
+            this["from_video_id"] = ""
+        }
+        return buildPlayerSignedRequest(
+            apiUrl = "https://$hostOverride$SINGLE_TAB_PATH",
+            queryParams = values,
+            rawBody = null,
+            gzip = false,
+            userAgent = VIDEO_UA.replace("71332", "74332"),
             cookieHeader = cookieHeader
         )
     }

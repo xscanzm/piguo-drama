@@ -2494,7 +2494,7 @@ class HongguoApiClient(
             return null
         }
 
-        // Tier 1: Primary GET /reading/bookapi/video_tab/multi_video_model/v1/ with player signing (Argus + Ladon)
+        // Tier 1: Primary V5 GET /reading/bookapi/video_tab/multi_video_model/v1/ (upstream policy revision 2)
         runAppPlayTier(
             hosts = playbackHostSelector.orderedHosts(LegacySigner.VIDEO_TAB_HOSTS, if (isBackground) 2 else 4),
             method = "GET",
@@ -2502,13 +2502,28 @@ class HongguoApiClient(
             allowRefresh = true,
             refreshOnBizUnavailable = true
         ) { host, id ->
-            LegacySigner.buildPlayerVideoTabRequest(
+            LegacySigner.buildV5VideoTabRequest(
                 vid = vid,
                 identity = id,
                 hostOverride = host,
                 cookieHeader = null
             )
         }?.let { return@withContext it }
+
+        // Tier 1b: Legacy player-signed (Argus + Ladon) GET /reading/bookapi/video_tab/multi_video_model/v1/ fallback
+        if (!v5ReturnedDataButUnusable && budgetAvailable()) {
+            runAppPlayTier(
+                hosts = playbackHostSelector.orderedHosts(LegacySigner.VIDEO_TAB_HOSTS, if (isBackground) 1 else 2),
+                method = "GET"
+            ) { host, id ->
+                LegacySigner.buildPlayerVideoTabRequest(
+                    vid = vid,
+                    identity = id,
+                    hostOverride = host,
+                    cookieHeader = null
+                )
+            }?.let { return@withContext it }
+        }
 
         // Tier 2: V5 POST /novel/player/video_model/v1/ fallback
         if (!v5ReturnedDataButUnusable && budgetAvailable()) {
@@ -2559,6 +2574,48 @@ class HongguoApiClient(
             }?.let { return@withContext it }
         }
 
+        // Tier 4b: Single-episode fallback GET /reading/bookapi/video_tab/video_model/v1/ (upstream v10.3)
+        if (lastErr is EmptyResponseException && budgetAvailable()) {
+            runCatching {
+                val signed = LegacySigner.buildPlayerSingleTabRequest(
+                    vid = vid,
+                    identity = identity,
+                    cookieHeader = null
+                )
+                val resp = executeSignedJson(
+                    signed = signed,
+                    method = "GET",
+                    timeoutMs = remainingTimeoutMs(reqTimeoutMs),
+                    preserveLargeFields = listOf("vid", "episode_id", "video_id")
+                )
+                resolveSingleEpisodeResponse(resp, vid, preferredQuality)
+            }.onSuccess {
+                return@withContext it
+            }.onFailure { err ->
+                val ex = (err as? Exception) ?: RuntimeException(err)
+                if (ex.message?.contains("(110001)") == true) {
+                    runCatching {
+                        identity = registrar.registerTemporary()
+                        val retrySigned = LegacySigner.buildPlayerSingleTabRequest(
+                            vid = vid,
+                            identity = identity,
+                            cookieHeader = null
+                        )
+                        val retryResp = executeSignedJson(
+                            signed = retrySigned,
+                            method = "GET",
+                            timeoutMs = remainingTimeoutMs(reqTimeoutMs),
+                            preserveLargeFields = listOf("vid", "episode_id", "video_id")
+                        )
+                        return@withContext resolveSingleEpisodeResponse(retryResp, vid, preferredQuality)
+                    }
+                }
+                if (ex !is EmptyResponseException || lastErr == null) {
+                    lastErr = ex
+                }
+            }
+        }
+
         // Tier 5: Official Web Direct MP4 (legacy VideoObject or protectedPlayback /api/video/protected/fallback-play-info)
         if (!isBackground || v5ReturnedDataButUnusable) {
             val webVariant = runCatching { fetchPlayUrlFromWeb(vid, seriesId) }.getOrNull()
@@ -2587,6 +2644,71 @@ class HongguoApiClient(
         }
 
         throw (lastErr ?: IllegalStateException("本集暂无可用片源"))
+    }
+
+    internal fun resolveSingleEpisodeResponse(
+        resp: JSONObject,
+        vid: String,
+        preferredQuality: QualityPreference
+    ): EpisodePlayResult {
+        val dataObj = resp.optJSONObject("data")
+        val modelRaw = dataObj?.opt("video_model")
+        val model: JSONObject = when (modelRaw) {
+            is JSONObject -> modelRaw
+            is String -> {
+                val trimmed = modelRaw.trim()
+                val jsonText = if (trimmed.startsWith("{")) {
+                    trimmed
+                } else {
+                    String(ByteHelpers.base64Decode(trimmed), StandardCharsets.UTF_8)
+                }
+                val preserved = Regex("(\"(?:vid|episode_id|video_id)\"\\s*:\\s*)(-?\\d{16,})(?=\\s*[,}\\]])")
+                    .replace(jsonText, "$1\"$2\"")
+                JSONObject(preserved)
+            }
+            else -> error("单集播放信息无效")
+        }
+        val rows = listOfNotNull(resp, dataObj, model)
+        for (row in rows) {
+            val bizCode = row.optInt("Code", row.optInt("code", 0))
+            if (bizCode != 0) {
+                error("接口暂未提供本集播放信息 ($bizCode)")
+            }
+            for (flagName in listOf("can_play", "has_permission")) {
+                if (row.has(flagName)) {
+                    val v = row.opt(flagName)?.toString()?.trim().orEmpty()
+                    if (v.equals("false", ignoreCase = true) || v == "0") {
+                        error("接口暂未提供本集播放信息")
+                    }
+                }
+            }
+            val rawVideoId = row.opt("video_id")?.takeIf { it != JSONObject.NULL }?.toString()?.trim().orEmpty()
+            val numericVideoId = rawVideoId.takeIf { Regex("^[1-9]\\d*$").matches(it) }
+            val idsToCheck = listOf(
+                row.opt("vid")?.takeIf { it != JSONObject.NULL }?.toString()?.trim().orEmpty(),
+                row.opt("episode_id")?.takeIf { it != JSONObject.NULL }?.toString()?.trim().orEmpty(),
+                numericVideoId.orEmpty()
+            )
+            if (idsToCheck.any { it.isNotEmpty() && it != "0" && it != vid }) {
+                error("返回的分集编号与请求不符")
+            }
+        }
+        val videoListAny = model.opt("video_list")
+        val hasVideoList = when (videoListAny) {
+            is JSONObject -> videoListAny.length() > 0
+            is JSONArray -> videoListAny.length() > 0
+            else -> false
+        }
+        if (hasVideoList) {
+            return try {
+                parseModel(model, vid, preferredQuality, inline = true, requireEncryptionMetadata = true)
+            } catch (e: IncompleteEncryptionException) {
+                fetchFallbackPlayModel(model, vid, preferredQuality, cause = e)
+            } catch (e: ByteVc2OnlyException) {
+                fetchFallbackPlayModel(model, vid, preferredQuality, cause = e)
+            }
+        }
+        return fetchFallbackPlayModel(model, vid, preferredQuality, cause = null)
     }
 
     internal fun resolvePlayResponse(

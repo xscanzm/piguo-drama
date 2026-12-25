@@ -67,7 +67,8 @@ class ProtocolParityTest {
         assertEquals("654AE4E85BFDF40203C28E3971496134", signed.headers["x-ss-stub"])
         assertTrue(signed.url.endsWith("&_rticket=1700000000003"))
         assertEquals(36, ByteHelpers.base64Decode(signed.headers.getValue("x-helios")).size)
-        assertEquals(481, ByteHelpers.base64Decode(signed.headers.getValue("x-medusa")).size)
+        val medusaSize = ByteHelpers.base64Decode(signed.headers.getValue("x-medusa")).size
+        assertTrue("Expected expanded V5 x-medusa envelope (> 520 bytes), got $medusaSize", medusaSize > 520)
     }
 
     @Test
@@ -279,8 +280,8 @@ class ProtocolParityTest {
     }
 
     @Test
-    fun v5PreloadPlaybackUsesField21Of312AndCurrentAppProfile() {
-        assertEquals(312L, PlaybackV5Signer.FIELD_21)
+    fun v5PreloadPlaybackUsesField21Of369AndCurrentAppProfile() {
+        assertEquals(369L, PlaybackV5Signer.FIELD_21)
         val identity = DeviceIdentity("9876543210", "1234567890", "11111111-1111-4111-8111-111111111111")
         val payload = """{"biz_param":{"device_level":2},"mixed_video_id_map":{"1004":["7671977933363235864"]},"dr_scene":"preload"}"""
 
@@ -491,6 +492,65 @@ class ProtocolParityTest {
         assertTrue(!detailReq.headers["x-ladon"].isNullOrEmpty())
         assertTrue(!detailReq.headers["x-ss-stub"].isNullOrEmpty())
         assertNull(detailReq.headers["x-medusa"])
+
+        val singleReq = LegacySigner.buildPlayerSingleTabRequest(
+            vid = "7680666554572229656",
+            identity = identity
+        )
+        assertTrue(singleReq.url.startsWith("https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/video_tab/video_model/v1/?"))
+        assertTrue(singleReq.url.contains("version_code=74332"))
+        assertTrue(singleReq.url.contains("video_id=7680666554572229656"))
+        assertTrue(singleReq.url.contains("need_all_video_definition=true"))
+        assertTrue(singleReq.url.contains("need_mp4_align=false"))
+        assertTrue(singleReq.url.contains("use_os_player=false"))
+        assertNull(singleReq.body)
+        assertTrue(!singleReq.headers["x-argus"].isNullOrEmpty())
+        assertTrue(!singleReq.headers["x-ladon"].isNullOrEmpty())
+    }
+
+    @Test
+    fun resolveSingleEpisodeResponseHandlesBase64AndRejectsMismatchOrDenied() {
+        val apiClient = HongguoApiClient(OkHttpClient())
+        val expectedKey = "00112233445566778899aabbccddeeff"
+        val spadeA = buildSyntheticSpadeA(expectedKey)
+        val vid = "7678630460108327961"
+        val validModelJson = """{"video_id":0,"video_list":[{"video_meta":{"codec_type":"h264","definition":"720p","vwidth":720,"vheight":1280},"encrypt_info":{"encrypt":true,"spade_a":"$spadeA"},"main_url":"https://v2.qznovelvod.com/single720.mp4"}]}"""
+        val base64Model = ByteHelpers.base64Encode(validModelJson.toByteArray(StandardCharsets.UTF_8))
+
+        val okResp = JSONObject().apply {
+            put("code", 0)
+            put("data", JSONObject().apply {
+                put("episode_id", 0)
+                put("vid", "")
+                put("video_model", base64Model)
+            })
+        }
+        val parsed = apiClient.resolveSingleEpisodeResponse(okResp, vid, QualityPreference.AUTO)
+        assertEquals("https://v2.qznovelvod.com/single720.mp4", parsed.variants.first().url)
+
+        val mismatched = JSONObject().apply {
+            put("code", 0)
+            put("data", JSONObject().apply {
+                put("video_model", JSONObject(validModelJson).apply { put("episode_id", "999") })
+            })
+        }
+        assertTrue(runCatching { apiClient.resolveSingleEpisodeResponse(mismatched, vid, QualityPreference.AUTO) }.isFailure)
+
+        val denied = JSONObject().apply {
+            put("code", 0)
+            put("data", JSONObject().apply {
+                put("can_play", false)
+                put("video_model", JSONObject(validModelJson))
+            })
+        }
+        assertTrue(runCatching { apiClient.resolveSingleEpisodeResponse(denied, vid, QualityPreference.AUTO) }.isFailure)
+
+        val risk110001 = JSONObject().apply {
+            put("code", 110001)
+            put("data", JSONObject().apply { put("video_model", JSONObject(validModelJson)) })
+        }
+        val riskErr = runCatching { apiClient.resolveSingleEpisodeResponse(risk110001, vid, QualityPreference.AUTO) }.exceptionOrNull()
+        assertTrue(riskErr?.message?.contains("(110001)") == true)
     }
 
     @Test
@@ -564,15 +624,20 @@ class ProtocolParityTest {
             val vid = "7647125545859157016"
             val spadeA = buildSyntheticSpadeA("00112233445566778899aabbccddeeff")
             var allowAppVideoTab = true
-            var sawBgVideoTabArgus = false
+            var sawBgVideoTabV5 = false
+            var firstVideoTabWasV5: Boolean? = null
 
             val mockClient = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
                 val req = chain.request()
                 val path = req.url.encodedPath
                 val body = when {
                     path == "/reading/bookapi/video_tab/multi_video_model/v1/" && allowAppVideoTab -> {
-                        if (!req.header("x-argus").isNullOrEmpty() && !req.header("x-ladon").isNullOrEmpty()) {
-                            sawBgVideoTabArgus = true
+                        val isV5 = !req.header("x-medusa").isNullOrEmpty() && !req.header("x-helios").isNullOrEmpty()
+                        if (firstVideoTabWasV5 == null) {
+                            firstVideoTabWasV5 = isV5
+                        }
+                        if (isV5) {
+                            sawBgVideoTabV5 = true
                         }
                         """{"code":0,"data":{"video_model_data":{"$vid":{"video_model":{"video_id":"vTest","video_duration":120.0,"video_list":[{"video_meta":{"codec_type":"h264","definition":"720p","vwidth":720,"vheight":1280},"encrypt_info":{"encrypt":true,"spade_a":"$spadeA"},"main_url":"https://v3-default.qznovelvod.com/sample720.mp4"}]}}}}}"""
                     }
@@ -593,7 +658,8 @@ class ProtocolParityTest {
             val api = HongguoApiClient(mockClient, deviceIdentityFile = idFile)
             runBlocking {
                 val bg = api.fetchEpisodePlayInfo(vid, QualityPreference.P720, bypassCooldown = true, isBackground = true)
-                assertTrue(sawBgVideoTabArgus)
+                assertEquals(true, firstVideoTabWasV5)
+                assertTrue(sawBgVideoTabV5)
                 assertEquals("https://v3-default.qznovelvod.com/sample720.mp4", bg.variants.first().url)
 
                 allowAppVideoTab = false
@@ -602,6 +668,44 @@ class ProtocolParityTest {
 
                 val webTokenPlay = api.fetchEpisodePlayInfo("v1_tokenEpOne1234567890123456", QualityPreference.P720, seriesId = "7647123569717021720", bypassCooldown = true)
                 assertEquals("https://v3-hgweb.qznovelvod.com/protected-fallback.mp4", webTokenPlay.variants.first().url)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fetchEpisodePlayInfoRecoversViaSingleTabWhenAllMultiRoutesEmpty() {
+        val dir = Files.createTempDirectory("single_tab_recovery_test").toFile()
+        try {
+            val idFile = dir.resolve("device_identity.json")
+            idFile.writeText("""{"deviceId":"1234567890123","iid":"9876543210987","cdid":"11111111-1111-4111-8111-111111111111"}""")
+            val vid = "7647125545859157016"
+            val spadeA = buildSyntheticSpadeA("00112233445566778899aabbccddeeff")
+            var hitSingleTab = false
+
+            val mockClient = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val body = if (req.url.encodedPath == LegacySigner.SINGLE_TAB_PATH) {
+                    hitSingleTab = true
+                    """{"code":0,"data":{"video_model":{"video_id":0,"video_list":[{"video_meta":{"codec_type":"h264","definition":"720p","vwidth":720,"vheight":1280},"encrypt_info":{"encrypt":true,"spade_a":"$spadeA"},"main_url":"https://v3-default.qznovelvod.com/recovered-single.mp4"}]}}}"""
+                } else {
+                    ""
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }).build()
+
+            val api = HongguoApiClient(mockClient, deviceIdentityFile = idFile)
+            runBlocking {
+                val res = api.fetchEpisodePlayInfo(vid, QualityPreference.P720, bypassCooldown = true, isBackground = true)
+                assertTrue(hitSingleTab)
+                assertEquals("https://v3-default.qznovelvod.com/recovered-single.mp4", res.variants.first().url)
             }
         } finally {
             dir.deleteRecursively()

@@ -13,8 +13,9 @@ data class SignedRequest(
 )
 
 object PlaybackV5Signer {
-    const val FIELD_21: Long = 312L
+    const val FIELD_21: Long = 369L
     private val PROCESS_NONCE = ByteHelpers.base64UrlNoPadding(ByteHelpers.randomBytes(18))
+    private val DEVICE_TOKEN = "A$PROCESS_NONCE"
     private val PROCESS_STARTED = System.currentTimeMillis()
     private val MAGIC = ByteHelpers.hexToBytes("2d4b4fca49750d433fb5ae2c226dcc56")
     private val SIGN_KEY = ByteHelpers.hexToBytes("b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d")
@@ -305,35 +306,78 @@ object PlaybackV5Signer {
         return encoded
     }
 
-    private fun medusa(query: ByteArray, f13: ByteArray, ts: Int, who: Map<String, String>): String {
+    private fun medusa(
+        query: ByteArray,
+        f13: ByteArray,
+        ts: Int,
+        who: Map<String, String>,
+        field21: Long = FIELD_21,
+        nowMs: Long = System.currentTimeMillis()
+    ): String {
         val flags = ByteArray(8)
+        val brand = who["device_brand"]?.takeIf { it.isNotBlank() } ?: "HONOR"
+        val envLaunch = (ByteHelpers.random.nextInt(21) + 100).toLong()
+        val envPid = (ByteHelpers.random.nextInt(2000) + 10001).toLong()
         val device = ProtoWriter()
             .putSint(1, 1)
             .putSint(2, 2)
             .putString(3, "8662")
             .putString(4, who.getValue("device_id"))
-            .putString(5, PROCESS_NONCE)
+            .putString(5, DEVICE_TOKEN)
             .putString(6, "!noperm!")
+            .putSint(7, -888888)
+            .putSint(8, -888888)
+            .putSint(9, 3)
+            .putSint(10, -888888)
+            .putString(11, "!notset!")
             .putString(12, "Asia/Shanghai,8")
             .putString(13, "zh_CN")
+            .putSint(14, 4)
+            .putFloat(16, 0f)
+            .putFloat(17, 0f)
+            .putFloat(18, 0f)
+            .putFloat(19, 0f)
+            .putFloat(20, 0f)
+            .putFloat(21, 0f)
             .putString(22, who.getValue("os_version"))
+            .putSint(23, 41)
+            .putSint(24, 36)
             .putSint(25, PROCESS_STARTED)
+            .putSint(26, PROCESS_STARTED)
+            .putSint(27, PROCESS_STARTED)
+            .putSint(28, nowMs)
+            .putSint(29, -1)
             .putString(30, who.getValue("device_type"))
-            .putString(31, "HONOR")
+            .putString(31, brand)
             .putString(32, who.getValue("device_type"))
-            .putString(34, "HONOR")
+            .putString(33, who.getValue("device_type"))
+            .putString(34, brand)
+            .putString(35, brand)
+            .putString(36, brand)
+            .putSint(38, 31)
+            .toByteArray()
+        val innerEnv = ProtoWriter()
+            .putSint(1, ts.toLong())
+            .putSint(2, -2)
+            .putSint(4, 200)
             .toByteArray()
         val env = ProtoWriter()
+            .putSint(1, envLaunch)
+            .putSint(2, 247235599)
+            .putSint(3, 247235596)
+            .putSint(5, 7)
             .putString(6, "v04.10.03.04-bugfix")
+            .putSint(7, envPid)
             .putString(8, who.getValue("channel"))
             .putBytes(12, device)
+            .putBytes(13, innerEnv)
             .putString(14, who.getValue("version_name"))
             .toByteArray()
         val nested15 = ProtoWriter()
-            .putSint(1, 1)
-            .putSint(2, 1)
-            .putSint(3, 1)
-            .putSint(5, 1)
+            .putSint(1, 305)
+            .putSint(2, 4)
+            .putSint(3, 694367)
+            .putSint(5, 1621072674)
             .toByteArray()
         val message = ProtoWriter()
             .putBytes(1, MAGIC)
@@ -350,9 +394,10 @@ object PlaybackV5Signer {
             .putBytes(13, f13)
             .putBytes(14, query.copyOfRange(0, 6))
             .putBytes(15, nested15)
+            .putString(16, DEVICE_TOKEN)
             .putSint(17, ts.toLong())
             .putString(20, "none")
-            .putSint(21, FIELD_21)
+            .putSint(21, field21)
             .putBytes(23, env)
             .putString(24, """{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}""")
             .toByteArray()
@@ -445,7 +490,7 @@ object PlaybackV5Signer {
             val headers = LinkedHashMap<String, String>(4).apply {
                 put("x-khronos", ts.toString())
                 put("x-helios", helios(ts))
-                put("x-medusa", medusa(queryHash, f13, ts, values))
+                put("x-medusa", medusa(queryHash, f13, ts, values, field21 = FIELD_21, nowMs = nowMs))
                 if (hasBody) {
                     put("x-ss-stub", ByteHelpers.bytesToHex(bodyHash, uppercase = true))
                 }
