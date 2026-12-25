@@ -583,6 +583,22 @@ class ProductionHardeningTest {
             seriesText.split("bgActiveEpisodeIdx = null").size >= 5
         )
 
+        val mediaCacheText = File(mainJavaDir, "io/github/hongguo/mobile/player/MediaCacheManager.kt").readText()
+        assertTrue(
+            "MediaCacheManager must persist total content length on HTTP open, enable cache fragmentation, and gate encrypted stream heads on exo_len",
+            mediaCacheText.contains("ContentMetadataMutations.setContentLength") &&
+                mediaCacheText.contains("FLAG_ALLOW_CACHE_FRAGMENTATION") &&
+                mediaCacheText.contains("isStreamHeadReady(") &&
+                mediaCacheText.contains("probeAndPersistTotalLength(")
+        )
+
+        val cencDsText = File(mainJavaDir, "io/github/hongguo/mobile/player/StreamingCencDataSource.kt").readText()
+        assertTrue(
+            "StreamingCencDataSource must enable cache fragmentation and support recovering missing exo_len",
+            cencDsText.contains("FLAG_ALLOW_CACHE_FRAGMENTATION") &&
+                cencDsText.contains("recoverMissingLength")
+        )
+
         val resLayoutDir = File(mainJavaDir.parentFile, "res/layout")
         val shutterXml = File(resLayoutDir, "player_texture_view.xml").readText()
         assertTrue(

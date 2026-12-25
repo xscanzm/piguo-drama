@@ -232,6 +232,7 @@ fun DramaSeriesPlayerScreen(
     var curPositionMs by remember(loadedDetail.seriesId) { mutableLongStateOf(0L) }
     var curDurationMs by remember(loadedDetail.seriesId) { mutableLongStateOf(0L) }
     var curEpBufferedAheadMs by remember(loadedDetail.seriesId) { mutableLongStateOf(0L) }
+    var curEpBufferedToEnd by remember(loadedDetail.seriesId) { mutableStateOf(false) }
     var bgActiveEpisodeIdx by remember(loadedDetail.seriesId) { mutableStateOf<Int?>(null) }
     var autoCleanHidden by remember(loadedDetail.seriesId) { mutableStateOf(false) }
     var isInitialAutoCleanPending by remember(loadedDetail.seriesId) { mutableStateOf(true) }
@@ -393,7 +394,8 @@ fun DramaSeriesPlayerScreen(
         activeEpState?.media?.isLocalFile,
         isCurEpUserPaused,
         isCurEpPlaying,
-        curEpBufferedAheadMs
+        curEpBufferedAheadMs,
+        curEpBufferedToEnd
     ) {
         val safeToPreload = isForegroundSafeToPreload(
             isLoading = activeEpState?.loading == true,
@@ -401,7 +403,8 @@ fun DramaSeriesPlayerScreen(
             isUserPaused = isCurEpUserPaused,
             isLocalFile = activeEpState?.media?.isLocalFile == true,
             firstFrameRendered = isCurEpPlaying || curEpBufferedAheadMs > 0L,
-            bufferedAheadMs = curEpBufferedAheadMs
+            bufferedAheadMs = curEpBufferedAheadMs,
+            isBufferedToEnd = curEpBufferedToEnd
         )
         container.mediaCache.setForegroundPlaybackReady(safeToPreload)
     }
@@ -414,6 +417,7 @@ fun DramaSeriesPlayerScreen(
         curPositionMs = livePositions[pagerState.currentPage + 1] ?: 0L
         curDurationMs = 0L
         curEpBufferedAheadMs = 0L
+        curEpBufferedToEnd = false
     }
 
     LaunchedEffect(
@@ -678,6 +682,9 @@ fun DramaSeriesPlayerScreen(
                     isActive = isActive,
                     onBufferedAheadUpdate = { ahead ->
                         if (isActive) curEpBufferedAheadMs = ahead
+                    },
+                    onBufferedToEndChange = { toEnd ->
+                        if (isActive) curEpBufferedToEnd = toEnd
                     },
                     enableFullscreenEpisodeSwipe = true,
                     onSwipePrevEpisode = if (page > 0) {

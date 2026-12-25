@@ -252,6 +252,7 @@ private class PlayerLatestProps {
     var onEnded: () -> Unit = {}
     var onProgressUpdate: (Long, Long) -> Unit = { _, _ -> }
     var onBufferedAheadUpdate: ((Long) -> Unit)? = null
+    var onBufferedToEndChange: ((Boolean) -> Unit)? = null
     var canAutoRecover: Boolean = false
     var onAutoRecover: (() -> Unit)? = null
     var onRevealHudTransient: () -> Unit = {}
@@ -316,6 +317,7 @@ fun VerticalDramaPlayer(
     screenWakeController: ScreenWakeController? = null,
     onRevealHudTransient: () -> Unit = {},
     onBufferedAheadUpdate: ((Long) -> Unit)? = null,
+    onBufferedToEndChange: ((Boolean) -> Unit)? = null,
     enableFullscreenEpisodeSwipe: Boolean = false,
     onSwipePrevEpisode: (() -> Unit)? = null,
     onSwipeNextEpisode: (() -> Unit)? = null,
@@ -377,6 +379,7 @@ fun VerticalDramaPlayer(
     latest.onEnded = onEnded
     latest.onProgressUpdate = onProgressUpdate
     latest.onBufferedAheadUpdate = onBufferedAheadUpdate
+    latest.onBufferedToEndChange = onBufferedToEndChange
     latest.canAutoRecover = canAutoRecover
     latest.onAutoRecover = onAutoRecover
     latest.onRevealHudTransient = onRevealHudTransient
@@ -787,6 +790,7 @@ fun VerticalDramaPlayer(
                 latest.onBufferedAheadUpdate?.invoke(aheadMs)
                 val dur = exoPlayer.duration
                 if (dur > 0L) ui.durationMs = dur
+                latest.onBufferedToEndChange?.invoke(ui.durationMs > 0L && ui.bufferedPosMs >= (ui.durationMs - 500L))
                 if (exoPlayer.isPlaying &&
                     exoPlayer.playbackState == Player.STATE_READY &&
                     !ui.firstFrameRendered

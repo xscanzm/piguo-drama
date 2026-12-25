@@ -11,10 +11,12 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.ContentMetadata
+import androidx.media3.datasource.cache.ContentMetadataMutations
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -133,6 +135,95 @@ internal fun isStreamHeadSufficient(
 ): Boolean {
     if (cachedBytes >= minCachedBytes) return true
     return contentLength > 0L && cachedBytes >= contentLength && cachedBytes > 8L * 1024L
+}
+
+internal fun isStreamHeadReady(
+    cachedBytes: Long,
+    contentLength: Long,
+    isEncryptedStream: Boolean,
+    verifiedValid: Boolean,
+    minCachedBytes: Long = 512L * 1024L
+): Boolean {
+    // Streaming CENC requires total content length in cache metadata; otherwise open(0, -1) returns -1L and fails.
+    if (isEncryptedStream && contentLength <= 0L) return false
+    if (isStreamHeadSufficient(cachedBytes, contentLength, minCachedBytes)) return true
+    if (!verifiedValid || cachedBytes <= 8L * 1024L) return false
+    return !isEncryptedStream && contentLength <= 0L
+}
+
+private fun findHeaderIgnoreCase(headers: Map<String, List<String>>, targetName: String): String? {
+    for ((k, values) in headers) {
+        if (k.equals(targetName, ignoreCase = true)) {
+            return values.firstOrNull { it.isNotBlank() }
+        }
+    }
+    return null
+}
+
+internal fun parseContentRangeTotalLength(contentRange: String?): Long {
+    val raw = contentRange?.trim().orEmpty()
+    if (raw.isEmpty()) return -1L
+    val slash = raw.indexOf('/')
+    if (slash < 0 || slash == raw.lastIndex) return -1L
+    val totalStr = raw.substring(slash + 1).trim()
+    if (totalStr == "*") return -1L
+    return totalStr.toLongOrNull()?.takeIf { it > 0L } ?: -1L
+}
+
+internal fun resolveTotalContentLength(
+    statusCode: Int,
+    headers: Map<String, List<String>>,
+    requestPosition: Long,
+    requestLength: Long
+): Long {
+    val contentRangeTotal = parseContentRangeTotalLength(findHeaderIgnoreCase(headers, "Content-Range"))
+    if (contentRangeTotal > 0L) return contentRangeTotal
+    val contentLength = findHeaderIgnoreCase(headers, "Content-Length")?.trim()?.toLongOrNull() ?: -1L
+    if (contentLength <= 0L || requestPosition != 0L) return -1L
+    if (statusCode == 200) return contentLength
+    if (statusCode == 0 && requestLength < 0L) return contentLength
+    return -1L
+}
+
+@OptIn(UnstableApi::class)
+private class ContentLengthCapturingDataSource(
+    private val delegate: DataSource,
+    private val lastStatusCode: AtomicInteger,
+    private val defaultCacheKey: String,
+    private val onContentLengthResolved: (cacheKey: String, totalLength: Long) -> Unit
+) : DataSource {
+    override fun addTransferListener(transferListener: TransferListener) {
+        delegate.addTransferListener(transferListener)
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        lastStatusCode.set(0)
+        val ret = delegate.open(dataSpec)
+        val totalLen = resolveTotalContentLength(
+            statusCode = lastStatusCode.get(),
+            headers = delegate.responseHeaders,
+            requestPosition = dataSpec.position,
+            requestLength = dataSpec.length
+        )
+        if (totalLen > 0L) {
+            val key = dataSpec.key?.takeIf { it.isNotBlank() } ?: defaultCacheKey
+            if (key.isNotBlank()) {
+                onContentLengthResolved(key, totalLen)
+            }
+        }
+        return ret
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+        delegate.read(buffer, offset, length)
+
+    override fun getUri(): Uri? = delegate.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = delegate.responseHeaders
+
+    override fun close() {
+        delegate.close()
+    }
 }
 
 internal class FailureCooldownTracker(
@@ -329,8 +420,8 @@ class MediaCacheManager(
         private const val ORPHAN_TMP_AGE_MS = 10L * 60_000L
         private const val RESOLVED_SOURCE_TTL_MS = 12L * 60_000L
         private const val MAX_RESOLVED_CACHE_ENTRIES = 120
-        private const val PRELOAD_HEAD_BYTES = 1_280L * 1024L
-        private const val PRELOAD_MIN_CACHED_BYTES = 384L * 1024L
+        private const val PRELOAD_HEAD_BYTES = 2_048L * 1024L
+        private const val PRELOAD_MIN_CACHED_BYTES = 512L * 1024L
         private const val FOREGROUND_YIELD_MAX_MS = 4_000L
     }
 
@@ -547,30 +638,96 @@ class MediaCacheManager(
         }
     }
 
-    private fun buildOkHttpDataSourceFactory(
-        source: ResolvedMediaSource,
-        client: OkHttpClient = playbackHttpClient
-    ): OkHttpDataSource.Factory =
-        OkHttpDataSource.Factory(client).apply {
-            if (source.userAgent.isNotEmpty()) setUserAgent(source.userAgent)
-            if (source.referer.isNotEmpty()) {
-                setDefaultRequestProperties(mapOf("Referer" to source.referer))
+    private fun persistStreamContentLength(cacheKey: String, totalLength: Long) {
+        if (cacheKey.isBlank() || totalLength <= 0L) return
+        runCatching {
+            val existing = ContentMetadata.getContentLength(streamCache.getContentMetadata(cacheKey))
+            if (existing <= 0L) {
+                streamCache.applyContentMetadataMutations(
+                    cacheKey,
+                    ContentMetadataMutations.setContentLength(ContentMetadataMutations(), totalLength)
+                )
             }
         }
+    }
+
+    private fun probeAndPersistTotalLength(source: ResolvedMediaSource, offset: Long): Long {
+        val key = source.cacheKey
+        if (key.isBlank()) return -1L
+        val existing = runCatching {
+            ContentMetadata.getContentLength(streamCache.getContentMetadata(key))
+        }.getOrDefault(-1L)
+        if (existing > 0L) return existing
+        val hasCachedSpan = runCatching {
+            streamCache.getCachedBytes(key, offset.coerceAtLeast(0L), 1L) > 0L ||
+                streamCache.getCachedBytes(key, 0L, 1L) > 0L
+        }.getOrDefault(false)
+        if (!hasCachedSpan) return -1L
+        return runCatching {
+            val req = Request.Builder()
+                .url(source.uri.toString())
+                .header("Range", "bytes=0-0")
+                .apply {
+                    if (source.userAgent.isNotEmpty()) header("User-Agent", source.userAgent)
+                    if (source.referer.isNotEmpty()) header("Referer", source.referer)
+                }
+                .get()
+                .build()
+            bgHeadHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use -1L
+                val totalLen = resolveTotalContentLength(
+                    statusCode = resp.code,
+                    headers = resp.headers.toMultimap(),
+                    requestPosition = 0L,
+                    requestLength = 1L
+                )
+                if (totalLen > 0L) {
+                    persistStreamContentLength(key, totalLen)
+                }
+                totalLen
+            }
+        }.getOrDefault(-1L)
+    }
 
     private fun buildStreamCacheDataSourceFactory(
         source: ResolvedMediaSource,
         client: OkHttpClient = playbackHttpClient
-    ): CacheDataSource.Factory =
-        CacheDataSource.Factory()
+    ): CacheDataSource.Factory {
+        val upstreamFactory = DataSource.Factory {
+            val lastStatusCode = AtomicInteger(0)
+            // Place status capture outermost (index 0) so it observes the final status after Referer 403 retry.
+            val trackedClient = client.newBuilder().apply {
+                interceptors().add(0, okhttp3.Interceptor { chain ->
+                    val resp = chain.proceed(chain.request())
+                    lastStatusCode.set(resp.code)
+                    resp
+                })
+            }.build()
+            val delegate = OkHttpDataSource.Factory(trackedClient).apply {
+                if (source.userAgent.isNotEmpty()) setUserAgent(source.userAgent)
+                if (source.referer.isNotEmpty()) {
+                    setDefaultRequestProperties(mapOf("Referer" to source.referer))
+                }
+            }.createDataSource()
+            ContentLengthCapturingDataSource(
+                delegate = delegate,
+                lastStatusCode = lastStatusCode,
+                defaultCacheKey = source.cacheKey,
+                onContentLengthResolved = { key, totalLen ->
+                    persistStreamContentLength(key, totalLen)
+                }
+            )
+        }
+        return CacheDataSource.Factory()
             .setCache(streamCache)
             .setCacheWriteDataSinkFactory(
                 CacheDataSink.Factory()
                     .setCache(streamCache)
                     .setFragmentSize(STREAM_CACHE_FRAGMENT_BYTES)
             )
-            .setUpstreamDataSourceFactory(buildOkHttpDataSourceFactory(source, client))
+            .setUpstreamDataSourceFactory(upstreamFactory)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
 
     fun createPlaybackDataSourceFactory(
         source: ResolvedMediaSource,
@@ -589,7 +746,8 @@ class MediaCacheManager(
                 rawCacheKey = source.cacheKey,
                 key16 = key16,
                 planCache = cencPlanCache,
-                upstreamFactory = rawCacheFactory
+                upstreamFactory = rawCacheFactory,
+                recoverMissingLength = { offset -> probeAndPersistTotalLength(source, offset) }
             )
         }
         return rawCacheFactory
@@ -778,9 +936,14 @@ class MediaCacheManager(
         val contentLen = runCatching {
             ContentMetadata.getContentLength(streamCache.getContentMetadata(source.cacheKey))
         }.getOrDefault(-1L)
-        if (isStreamHeadSufficient(cached, contentLen, PRELOAD_MIN_CACHED_BYTES)) return true
         val verifiedUntil = verifiedStreamHeadKeys[source.cacheKey] ?: 0L
-        return verifiedUntil > System.currentTimeMillis() && cached > 8L * 1024L
+        return isStreamHeadReady(
+            cachedBytes = cached,
+            contentLength = contentLen,
+            isEncryptedStream = source.isEncryptedStream,
+            verifiedValid = verifiedUntil > System.currentTimeMillis(),
+            minCachedBytes = PRELOAD_MIN_CACHED_BYTES
+        )
     }
 
     private fun warmStreamingCencPlan(source: ResolvedMediaSource) {
@@ -791,7 +954,8 @@ class MediaCacheManager(
             val rawAdapter = CacheRawRangeDataSource(
                 uri = source.uri,
                 rawCacheKey = source.cacheKey,
-                upstreamFactory = buildStreamCacheDataSourceFactory(source, bgHeadHttpClient)
+                upstreamFactory = buildStreamCacheDataSourceFactory(source, bgHeadHttpClient),
+                recoverMissingLength = { offset -> probeAndPersistTotalLength(source, offset) }
             )
             CencStreamEngine(
                 cacheKey = source.cacheKey,
@@ -838,6 +1002,7 @@ class MediaCacheManager(
                 .setKey(cand.cacheKey)
                 .setPosition(0L)
                 .setLength(PRELOAD_HEAD_BYTES)
+                .setFlags(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
                 .build()
             var writerRef: CacheWriter? = null
             val unregisterWriter = registerActiveWriterCancel(cand.cacheKey) {
@@ -865,7 +1030,15 @@ class MediaCacheManager(
                     }
                     writer.cache()
                     val cached = streamCache.getCachedBytes(cand.cacheKey, 0L, PRELOAD_HEAD_BYTES)
-                    if (cached > 8L * 1024L) {
+                    var contentLen = ContentMetadata.getContentLength(streamCache.getContentMetadata(cand.cacheKey))
+                    if (cand.isEncryptedStream && contentLen <= 0L && cached > 8L * 1024L) {
+                        // Heal legacy cached heads that skipped upstream HTTP inside CacheWriter.
+                        contentLen = probeAndPersistTotalLength(cand, 0L)
+                    }
+                    val headOk = (!cand.isEncryptedStream || contentLen > 0L) &&
+                        (isStreamHeadSufficient(cached, contentLen, PRELOAD_MIN_CACHED_BYTES) ||
+                            (!cand.isEncryptedStream && contentLen <= 0L && cached > 8L * 1024L))
+                    if (headOk) {
                         verifiedStreamHeadKeys[cand.cacheKey] = System.currentTimeMillis() + RESOLVED_SOURCE_TTL_MS
                         true
                     } else {
@@ -924,19 +1097,30 @@ class MediaCacheManager(
                     if (targetGen >= 0L && seriesPreloadGeneration.get() != targetGen) break
                     val resolved = resolvePlayableSource(vid, quality, seriesId = seriesId, isBackground = true)
                     if (!resolved.isLocalFile && resolved.cacheKey.isNotEmpty()) {
-                        // Notify metadata immediately if foreground already needs this source, then warm head cache & moov plan.
                         if (isStreamHeadCached(resolved)) {
                             warmStreamingCencPlan(resolved)
                             onEpisodeReady?.invoke(vid, resolved)
                         } else {
-                            val ready = cacheStreamHeadWithFallback(
-                                source = resolved,
-                                cacheKeyToUpdate = key,
-                                shouldAbort = {
-                                    (targetGen >= 0L && seriesPreloadGeneration.get() != targetGen) ||
-                                        (shouldYieldBackgroundToForeground() && seriesPlayerActive)
+                            var ready: ResolvedMediaSource? = null
+                            for (attempt in 0 until 3) {
+                                if (targetGen >= 0L && seriesPreloadGeneration.get() != targetGen) break
+                                var abortedByYield = false
+                                ready = cacheStreamHeadWithFallback(
+                                    source = resolved,
+                                    cacheKeyToUpdate = key,
+                                    shouldAbort = {
+                                        val stale = targetGen >= 0L && seriesPreloadGeneration.get() != targetGen
+                                        val yieldNow = shouldYieldBackgroundToForeground() && seriesPlayerActive
+                                        if (!stale && yieldNow) abortedByYield = true
+                                        stale || yieldNow
+                                    }
+                                )
+                                if (ready != null || !abortedByYield || attempt == 2) break
+                                while ((seriesPlayerActive || foregroundResolveCount.get() > 0) && shouldYieldBackgroundToForeground()) {
+                                    if (targetGen >= 0L && seriesPreloadGeneration.get() != targetGen) break
+                                    delay(150L)
                                 }
-                            )
+                            }
                             if (ready != null) {
                                 onEpisodeReady?.invoke(vid, ready)
                             }
@@ -1080,6 +1264,7 @@ class MediaCacheManager(
                                 .setKey(cand.cacheKey.ifBlank { lockKey })
                                 .setPosition(0L)
                                 .setLength(androidx.media3.common.C.LENGTH_UNSET.toLong())
+                                .setFlags(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
                                 .build()
                             val len = ds.open(spec)
                             if (len > MAX_EPISODE_BYTES) error("单集文件过大")
@@ -1399,6 +1584,7 @@ class MediaCacheManager(
 
                             val mem = peekResolvedSource(vid, quality)
                             if (mem != null && !mem.isLocalFile && isStreamHeadCached(mem)) {
+                                warmStreamingCencPlan(mem)
                                 val latest = latestRollingPlan ?: planNow
                                 notifyIfImmediateNext(latest, sid, mem, detail, vid, cand.initialEpisodeIndex)
                                 continue

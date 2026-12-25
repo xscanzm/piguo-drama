@@ -12,13 +12,17 @@ import io.github.hongguo.mobile.core.CencPlanCache
 import io.github.hongguo.mobile.core.CencStreamEngine
 import io.github.hongguo.mobile.core.RawRangeDataSource
 
+internal fun shouldRecoverMissingLength(remainingLength: Long, requestLength: Long): Boolean =
+    remainingLength <= 0L && requestLength < 0L
+
 @OptIn(UnstableApi::class)
 internal class CacheRawRangeDataSource(
     private val uri: Uri,
     private val rawCacheKey: String,
     private val requestHeaders: Map<String, String> = emptyMap(),
     private val flags: Int = 0,
-    private val upstreamFactory: DataSource.Factory
+    private val upstreamFactory: DataSource.Factory,
+    private val recoverMissingLength: ((offset: Long) -> Long)? = null
 ) : RawRangeDataSource {
     var activeDataSource: DataSource? = null
         private set
@@ -33,9 +37,24 @@ internal class CacheRawRangeDataSource(
             .setPosition(offset)
             .setLength(if (length < 0L) C.LENGTH_UNSET.toLong() else length)
             .setHttpRequestHeaders(requestHeaders)
-            .setFlags(flags)
+            .setFlags(flags or DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
             .build()
-        return underlying.open(spec)
+        val rem = underlying.open(spec)
+        val recover = recoverMissingLength
+        if (shouldRecoverMissingLength(rem, length) && recover != null) {
+            close()
+            val recoveredTotal = runCatching { recover(offset) }.getOrDefault(-1L)
+            if (recoveredTotal > 0L) {
+                if (recoveredTotal <= offset) {
+                    return 0L
+                }
+                val retryDs = upstreamFactory.createDataSource()
+                activeDataSource = retryDs
+                return retryDs.open(spec)
+            }
+            return rem
+        }
+        return rem
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
@@ -57,17 +76,19 @@ class StreamingCencDataSource(
     private val rawCacheKey: String,
     private val key16: ByteArray,
     private val planCache: CencPlanCache,
-    private val upstreamFactory: DataSource.Factory
+    private val upstreamFactory: DataSource.Factory,
+    private val recoverMissingLength: ((offset: Long) -> Long)? = null
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
         private val rawCacheKey: String,
         private val key16: ByteArray,
         private val planCache: CencPlanCache,
-        private val upstreamFactory: DataSource.Factory
+        private val upstreamFactory: DataSource.Factory,
+        private val recoverMissingLength: ((offset: Long) -> Long)? = null
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
-            StreamingCencDataSource(rawCacheKey, key16, planCache, upstreamFactory)
+            StreamingCencDataSource(rawCacheKey, key16, planCache, upstreamFactory, recoverMissingLength)
     }
 
     private var activeDataSpec: DataSpec? = null
@@ -84,7 +105,8 @@ class StreamingCencDataSource(
             rawCacheKey = rawCacheKey,
             requestHeaders = dataSpec.httpRequestHeaders,
             flags = dataSpec.flags,
-            upstreamFactory = upstreamFactory
+            upstreamFactory = upstreamFactory,
+            recoverMissingLength = recoverMissingLength
         )
         rawAdapter = adapter
 

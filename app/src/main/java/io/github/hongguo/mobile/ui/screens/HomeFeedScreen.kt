@@ -385,6 +385,7 @@ private class HomeFeedRuntimeState(
     val autoRecoveredSeries = mutableStateMapOf<String, Int>()
     val forceDownloadSeries = mutableStateMapOf<String, Boolean>()
     var curBufferedAheadMs by mutableLongStateOf(0L)
+    var curBufferedToEnd by mutableStateOf(false)
     var feedLoadJob: Job? = null
     var feedLoadSeq: Int = 0
     val busOwnerId: String = "home_feed_${System.nanoTime()}"
@@ -758,6 +759,9 @@ fun HomeFeedScreen(
                     livePositionMs = state.livePositions[drama.seriesId],
                     onBufferedAheadUpdate = { ahead ->
                         if (isPageActive) state.curBufferedAheadMs = ahead
+                    },
+                    onBufferedToEndChange = { toEnd ->
+                        if (isPageActive) state.curBufferedToEnd = toEnd
                     },
                     onSwipePrevDrama = if (page > 0) {
                         {
@@ -1399,6 +1403,7 @@ private fun HomeFeedPlaybackEffects(
         overlay.isCurFeedUserPaused = false
         overlay.isCurFeedPlaying = false
         state.curBufferedAheadMs = 0L
+        state.curBufferedToEnd = false
         container.mediaCache.setActiveForegroundSeries(if (isRouteVisible) curPageSeriesId else null)
     }
 
@@ -1410,7 +1415,8 @@ private fun HomeFeedPlaybackEffects(
         curFeedState?.loading,
         curFeedState?.media?.isLocalFile,
         curFeedState?.error,
-        state.curBufferedAheadMs
+        state.curBufferedAheadMs,
+        state.curBufferedToEnd
     ) {
         val foregroundReady = !isRouteVisible ||
             curPageSeriesId == null ||
@@ -1421,7 +1427,8 @@ private fun HomeFeedPlaybackEffects(
                 isUserPaused = overlay.isCurFeedUserPaused,
                 isLocalFile = curFeedState?.media?.isLocalFile == true,
                 firstFrameRendered = overlay.isCurFeedPlaying,
-                bufferedAheadMs = state.curBufferedAheadMs
+                bufferedAheadMs = state.curBufferedAheadMs,
+                isBufferedToEnd = state.curBufferedToEnd
             )
         container.mediaCache.setForegroundPlaybackReady(foregroundReady)
     }
@@ -1734,6 +1741,7 @@ private fun HomeFeedPagerPage(
     canAutoRecover: Boolean,
     livePositionMs: Long?,
     onBufferedAheadUpdate: ((Long) -> Unit)? = null,
+    onBufferedToEndChange: ((Boolean) -> Unit)? = null,
     onSwipePrevDrama: (() -> Unit)? = null,
     onSwipeNextDrama: (() -> Unit)? = null,
     onAutoRecover: () -> Unit,
@@ -1765,6 +1773,7 @@ private fun HomeFeedPagerPage(
             coverUrl = epState.detail?.cover?.ifEmpty { drama.cover } ?: drama.cover,
             isActive = isPageActive,
             onBufferedAheadUpdate = onBufferedAheadUpdate,
+            onBufferedToEndChange = onBufferedToEndChange,
             enableFullscreenEpisodeSwipe = true,
             onSwipePrevEpisode = onSwipePrevDrama,
             onSwipeNextEpisode = onSwipeNextDrama,

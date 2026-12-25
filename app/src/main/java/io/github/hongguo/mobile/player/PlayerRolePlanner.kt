@@ -7,9 +7,10 @@ internal fun isForegroundSafeToPreload(
     isUserPaused: Boolean,
     isLocalFile: Boolean,
     firstFrameRendered: Boolean,
-    bufferedAheadMs: Long
+    bufferedAheadMs: Long,
+    isBufferedToEnd: Boolean = false
 ): Boolean {
     if (isUserPaused || hasError || isLocalFile) return true
     if (isLoading) return false
-    return firstFrameRendered && bufferedAheadMs >= 3_500L
+    return firstFrameRendered && (isBufferedToEnd || bufferedAheadMs >= 3_500L)
 }

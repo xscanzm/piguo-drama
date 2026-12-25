@@ -3,6 +3,10 @@ package io.github.hongguo.mobile.core
 
 import io.github.hongguo.mobile.player.attachPlaybackRefererRetry
 import io.github.hongguo.mobile.player.isForegroundSafeToPreload
+import io.github.hongguo.mobile.player.isStreamHeadReady
+import io.github.hongguo.mobile.player.parseContentRangeTotalLength
+import io.github.hongguo.mobile.player.resolveTotalContentLength
+import io.github.hongguo.mobile.player.shouldRecoverMissingLength
 import io.github.hongguo.mobile.ui.components.FullscreenEpisodeSwipeAction
 import io.github.hongguo.mobile.ui.components.FullscreenVerticalZone
 import io.github.hongguo.mobile.ui.components.resolveFullscreenVerticalSwipeAction
@@ -616,6 +620,87 @@ class StreamingCencAndStandbyTest {
         assertTrue(isForegroundSafeToPreload(isLoading = true, hasError = false, isUserPaused = true, isLocalFile = false, firstFrameRendered = false, bufferedAheadMs = 0L))
         assertTrue(isForegroundSafeToPreload(isLoading = false, hasError = true, isUserPaused = false, isLocalFile = false, firstFrameRendered = false, bufferedAheadMs = 0L))
         assertTrue(isForegroundSafeToPreload(isLoading = false, hasError = false, isUserPaused = false, isLocalFile = true, firstFrameRendered = false, bufferedAheadMs = 0L))
+        // Near end of episode when buffered to EOF, preload must remain enabled even with < 3.5s left.
+        assertTrue(isForegroundSafeToPreload(isLoading = false, hasError = false, isUserPaused = false, isLocalFile = false, firstFrameRendered = true, bufferedAheadMs = 800L, isBufferedToEnd = true))
+        assertFalse(isForegroundSafeToPreload(isLoading = true, hasError = false, isUserPaused = false, isLocalFile = false, firstFrameRendered = true, bufferedAheadMs = 0L, isBufferedToEnd = true))
+    }
+
+    @Test
+    fun streamCacheLengthResolutionAndHeadReadiness_preventMissingExoLenRegression() {
+        assertEquals(10_496_954L, parseContentRangeTotalLength("bytes 0-2097151/10496954"))
+        assertEquals(10_496_954L, parseContentRangeTotalLength("bytes 0-0/10496954"))
+        assertEquals(10_496_954L, parseContentRangeTotalLength("bytes */10496954"))
+        assertEquals(-1L, parseContentRangeTotalLength("bytes 0-2097151/*"))
+        assertEquals(-1L, parseContentRangeTotalLength(""))
+        assertEquals(-1L, parseContentRangeTotalLength(null))
+
+        // Bounded 206 preload request must capture document total length from Content-Range (case-insensitive)
+        assertEquals(
+            10_496_954L,
+            resolveTotalContentLength(
+                statusCode = 206,
+                headers = mapOf("content-range" to listOf("bytes 0-2097151/10496954"), "content-length" to listOf("2097152")),
+                requestPosition = 0L,
+                requestLength = 2_097_152L
+            )
+        )
+        // Broken 206 missing Content-Range must NEVER treat partial Content-Length as full document length
+        assertEquals(
+            -1L,
+            resolveTotalContentLength(
+                statusCode = 206,
+                headers = mapOf("Content-Length" to listOf("2097152")),
+                requestPosition = 0L,
+                requestLength = 2_097_152L
+            )
+        )
+        // 200 OK from offset 0 carries exact total length even if shorter than requested head bytes
+        assertEquals(
+            800_000L,
+            resolveTotalContentLength(
+                statusCode = 200,
+                headers = mapOf("Content-Length" to listOf("800000")),
+                requestPosition = 0L,
+                requestLength = 2_097_152L
+            )
+        )
+        // Non-zero offset without Content-Range must not corrupt total length
+        assertEquals(
+            -1L,
+            resolveTotalContentLength(
+                statusCode = 200,
+                headers = mapOf("Content-Length" to listOf("500000")),
+                requestPosition = 1024L,
+                requestLength = -1L
+            )
+        )
+        // Unbounded request from offset 0 with unknown status code falls back cleanly to Content-Length
+        assertEquals(
+            9_000_000L,
+            resolveTotalContentLength(
+                statusCode = 0,
+                headers = mapOf("Content-Length" to listOf("9000000")),
+                requestPosition = 0L,
+                requestLength = -1L
+            )
+        )
+
+        // Encrypted streams without exo_len (contentLength <= 0) must NEVER be considered head-ready
+        assertFalse(isStreamHeadReady(cachedBytes = 2_097_152L, contentLength = -1L, isEncryptedStream = true, verifiedValid = true))
+        assertFalse(isStreamHeadReady(cachedBytes = 2_097_152L, contentLength = 0L, isEncryptedStream = true, verifiedValid = true))
+        // Partial canceled encrypted head must NOT be treated as ready even if verifiedValid is true
+        assertFalse(isStreamHeadReady(cachedBytes = 100_000L, contentLength = 10_496_954L, isEncryptedStream = true, verifiedValid = true))
+        // Sufficient encrypted head or complete short encrypted file IS ready
+        assertTrue(isStreamHeadReady(cachedBytes = 512L * 1024L, contentLength = 10_496_954L, isEncryptedStream = true, verifiedValid = false))
+        assertTrue(isStreamHeadReady(cachedBytes = 300_000L, contentLength = 300_000L, isEncryptedStream = true, verifiedValid = false))
+        // Plain stream with unknown total length may rely on verifiedValid > 8KB
+        assertTrue(isStreamHeadReady(cachedBytes = 16_384L, contentLength = -1L, isEncryptedStream = false, verifiedValid = true))
+        assertFalse(isStreamHeadReady(cachedBytes = 16_384L, contentLength = -1L, isEncryptedStream = false, verifiedValid = false))
+
+        assertTrue(shouldRecoverMissingLength(remainingLength = -1L, requestLength = -1L))
+        assertTrue(shouldRecoverMissingLength(remainingLength = 0L, requestLength = -1L))
+        assertFalse(shouldRecoverMissingLength(remainingLength = 10_000L, requestLength = -1L))
+        assertFalse(shouldRecoverMissingLength(remainingLength = -1L, requestLength = 1024L))
     }
 
     @Test
@@ -828,6 +913,24 @@ class StreamingCencAndStandbyTest {
             }
             seekEngine.close()
             assertArrayEquals("Live CDN sample decryption mismatch!", expectedPlain, streamedSample)
+            // Verify bounded head preload and bytes=0-0 probe both resolve exact totalLen for streamCache exo_len
+            for (rangeHeader in listOf("bytes=0-2097151", "bytes=0-0")) {
+                val probeReq = Request.Builder().url(variant.url).header("Range", rangeHeader).apply {
+                    if (variant.userAgent.isNotBlank()) header("User-Agent", variant.userAgent)
+                    if (variant.referer.isNotBlank()) header("Referer", variant.referer)
+                }.get().build()
+                val reqLen = if (rangeHeader == "bytes=0-0") 1L else 2_097_152L
+                http.newCall(probeReq).execute().use { resp ->
+                    assertTrue("Expected 2xx for Range $rangeHeader, got ${resp.code}", resp.isSuccessful)
+                    val resolvedTotal = resolveTotalContentLength(
+                        statusCode = resp.code,
+                        headers = resp.headers.toMultimap(),
+                        requestPosition = 0L,
+                        requestLength = reqLen
+                    )
+                    assertEquals("Total length mismatch for Range $rangeHeader (code=${resp.code}, cr=${resp.header("Content-Range")})", totalLen, resolvedTotal)
+                }
+            }
             println("LIVE_STREAM_CENC_PASS openMs=$openMs openReadsBytes=${raw.bytesRead} totalLen=$totalLen spans=${plan.sampleOffsets.size}")
         } finally {
             tmpDir.deleteRecursively()
