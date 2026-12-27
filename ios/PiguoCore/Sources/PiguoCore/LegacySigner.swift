@@ -566,7 +566,9 @@ public enum LegacySigner {
         encoded[0] = UInt8(((~last) &+ first) & 0xFF)
         encoded[1] = UInt8(((Int(encoded[0]) ^ Int(encoded[encoded.count - 1]) ^ 254) &+ Int(encoded[1])) & 0xFF)
         let e1 = Int(encoded[1])
-        encoded[2] = UInt8((Int(encoded[2]) &+ ((last &- first) ^ (((e1 << 3) | (e1 >> 5)) & 255) ^ 2)) & 0xFF)
+        let rotE1 = ((e1 << 3) | (e1 >> 5)) & 255
+        let mix2 = (last &- first) ^ rotE1 ^ 2
+        encoded[2] = UInt8((Int(encoded[2]) &+ mix2) & 0xFF)
         if encoded.count > 4 {
             for i in 0..<(encoded.count - 4) {
                 let e2 = Int(encoded[i + 2])
@@ -723,7 +725,7 @@ public enum LegacySigner {
         values: [(String, String)],
         payloadJson: String? = nil,
         host: String = "api5-normal-sinfonlineb.fqnovel.com",
-        cookieHeader: String? = null,
+        cookieHeader: String? = nil,
         identity: DeviceIdentity? = nil
     ) throws -> MetadataSignedRequest {
         let body = payloadJson.map { Array($0.utf8) }

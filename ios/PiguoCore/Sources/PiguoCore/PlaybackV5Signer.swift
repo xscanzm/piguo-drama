@@ -279,7 +279,11 @@ public enum PlaybackV5Signer {
                 for j in 0..<8 {
                     let at = i * 8 + j
                     let o = Int(output[at])
-                    output[at] = UInt8(((o & ~(1 << wire[j])) | (((k >> compact[j]) & 1) << wire[j])) & 0xFF)
+                    let wShift = wire[j]
+                    let clearMask = ~(1 << wShift)
+                    let bitVal = (k >> compact[j]) & 1
+                    let inserted = bitVal << wShift
+                    output[at] = UInt8(((o & clearMask) | inserted) & 0xFF)
                 }
             }
             return ByteHelpers.concat([key[31]], output)
@@ -302,7 +306,9 @@ public enum PlaybackV5Signer {
         encoded[0] = UInt8(((~last) &+ first) & 0xFF)
         encoded[1] = UInt8(((Int(encoded[0]) ^ Int(encoded[encoded.count - 1]) ^ 254) &+ Int(encoded[1])) & 0xFF)
         let e1 = Int(encoded[1])
-        encoded[2] = UInt8((Int(encoded[2]) &+ ((last &- first) ^ (((e1 << 3) | (e1 >> 5)) & 255) ^ 2)) & 0xFF)
+        let rotE1 = ((e1 << 3) | (e1 >> 5)) & 255
+        let mix2 = (last &- first) ^ rotE1 ^ 2
+        encoded[2] = UInt8((Int(encoded[2]) &+ mix2) & 0xFF)
         if encoded.count > 4 {
             for i in 0..<(encoded.count - 4) {
                 let e2 = Int(encoded[i + 2])

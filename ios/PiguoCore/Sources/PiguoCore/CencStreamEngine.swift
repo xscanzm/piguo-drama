@@ -388,12 +388,15 @@ public final class CencStreamEngine {
 
         while boxOff + 8 <= totalLen && steps < Self.maxHeaderBoxSteps {
             steps += 1
-            if !(try readFullyInto(&hdrBuf, offset: 0, length: 8)) { break }
+            let gotHdr = try readFullyInto(&hdrBuf, offset: 0, length: 8)
+            if !gotHdr { break }
             var size = Mp4CencDecryptor.readU32(hdrBuf, 0)
             let typ = Mp4CencDecryptor.asciiType(hdrBuf, 4)
             var hdr = 8
             if size == 1 {
-                if boxOff + 16 > totalLen || !(try readFullyInto(&hdrBuf, offset: 8, length: 8)) { break }
+                if boxOff + 16 > totalLen { break }
+                let gotExt = try readFullyInto(&hdrBuf, offset: 8, length: 8)
+                if !gotExt { break }
                 size = Mp4CencDecryptor.readU64(hdrBuf, 8)
                 hdr = 16
             } else if size == 0 {
@@ -408,7 +411,8 @@ public final class CencStreamEngine {
                 }
                 var moovBytes = [UInt8](repeating: 0, count: Int(size))
                 moovBytes.replaceSubrange(0..<hdr, with: hdrBuf[0..<hdr])
-                if !(try readFullyInto(&moovBytes, offset: hdr, length: moovBytes.count - hdr)) {
+                let gotMoov = try readFullyInto(&moovBytes, offset: hdr, length: moovBytes.count - hdr)
+                if !gotMoov {
                     closeRawQuietly()
                     throw PiguoError.message("读取 MP4 moov 索引意外结束")
                 }
@@ -434,12 +438,14 @@ public final class CencStreamEngine {
             }
             if prefixContiguous && boxOff + size <= Self.smallPrefixLimit {
                 var body = [UInt8](repeating: 0, count: Int(bodyLen))
-                if !(try readFullyInto(&body, offset: 0, length: body.count)) { break }
+                let gotBody = try readFullyInto(&body, offset: 0, length: body.count)
+                if !gotBody { break }
                 prefixBytes.append(contentsOf: hdrBuf[0..<hdr])
                 prefixBytes.append(contentsOf: body)
             } else {
                 prefixContiguous = false
-                if !(try drainExact(bodyLen)) { break }
+                let drained = try drainExact(bodyLen)
+                if !drained { break }
             }
             boxOff += size
         }
@@ -467,7 +473,8 @@ public final class CencStreamEngine {
             var size = ok ? Mp4CencDecryptor.readU32(hdrBuf, 0) : 0
             let typ = ok ? Mp4CencDecryptor.asciiType(hdrBuf, 4) : ""
             if ok && size == 1 && probeLen >= 16 {
-                if !(try readFullyInto(&hdrBuf, offset: 8, length: 8)) {
+                let gotExtTail = try readFullyInto(&hdrBuf, offset: 8, length: 8)
+                if !gotExtTail {
                     closeRawQuietly(); break
                 }
                 size = Mp4CencDecryptor.readU64(hdrBuf, 8)
