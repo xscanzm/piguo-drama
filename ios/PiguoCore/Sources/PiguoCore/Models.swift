@@ -549,6 +549,18 @@ public struct WatchHistoryEntry: Codable, Equatable, Identifiable, Sendable {
         self.durationMs = durationMs
         self.updatedAt = updatedAt
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        seriesId = try c.decode(String.self, forKey: .seriesId)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        cover = try c.decodeIfPresent(String.self, forKey: .cover) ?? ""
+        totalEpisodes = try c.decodeIfPresent(Int.self, forKey: .totalEpisodes) ?? 0
+        lastEpisodeIndex = try c.decodeIfPresent(Int.self, forKey: .lastEpisodeIndex) ?? 1
+        positionMs = try c.decodeIfPresent(Int64.self, forKey: .positionMs) ?? 0
+        durationMs = try c.decodeIfPresent(Int64.self, forKey: .durationMs) ?? 0
+        updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? ByteHelpers.nowMs()
+    }
 }
 
 public struct FavoriteEntry: Codable, Equatable, Identifiable, Sendable {
@@ -583,6 +595,19 @@ public struct FavoriteEntry: Codable, Equatable, Identifiable, Sendable {
         self.lastKnownEpisodes = lastKnownEpisodes
         self.hasNewUpdate = hasNewUpdate
         self.lastCheckedAtMs = lastCheckedAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        seriesId = try c.decode(String.self, forKey: .seriesId)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        cover = try c.decodeIfPresent(String.self, forKey: .cover) ?? ""
+        totalEpisodes = try c.decodeIfPresent(Int.self, forKey: .totalEpisodes) ?? 0
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        addedAt = try c.decodeIfPresent(Int64.self, forKey: .addedAt) ?? ByteHelpers.nowMs()
+        lastKnownEpisodes = try c.decodeIfPresent(Int.self, forKey: .lastKnownEpisodes) ?? 0
+        hasNewUpdate = try c.decodeIfPresent(Bool.self, forKey: .hasNewUpdate) ?? false
+        lastCheckedAtMs = try c.decodeIfPresent(Int64.self, forKey: .lastCheckedAtMs) ?? 0
     }
 }
 
@@ -721,6 +746,13 @@ public struct FeedPreferences: Codable, Equatable, Sendable {
         self.dislikedTags = dislikedTags
         self.dislikedRecFilters = dislikedRecFilters
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        dislikedSeriesIds = try c.decodeIfPresent([String].self, forKey: .dislikedSeriesIds) ?? []
+        dislikedTags = try c.decodeIfPresent([String].self, forKey: .dislikedTags) ?? []
+        dislikedRecFilters = try c.decodeIfPresent([String].self, forKey: .dislikedRecFilters) ?? []
+    }
 }
 
 public struct SeenFeedEntry: Codable, Equatable, Sendable {
@@ -760,6 +792,17 @@ public struct LocalBackupSnapshot: Codable, Equatable, Sendable {
         self.favorites = favorites
         self.feedPreferences = feedPreferences
         self.searchHistory = searchHistory
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        exportedAtMs = try c.decodeIfPresent(Int64.self, forKey: .exportedAtMs) ?? ByteHelpers.nowMs()
+        settings = try c.decodeIfPresent(UserSettings.self, forKey: .settings) ?? UserSettings()
+        history = try c.decodeIfPresent([WatchHistoryEntry].self, forKey: .history) ?? []
+        favorites = try c.decodeIfPresent([FavoriteEntry].self, forKey: .favorites) ?? []
+        feedPreferences = try c.decodeIfPresent(FeedPreferences.self, forKey: .feedPreferences) ?? FeedPreferences()
+        searchHistory = try c.decodeIfPresent([String].self, forKey: .searchHistory) ?? []
     }
 }
 
