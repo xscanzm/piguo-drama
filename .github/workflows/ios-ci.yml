@@ -1,0 +1,76 @@
+name: iPad / iOS Build (Unsigned IPA)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-ci.yml"
+  pull_request:
+    branches: [ main ]
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-ci.yml"
+  workflow_dispatch:
+
+jobs:
+  test-and-build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode and Swift versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run PiguoCore Swift unit & parity tests
+        working-directory: ios/PiguoCore
+        run: swift test
+
+      - name: Install XcodeGen and generate Xcode project
+        working-directory: ios
+        run: |
+          which xcodegen || brew install xcodegen
+          xcodegen generate
+
+      - name: Build arm64 iOS/iPadOS Release (unsigned)
+        run: |
+          xcodebuild \
+            -project ios/PiguoDrama.xcodeproj \
+            -scheme PiguoDrama \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            -derivedDataPath ios/build/DerivedData \
+            clean build
+
+      - name: Package and verify unsigned IPA
+        run: |
+          APP_PATH="ios/build/DerivedData/Build/Products/Release-iphoneos/PiguoDrama.app"
+          test -d "$APP_PATH"
+          rm -rf dist Payload
+          mkdir -p dist Payload
+          cp -R "$APP_PATH" Payload/PiguoDrama.app
+          echo "Binary info:"
+          file Payload/PiguoDrama.app/PiguoDrama
+          plutil -lint Payload/PiguoDrama.app/Info.plist
+          IPA_PATH="dist/PiguoDrama-iPad-v1.7.8-unsigned.ipa"
+          zip -r -y -q "$IPA_PATH" Payload
+          ls -lh "$IPA_PATH"
+          echo "IPA size: $(stat -f%z "$IPA_PATH") bytes"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PiguoDrama-iPad-unsigned-ipa
+          path: dist/PiguoDrama-iPad-v1.7.8-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error

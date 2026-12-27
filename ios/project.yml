@@ -1,0 +1,43 @@
+name: PiguoDrama
+options:
+  bundleIdPrefix: io.github.hongguo
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+packages:
+  PiguoCore:
+    path: PiguoCore
+targets:
+  PiguoDrama:
+    type: application
+    platform: iOS
+    sources:
+      - path: PiguoApp
+        excludes:
+          - "Info.plist"
+          - "Assets.xcassets"
+    resources:
+      - path: PiguoApp/Assets.xcassets
+    dependencies:
+      - package: PiguoCore
+        product: PiguoCore
+    settings:
+      base:
+        PRODUCT_NAME: PiguoDrama
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.hongguo.ipad
+        GENERATE_INFOPLIST_FILE: "NO"
+        INFOPLIST_FILE: PiguoApp/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.9"
+        MARKETING_VERSION: "1.7.8"
+        CURRENT_PROJECT_VERSION: "28"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_BITCODE: "NO"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
+    scheme:
+      build:
+        targets:
+          PiguoDrama: all
