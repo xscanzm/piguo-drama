@@ -339,7 +339,7 @@ final class PiguoCoreParityTests: XCTestCase {
         XCTAssertNotEqual(reranked.first?.displayTags.first, "甜宠")
 
         // Public matchesAnyDislikedTag checks tags, displayTags, categoryNames case-insensitively with trim
-        let sample = DramaSummary(seriesId: "9", title: "测试", tags: [" Romance "], displayTags: ["甜宠"], categoryNames: ["都市"])
+        let sample = DramaSummary(seriesId: "9", title: "测试", tags: [" Romance "], categoryNames: ["都市"], displayTags: ["甜宠"])
         XCTAssertTrue(HomeFeedPolicy.matchesAnyDislikedTag(sample, Set(["romance"])))
         XCTAssertTrue(HomeFeedPolicy.matchesAnyDislikedTag(sample, Set([" 甜宠 "])))
         XCTAssertTrue(HomeFeedPolicy.matchesAnyDislikedTag(sample, Set(["都市"])))
