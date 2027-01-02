@@ -113,8 +113,8 @@ class SeenFeedStore(
             } else {
                 normalizedIncomingTier
             }
-            val mergedSeenAt = if (prev != null && prevTier == TIER_COMPLETED && normalizedIncomingTier != TIER_COMPLETED) {
-                maxOf(prev.seenAt, nowMs)
+            val mergedSeenAt = if (prev != null && prevTier != null && tierRank(prevTier) > tierRank(normalizedIncomingTier)) {
+                prev.seenAt
             } else {
                 nowMs
             }

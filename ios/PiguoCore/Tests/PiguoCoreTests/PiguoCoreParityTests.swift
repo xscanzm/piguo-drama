@@ -275,9 +275,9 @@ final class PiguoCoreParityTests: XCTestCase {
 
         // feedEntryIds ascending order with overwritten e2_new and preserved e4
         let entryIds = store.recentSeenFeedEntryIds(limit: 10)
-        XCTAssertEqual(entryIds, ["e1", "e3", "e2_new", "e4"])
-        XCTAssertEqual(store.recentSeenFeedEntryIds(limit: 2), ["e2_new", "e4"])
-        XCTAssertEqual(store.recentSeenSeriesIds(limit: 2), ["s_watched", "s_done"])
+        XCTAssertEqual(entryIds, ["e1", "e3", "e4", "e2_new"])
+        XCTAssertEqual(store.recentSeenFeedEntryIds(limit: 2), ["e4", "e2_new"])
+        XCTAssertEqual(store.recentSeenSeriesIds(limit: 2), ["s_done", "s_watched"])
 
         store.flushSeenFeed()
         store.clearSeenFeed()

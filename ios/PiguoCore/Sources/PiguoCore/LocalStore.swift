@@ -345,8 +345,8 @@ public final class LocalStore: ObservableObject {
             mergedTier = incomingTier
         }
         let mergedSeenAt: Int64
-        if let p = prev, prevTier == Self.tierCompleted && incomingTier != Self.tierCompleted {
-            mergedSeenAt = max(p.seenAt, nowMs)
+        if let p = prev, let pt = prevTier, Self.tierRank(pt) > Self.tierRank(incomingTier) {
+            mergedSeenAt = p.seenAt
         } else {
             mergedSeenAt = nowMs
         }
