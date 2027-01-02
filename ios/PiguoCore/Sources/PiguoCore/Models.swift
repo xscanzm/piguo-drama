@@ -50,6 +50,7 @@ public struct WebFeedRateLimitError: Error, LocalizedError {
 
 public enum CatalogCategory: String, CaseIterable, Identifiable, Codable, Sendable {
     case hotDrama = "hot-drama"
+    case newDrama = "new-drama-rank"
     case realDrama = "real-drama"
     case comicDrama = "comic-drama"
     case aiDrama = "ai-drama"
@@ -63,6 +64,7 @@ public enum CatalogCategory: String, CaseIterable, Identifiable, Codable, Sendab
     public var label: String {
         switch self {
         case .hotDrama: return "热播总榜"
+        case .newDrama: return "新剧榜"
         case .realDrama: return "短剧"
         case .comicDrama: return "漫剧"
         case .aiDrama: return "AI剧"
@@ -74,7 +76,7 @@ public enum CatalogCategory: String, CaseIterable, Identifiable, Codable, Sendab
 
     public var isRanking: Bool {
         switch self {
-        case .hotDrama, .hotReal, .hotComic, .hotAi: return true
+        case .hotDrama, .newDrama, .hotReal, .hotComic, .hotAi: return true
         case .realDrama, .comicDrama, .aiDrama: return false
         }
     }
@@ -262,6 +264,8 @@ public struct DramaSummary: Codable, Equatable, Identifiable, Sendable {
     public var officialRating: Float? = nil
     public var platformScore: Float? = nil
     public var feedEntryId: String = ""
+    public var genreCode: Int = 0
+    public var artStyle: String = ""
 
     public init(
         seriesId: String,
@@ -287,7 +291,9 @@ public struct DramaSummary: Codable, Equatable, Identifiable, Sendable {
         isNewTag: Bool = false,
         officialRating: Float? = nil,
         platformScore: Float? = nil,
-        feedEntryId: String = ""
+        feedEntryId: String = "",
+        genreCode: Int = 0,
+        artStyle: String = ""
     ) {
         self.seriesId = seriesId
         self.title = title
@@ -313,6 +319,38 @@ public struct DramaSummary: Codable, Equatable, Identifiable, Sendable {
         self.officialRating = officialRating
         self.platformScore = platformScore
         self.feedEntryId = feedEntryId
+        self.genreCode = genreCode
+        self.artStyle = artStyle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        seriesId = try c.decode(String.self, forKey: .seriesId)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        cover = try c.decodeIfPresent(String.self, forKey: .cover) ?? ""
+        episodeCount = try c.decodeIfPresent(Int.self, forKey: .episodeCount) ?? 0
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        rank = try c.decodeIfPresent(Int.self, forKey: .rank)
+        heat = try c.decodeIfPresent(String.self, forKey: .heat) ?? ""
+        episodeLabel = try c.decodeIfPresent(String.self, forKey: .episodeLabel) ?? ""
+        initialVid = try c.decodeIfPresent(String.self, forKey: .initialVid) ?? ""
+        initialEpisodeIndex = try c.decodeIfPresent(Int.self, forKey: .initialEpisodeIndex) ?? 1
+        recommendInfo = try c.decodeIfPresent(String.self, forKey: .recommendInfo) ?? ""
+        recFilterInfo = try c.decodeIfPresent(String.self, forKey: .recFilterInfo) ?? ""
+        followedCount = try c.decodeIfPresent(Int64.self, forKey: .followedCount) ?? 0
+        seriesPlayCount = try c.decodeIfPresent(Int64.self, forKey: .seriesPlayCount) ?? 0
+        quality = try c.decodeIfPresent(DramaQualityReport.self, forKey: .quality)
+        categoryNames = try c.decodeIfPresent([String].self, forKey: .categoryNames) ?? []
+        displayTags = try c.decodeIfPresent([String].self, forKey: .displayTags) ?? []
+        gender = try c.decodeIfPresent(Int.self, forKey: .gender) ?? -1
+        createTimeSec = try c.decodeIfPresent(Int64.self, forKey: .createTimeSec) ?? 0
+        isNewTag = try c.decodeIfPresent(Bool.self, forKey: .isNewTag) ?? false
+        officialRating = try c.decodeIfPresent(Float.self, forKey: .officialRating)
+        platformScore = try c.decodeIfPresent(Float.self, forKey: .platformScore)
+        feedEntryId = try c.decodeIfPresent(String.self, forKey: .feedEntryId) ?? ""
+        genreCode = try c.decodeIfPresent(Int.self, forKey: .genreCode) ?? 0
+        artStyle = try c.decodeIfPresent(String.self, forKey: .artStyle) ?? ""
     }
 }
 
@@ -759,11 +797,30 @@ public struct SeenFeedEntry: Codable, Equatable, Sendable {
     public var seriesId: String
     public var recFilterInfo: String = ""
     public var seenAt: Int64 = ByteHelpers.nowMs()
+    public var feedEntryId: String = ""
+    public var tier: String = ""
 
-    public init(seriesId: String, recFilterInfo: String = "", seenAt: Int64 = ByteHelpers.nowMs()) {
+    public init(
+        seriesId: String,
+        recFilterInfo: String = "",
+        seenAt: Int64 = ByteHelpers.nowMs(),
+        feedEntryId: String = "",
+        tier: String = ""
+    ) {
         self.seriesId = seriesId
         self.recFilterInfo = recFilterInfo
         self.seenAt = seenAt
+        self.feedEntryId = feedEntryId
+        self.tier = tier
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        seriesId = try c.decode(String.self, forKey: .seriesId)
+        recFilterInfo = try c.decodeIfPresent(String.self, forKey: .recFilterInfo) ?? ""
+        seenAt = try c.decodeIfPresent(Int64.self, forKey: .seenAt) ?? ByteHelpers.nowMs()
+        feedEntryId = try c.decodeIfPresent(String.self, forKey: .feedEntryId) ?? ""
+        tier = try c.decodeIfPresent(String.self, forKey: .tier) ?? ""
     }
 }
 

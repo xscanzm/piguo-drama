@@ -37,7 +37,8 @@ public enum LegacySigner {
         "api5-normal-sinfonlinec.fqnovel.com",
         "api5-normal-lf.fqnovel.com",
         "api5-normal-hl.fqnovel.com",
-        "api5-normal-lq.fqnovel.com"
+        "api5-normal-lq.fqnovel.com",
+        "api3-normal-hl.fqnovel.com"
     ]
 
     public static let videoTabHosts = [
@@ -906,7 +907,9 @@ public enum LegacySigner {
             "x-ss-req-ticket": String(ticket),
             "x-tt-request-tag": "t=0;n=0",
             "sdk-version": "2",
-            "passport-sdk-version": "50561",
+            "passport-sdk-version": "6031190",
+            "x-tt-store-region": "cn",
+            "x-tt-store-region-src": "did",
             "x-xs-from-web": "0",
             "x-khronos": String(Int32(bitPattern: khronos)),
             "x-ladon": ByteHelpers.base64Encode(ByteHelpers.be32(khronos)),

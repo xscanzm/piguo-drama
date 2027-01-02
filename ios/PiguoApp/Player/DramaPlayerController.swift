@@ -15,6 +15,9 @@ enum SleepTimerMode: Equatable {
 
 @MainActor
 final class DramaPlayerController: ObservableObject {
+    private static var activePlaybackHolders = Set<ObjectIdentifier>()
+    private static weak var activeRemoteOwner: DramaPlayerController?
+
     let player = AVPlayer()
 
     @Published var isPlaying = false
@@ -28,13 +31,15 @@ final class DramaPlayerController: ObservableObject {
     @Published var activeVariant: PlayVariant? = nil
     @Published var sleepTimerMode: SleepTimerMode = .off
     @Published var sleepRemainingLabel: String = ""
-    @Published var canPlayPiP = false
 
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var bufferObservation: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
+    private var appObservers: [NSObjectProtocol] = []
+    private var remoteTargets: [(MPRemoteCommand, Any)] = []
+    private var isAppActive = true
     private var loadTask: Task<Void, Never>?
     private var sleepTickTask: Task<Void, Never>?
     private var sleepDeadline: Date?
@@ -61,13 +66,61 @@ final class DramaPlayerController: ObservableObject {
     init() {
         player.automaticallyWaitsToMinimizeStalling = true
         player.actionAtItemEnd = .pause
-        setupRemoteCommands()
+        isAppActive = UIApplication.shared.applicationState == .active
+        installAppLifecycleObservers()
         installTimeObserver()
         LocalLoopbackProxy.shared.onStreamingUnsupported = { [weak self] url in
             Task { @MainActor [weak self] in
                 guard let self, self.activeVariant?.url == url, !self.triedFallbackDownload else { return }
                 await self.fallbackDownloadAndDecryptCurrent()
             }
+        }
+    }
+
+    private func installAppLifecycleObservers() {
+        guard appObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let bg = center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isAppActive = false
+                self.refreshIdleTimer()
+            }
+        }
+        let fg = center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isAppActive = true
+                self.refreshIdleTimer()
+            }
+        }
+        appObservers = [bg, fg]
+    }
+
+    private func refreshIdleTimer() {
+        let holderId = ObjectIdentifier(self)
+        let shouldHold = isPlaying && isAppActive
+        if shouldHold {
+            Self.activePlaybackHolders.insert(holderId)
+        } else {
+            Self.activePlaybackHolders.remove(holderId)
+        }
+        let desired = !Self.activePlaybackHolders.isEmpty
+        if UIApplication.shared.isIdleTimerDisabled != desired {
+            UIApplication.shared.isIdleTimerDisabled = desired
+        }
+    }
+
+    private func clearCurrentItemObservers() {
+        statusObservation = nil
+        bufferObservation = nil
+        if let endObs = endObserver {
+            NotificationCenter.default.removeObserver(endObs)
+            endObserver = nil
+        }
+        if let failObs = failObserver {
+            NotificationCenter.default.removeObserver(failObs)
+            failObserver = nil
         }
     }
 
@@ -79,6 +132,7 @@ final class DramaPlayerController: ObservableObject {
     }
 
     private func installTimeObserver() {
+        guard timeObserver == nil else { return }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.4, preferredTimescale: 600), queue: .main) { [weak self] time in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -87,7 +141,11 @@ final class DramaPlayerController: ObservableObject {
                 if let dur = self.player.currentItem?.duration, dur.isNumeric && dur.seconds.isFinite && dur.seconds > 0 {
                     self.durationMs = Int64(dur.seconds * 1000)
                 }
-                self.isPlaying = self.player.rate > 0.01 && self.player.timeControlStatus == .playing
+                let nowPlaying = self.player.rate > 0.01 && self.player.timeControlStatus == .playing
+                if self.isPlaying != nowPlaying {
+                    self.isPlaying = nowPlaying
+                    self.refreshIdleTimer()
+                }
                 self.isBuffering = self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
                 self.updateNowPlaying()
                 self.onProgressTick?(self.currentTimeMs, self.durationMs)
@@ -115,7 +173,9 @@ final class DramaPlayerController: ObservableObject {
         episodeIndex: Int,
         totalEpisodes: Int,
         startPositionMs: Int64 = 0,
-        preferredQuality: QualityPreference? = nil
+        preferredQuality: QualityPreference? = nil,
+        feedEntryId: String = "",
+        channelKey: String = ""
     ) {
         loadTask?.cancel()
         currentSeriesId = seriesId
@@ -133,6 +193,10 @@ final class DramaPlayerController: ObservableObject {
         durationMs = 0
 
         guard let api = apiClient else { return }
+        if !feedEntryId.isEmpty {
+            api.consumptionTracker.registerFeedItem(seriesId: seriesId, entryId: feedEntryId, channelKey: channelKey)
+        }
+        activateRemoteCommands()
         let pref = preferredQuality ?? QualityPreference.fromKey(localStore?.settings.quality ?? "auto")
 
         loadTask = Task { [weak self] in
@@ -174,14 +238,13 @@ final class DramaPlayerController: ObservableObject {
     }
 
     private func replaceItem(url: URL, startPositionMs: Int64) {
-        if let endObs = endObserver { NotificationCenter.default.removeObserver(endObs) }
-        if let failObs = failObserver { NotificationCenter.default.removeObserver(failObs) }
+        clearCurrentItemObservers()
 
         let item = AVPlayerItem(url: url)
         item.preferredForwardBufferDuration = 12
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] obsItem, _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.player.currentItem === obsItem else { return }
                 switch obsItem.status {
                 case .readyToPlay:
                     self.isBuffering = false
@@ -189,14 +252,19 @@ final class DramaPlayerController: ObservableObject {
                         let target = CMTime(seconds: Double(startPositionMs) / 1000.0, preferredTimescale: 600)
                         await self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
                     }
+                    guard self.player.currentItem === obsItem else { return }
                     self.player.playImmediately(atRate: self.playbackRate)
                     self.isPlaying = true
+                    self.refreshIdleTimer()
+                    self.activateRemoteCommands()
                     self.updateNowPlaying()
                 case .failed:
                     if !self.triedFallbackDownload, self.activeVariant?.contentKeyHex != nil {
                         await self.fallbackDownloadAndDecryptCurrent()
                     } else {
                         self.isBuffering = false
+                        self.isPlaying = false
+                        self.refreshIdleTimer()
                         self.errorText = "视频播放异常，可切换清晰度或点击重试"
                     }
                 default:
@@ -206,7 +274,8 @@ final class DramaPlayerController: ObservableObject {
         }
         bufferObservation = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] obsItem, _ in
             Task { @MainActor [weak self] in
-                if obsItem.isPlaybackLikelyToKeepUp { self?.isBuffering = false }
+                guard let self, self.player.currentItem === obsItem else { return }
+                if obsItem.isPlaybackLikelyToKeepUp { self.isBuffering = false }
             }
         }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
@@ -218,6 +287,8 @@ final class DramaPlayerController: ObservableObject {
                 if !self.triedFallbackDownload, self.activeVariant?.contentKeyHex != nil {
                     await self.fallbackDownloadAndDecryptCurrent()
                 } else {
+                    self.isPlaying = false
+                    self.refreshIdleTimer()
                     self.errorText = "播放中断，请点击重试"
                 }
             }
@@ -279,21 +350,42 @@ final class DramaPlayerController: ObservableObject {
         player.volume = 1.0
         player.playImmediately(atRate: playbackRate)
         isPlaying = true
+        refreshIdleTimer()
+        activateRemoteCommands()
         updateNowPlaying()
     }
 
     func pause() {
         player.pause()
         isPlaying = false
+        refreshIdleTimer()
         updateNowPlaying()
     }
 
     func stop() {
         loadTask?.cancel()
+        loadTask = nil
         player.pause()
+        clearCurrentItemObservers()
         player.replaceCurrentItem(with: nil)
         isPlaying = false
         isBuffering = false
+        refreshIdleTimer()
+    }
+
+    func cleanup() {
+        stop()
+        stopSleepTimer()
+        deactivateRemoteCommands()
+        if let obs = timeObserver {
+            player.removeTimeObserver(obs)
+            timeObserver = nil
+        }
+        let center = NotificationCenter.default
+        for obs in appObservers {
+            center.removeObserver(obs)
+        }
+        appObservers.removeAll()
     }
 
     func seek(toMs ms: Int64) {
@@ -353,32 +445,57 @@ final class DramaPlayerController: ObservableObject {
         player.volume = 1.0
     }
 
-    private func setupRemoteCommands() {
+    func activateRemoteCommands() {
+        if Self.activeRemoteOwner === self && !remoteTargets.isEmpty {
+            return
+        }
+        Self.activeRemoteOwner?.deactivateRemoteCommands()
+        deactivateRemoteCommands()
+
         let cc = MPRemoteCommandCenter.shared()
-        cc.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.play() }
+        let playTok = cc.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.play() }
             return .success
         }
-        cc.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.pause() }
+        let pauseTok = cc.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.pause() }
             return .success
         }
-        cc.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.togglePlayPause() }
+        let toggleTok = cc.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.togglePlayPause() }
             return .success
         }
-        cc.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onRemoteNext?() }
+        let nextTok = cc.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.onRemoteNext?() }
             return .success
         }
-        cc.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onRemotePrev?() }
+        let prevTok = cc.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.onRemotePrev?() }
             return .success
         }
-        cc.changePlaybackPositionCommand.addTarget { [weak self] event in
+        let seekTok = cc.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let e = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            Task { @MainActor in self?.seek(toMs: Int64(e.positionTime * 1000)) }
+            Task { @MainActor [weak self] in self?.seek(toMs: Int64(e.positionTime * 1000)) }
             return .success
+        }
+        remoteTargets = [
+            (cc.playCommand, playTok),
+            (cc.pauseCommand, pauseTok),
+            (cc.togglePlayPauseCommand, toggleTok),
+            (cc.nextTrackCommand, nextTok),
+            (cc.previousTrackCommand, prevTok),
+            (cc.changePlaybackPositionCommand, seekTok)
+        ]
+        Self.activeRemoteOwner = self
+    }
+
+    func deactivateRemoteCommands() {
+        for (cmd, token) in remoteTargets {
+            cmd.removeTarget(token)
+        }
+        remoteTargets.removeAll()
+        if Self.activeRemoteOwner === self {
+            Self.activeRemoteOwner = nil
         }
     }
 

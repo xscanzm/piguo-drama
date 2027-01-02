@@ -144,6 +144,13 @@ public final class HongguoApiClient {
     private static let feedRecommendCellId = "6952850996422770718"
     private static let maxWebShownIdsSent = 100
     private static let maxWebShownIdsKept = 200
+    private static let maxFallbackSeenKept = 120
+    private static let maxFallbackSeenSent = 40
+    private static let webFeedPageCount = 20
+    private static let hotMixRealKey = "hot-mix-real"
+    private static let hotMixComicKey = "hot-mix-comic"
+    private static let hotMixAiKey = "hot-mix-ai"
+    private static let authCookieKeys: Set<String> = ["sessionid", "sessionid_ss", "sid_guard", "uid_tt", "sid_tt"]
 
     private static let categories: [String: (String, String)] = [
         "real-drama": ("default", "short_play"),
@@ -152,6 +159,7 @@ public final class HongguoApiClient {
     ]
     private static let ranks: [String: (String, String)] = [
         "hot-drama": ("all", "ranklist_hot_play_sc"),
+        "new-drama-rank": ("all", "ranklist_new_rank_sc"),
         "hot-real-drama": ("human", "human_hot_play"),
         "hot-comic-drama": ("comic_series_rank", "comic_series_hot_play"),
         "hot-ai-drama": ("ai_playlet", "ai_playlet_hot_play")
@@ -197,9 +205,12 @@ public final class HongguoApiClient {
     private let lock = NSLock()
     private let hostSelector = PlaybackHostSelector()
     private var catalogCursors: [String: [Int: CursorState]] = [:]
-    private var recommendCursors: [String: [Int: CursorState]] = [:]
+    private var appFallbackCursors: [String: CursorState] = [:]
     private var webFeedSessions: [String: WebFeedSessionState] = [:]
+    private var hotMixBuffers: [String: [DramaSummary]] = [:]
     private var appFallbackSeenIds: [String: [String]] = [:]
+    private var globalShownEntryIds: [String] = []
+    private var globalFallbackSeenIds: [String] = []
     private var dislikedSeriesIdsForFallback: [String] = []
     private var guestWebCookieJar: [String: String] = [:]
     private var guestCookiesLoaded = false
@@ -379,14 +390,51 @@ public final class HongguoApiClient {
                 state.shownEntryIds = Array(state.shownEntryIds.suffix(Self.maxWebShownIdsKept))
             }
             webFeedSessions[channelKey] = state
+
+            globalShownEntryIds.removeAll { $0 == cleanEntry }
+            globalShownEntryIds.append(cleanEntry)
+            if globalShownEntryIds.count > Self.maxWebShownIdsKept {
+                globalShownEntryIds = Array(globalShownEntryIds.suffix(Self.maxWebShownIdsKept))
+            }
         }
         let cleanSid = seriesId.trimmingCharacters(in: .whitespaces)
         if !cleanSid.isEmpty {
             var arr = appFallbackSeenIds[channelKey] ?? []
             arr.removeAll { $0 == cleanSid }
             arr.append(cleanSid)
-            if arr.count > 120 { arr = Array(arr.suffix(120)) }
+            if arr.count > Self.maxFallbackSeenKept { arr = Array(arr.suffix(Self.maxFallbackSeenKept)) }
             appFallbackSeenIds[channelKey] = arr
+
+            globalFallbackSeenIds.removeAll { $0 == cleanSid }
+            globalFallbackSeenIds.append(cleanSid)
+            if globalFallbackSeenIds.count > Self.maxFallbackSeenKept {
+                globalFallbackSeenIds = Array(globalFallbackSeenIds.suffix(Self.maxFallbackSeenKept))
+            }
+        }
+        lock.unlock()
+    }
+
+    public func hydrateSeenState(entryIds: [String], seriesIds: [String]) {
+        lock.lock()
+        for raw in entryIds {
+            let c = raw.trimmingCharacters(in: .whitespaces)
+            if !c.isEmpty {
+                globalShownEntryIds.removeAll { $0 == c }
+                globalShownEntryIds.append(c)
+            }
+        }
+        if globalShownEntryIds.count > Self.maxWebShownIdsKept {
+            globalShownEntryIds = Array(globalShownEntryIds.suffix(Self.maxWebShownIdsKept))
+        }
+        for raw in seriesIds {
+            let c = raw.trimmingCharacters(in: .whitespaces)
+            if !c.isEmpty {
+                globalFallbackSeenIds.removeAll { $0 == c }
+                globalFallbackSeenIds.append(c)
+            }
+        }
+        if globalFallbackSeenIds.count > Self.maxFallbackSeenKept {
+            globalFallbackSeenIds = Array(globalFallbackSeenIds.suffix(Self.maxFallbackSeenKept))
         }
         lock.unlock()
     }
@@ -437,8 +485,12 @@ public final class HongguoApiClient {
     public func resetFeedStateForAccountChange() {
         lock.lock()
         webFeedSessions.removeAll()
-        recommendCursors.removeAll()
+        hotMixBuffers.removeAll()
+        appFallbackCursors.removeAll()
         appFallbackSeenIds.removeAll()
+        globalShownEntryIds.removeAll()
+        globalFallbackSeenIds.removeAll()
+        dislikedSeriesIdsForFallback.removeAll()
         lock.unlock()
         consumptionTracker.reset()
     }
@@ -463,40 +515,81 @@ public final class HongguoApiClient {
 
     public func fetchRecommendFeed(channelKey: String, page: Int = 1, forceRefresh: Bool = false) async throws -> CatalogPageResult {
         if forceRefresh && page == 1 {
-            lock.lock(); recommendCursors.removeValue(forKey: channelKey); lock.unlock()
+            lock.lock()
+            appFallbackCursors.removeValue(forKey: channelKey)
+            lock.unlock()
         }
         do {
-            let webRes = try await fetchWebRecommendFeed(channelKey: channelKey, page: page, forceRefresh: forceRefresh)
+            let webRes: CatalogPageResult
+            if channelKey == "hot-drama" {
+                webRes = try await fetchHotMixWebFeed(page: page, forceRefresh: forceRefresh)
+            } else {
+                webRes = try await fetchWebRecommendFeed(channelKey: channelKey, page: page, forceRefresh: forceRefresh)
+            }
             if !webRes.items.isEmpty || !webRes.hasMore {
                 return webRes
             }
         } catch let rl as WebFeedRateLimitError {
             throw rl
         } catch {
-            // Fall through to App recommend endpoint
+            // Fall through only to App recommend endpoint with filter_ids
         }
         let selected = Self.feedSelectors[channelKey] ?? "all"
         return try await fetchAppRecommendFeed(channelKey: channelKey, selectedItem: selected, page: page)
     }
 
-    private func resolveWebFeedCookieHeader() async -> (String, Bool) {
-        if let logged = currentCookieHeader(), !logged.isEmpty {
-            return (logged, true)
+    private func parseCookieHeaderMap(_ header: String) -> [String: String] {
+        var map: [String: String] = [:]
+        for pair in header.split(separator: ";") {
+            let trimmed = String(pair).trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+            let v = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if !k.isEmpty && !v.isEmpty { map[k] = v }
         }
+        return map
+    }
+
+    private func resolveWebFeedCookieHeader() async -> (String, Bool) {
         lock.lock()
         if !guestCookiesLoaded {
             guestWebCookieJar = guestWebCookiesLoader()
             guestCookiesLoaded = true
         }
-        let hasTtwid = guestWebCookieJar["ttwid"] != nil
+        let guestHasTtwid = !(guestWebCookieJar["ttwid"] ?? "").isEmpty
         lock.unlock()
-        if !hasTtwid {
+
+        if let logged = currentCookieHeader(), !logged.isEmpty {
+            var loggedMap = parseCookieHeaderMap(logged)
+            let loggedHasTtwid = !(loggedMap["ttwid"] ?? "").isEmpty
+            if !loggedHasTtwid && !guestHasTtwid {
+                if let resp = try? await httpClient.execute(
+                    url: Self.webFeedTabUrl,
+                    headers: ["User-Agent": Self.webFeedChromeUA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"],
+                    timeoutSec: 8
+                ) {
+                    absorbWebSetCookies(resp.setCookies, protectAuthKeys: true)
+                }
+            }
+            if !loggedHasTtwid {
+                lock.lock()
+                let ttwid = guestWebCookieJar["ttwid"] ?? ""
+                lock.unlock()
+                if !ttwid.isEmpty {
+                    loggedMap["ttwid"] = ttwid
+                }
+            }
+            let merged = loggedMap.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+            return (merged, true)
+        }
+
+        if !guestHasTtwid {
             if let resp = try? await httpClient.execute(
                 url: Self.webFeedTabUrl,
                 headers: ["User-Agent": Self.webFeedChromeUA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"],
                 timeoutSec: 8
             ) {
-                absorbWebSetCookies(resp.setCookies)
+                absorbWebSetCookies(resp.setCookies, protectAuthKeys: false)
             }
         }
         lock.lock()
@@ -505,7 +598,7 @@ public final class HongguoApiClient {
         return (str, false)
     }
 
-    private func absorbWebSetCookies(_ lines: [String]) {
+    private func absorbWebSetCookies(_ lines: [String], protectAuthKeys: Bool = false) {
         lock.lock()
         var changed = false
         for raw in lines {
@@ -514,6 +607,9 @@ public final class HongguoApiClient {
             let k = String(pair[..<eq]).trimmingCharacters(in: .whitespaces)
             let v = String(pair[pair.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
             guard !k.isEmpty else { continue }
+            if protectAuthKeys && Self.authCookieKeys.contains(k.lowercased()) {
+                continue
+            }
             if v.isEmpty || v.lowercased() == "deleted" {
                 if guestWebCookieJar.removeValue(forKey: k) != nil { changed = true }
             } else if guestWebCookieJar[k] != v {
@@ -525,14 +621,193 @@ public final class HongguoApiClient {
         if let snap = snapshot { guestWebCookiesSaver(snap) }
     }
 
-    private func fetchWebRecommendFeed(channelKey: String, page: Int, forceRefresh: Bool, retried: Bool = false) async throws -> CatalogPageResult {
-        let (cookieHeader, isLoggedIn) = await resolveWebFeedCookieHeader()
+    private func mergeShownEntryIdsLocked(channelShown: [String]) -> [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        for eid in channelShown.reversed() {
+            let c = eid.trimmingCharacters(in: .whitespaces)
+            if !c.isEmpty && seen.insert(c).inserted {
+                out.append(c)
+                if out.count >= Self.maxWebShownIdsSent { return out.reversed() }
+            }
+        }
+        for eid in globalShownEntryIds.reversed() {
+            let c = eid.trimmingCharacters(in: .whitespaces)
+            if !c.isEmpty && seen.insert(c).inserted {
+                out.append(c)
+                if out.count >= Self.maxWebShownIdsSent { return out.reversed() }
+            }
+        }
+        return out.reversed()
+    }
+
+    private func parseWebFeedItem(_ itemObj: JSONVal, seen: inout Set<String>, nowSec: Int64) -> DramaSummary? {
+        let entryId = itemObj.optString("entry_id").trimmingCharacters(in: .whitespaces)
+        let recInfo = itemObj.optString("recommend_info").trimmingCharacters(in: .whitespaces)
+        guard let det = itemObj.optObj("detail") else { return nil }
+        let sid = det.optString("series_id").ifEmpty { det.optString("series_id_str") }.trimmingCharacters(in: .whitespaces)
+        let title = cleanTitle(det.optString("series_name").ifEmpty { det.optString("series_title").ifEmpty { det.optString("title") } })
+        guard sid.range(of: "^\\d{1,30}$", options: .regularExpression) != nil, !title.isEmpty, seen.insert(sid).inserted else { return nil }
+        let tags = (det.optArr("tags") ?? []).prefix(6).map { cleanTitle($0.stringValue()) }.filter { !$0.isEmpty }
+        let catRaw = det.opt("category_schema")
+        let parsedCats = DramaTagger.parseCategoryNames(catRaw)
+        let catNames = parsedCats.isEmpty ? tags : parsedCats
+        let displayTags = DramaTagger.pickDisplayTags(catNames)
+        let cached = ratingCache.get(sid)
+        let parsedGender = DramaTagger.parseGender(catRaw)
+        let createSec = max(0, det.optLong("create_time"))
+        let isNew = createSec > 0 && (nowSec - createSec) >= 0 && (nowSec - createSec) <= 7 * 86400
+        let genreCode = max(0, itemObj.optInt("genre", 0))
+        let artStyle = itemObj.optString("motion_comic_art_style").trimmingCharacters(in: .whitespacesAndNewlines)
+        return DramaSummary(
+            seriesId: sid,
+            title: title,
+            cover: compatibleCover(det.optString("series_cover").ifEmpty { det.optString("cover") }),
+            episodeCount: max(0, det.optInt("episode_cnt")),
+            description: cleanTitle(det.optString("series_intro").ifEmpty { det.optString("intro") }),
+            tags: Array(tags.prefix(4)),
+            episodeLabel: cleanTitle(det.optString("episode_right_text")),
+            recommendInfo: recInfo,
+            categoryNames: catNames,
+            displayTags: displayTags,
+            gender: parsedGender >= 0 ? parsedGender : (cached?.gender ?? -1),
+            createTimeSec: createSec,
+            isNewTag: isNew,
+            officialRating: cached?.rating,
+            platformScore: cached?.platformScore,
+            feedEntryId: entryId,
+            genreCode: genreCode,
+            artStyle: artStyle
+        )
+    }
+
+    private struct HotMixSubFetchResult: Sendable {
+        let items: [DramaSummary]
+        let hasMore: Bool
+        let attempted: Bool
+        let succeeded: Bool
+        let error: Error?
+    }
+
+    private func fetchHotMixWebFeed(page: Int, forceRefresh: Bool) async throws -> CatalogPageResult {
+        if forceRefresh && page == 1 {
+            lock.lock()
+            hotMixBuffers.removeAll()
+            webFeedSessions.removeValue(forKey: Self.hotMixRealKey)
+            webFeedSessions.removeValue(forKey: Self.hotMixComicKey)
+            webFeedSessions.removeValue(forKey: Self.hotMixAiKey)
+            lock.unlock()
+        }
+
+        lock.lock()
+        let realBuf0 = hotMixBuffers[Self.hotMixRealKey] ?? []
+        let comicBuf0 = hotMixBuffers[Self.hotMixComicKey] ?? []
+        let aiBuf0 = hotMixBuffers[Self.hotMixAiKey] ?? []
+        let realCanFetch = webFeedSessions[Self.hotMixRealKey]?.hasMore ?? true
+        let comicCanFetch = webFeedSessions[Self.hotMixComicKey]?.hasMore ?? true
+        let aiCanFetch = webFeedSessions[Self.hotMixAiKey]?.hasMore ?? true
+        lock.unlock()
+
+        let needReal = realBuf0.count < 12 && realCanFetch
+        let needComic = comicBuf0.count < 4 && comicCanFetch
+        let needAi = aiBuf0.count < 4 && aiCanFetch
+
+        let authPair: (String, Bool)?
+        if needReal || needComic || needAi {
+            authPair = await resolveWebFeedCookieHeader()
+        } else {
+            authPair = nil
+        }
+
+        func runSub(key: String, ct: Int, count: Int, existing: [DramaSummary], canFetch: Bool, shouldFetch: Bool) async -> HotMixSubFetchResult {
+            guard shouldFetch else {
+                return HotMixSubFetchResult(items: existing, hasMore: canFetch, attempted: false, succeeded: false, error: nil)
+            }
+            do {
+                let res = try await fetchWebRecommendFeed(
+                    channelKey: key,
+                    page: page,
+                    forceRefresh: false,
+                    explicitContentType: ct,
+                    count: count,
+                    trackerChannelKey: "hot-drama",
+                    preResolvedCookie: authPair
+                )
+                return HotMixSubFetchResult(items: existing + res.items, hasMore: res.hasMore, attempted: true, succeeded: true, error: nil)
+            } catch {
+                return HotMixSubFetchResult(items: existing, hasMore: canFetch, attempted: true, succeeded: false, error: error)
+            }
+        }
+
+        async let realTask = runSub(key: Self.hotMixRealKey, ct: 1, count: 12, existing: realBuf0, canFetch: realCanFetch, shouldFetch: needReal)
+        async let comicTask = runSub(key: Self.hotMixComicKey, ct: 3, count: 10, existing: comicBuf0, canFetch: comicCanFetch, shouldFetch: needComic)
+        async let aiTask = runSub(key: Self.hotMixAiKey, ct: 4, count: 10, existing: aiBuf0, canFetch: aiCanFetch, shouldFetch: needAi)
+
+        let realRes = await realTask
+        let comicRes = await comicTask
+        let aiRes = await aiTask
+
+        let results = [realRes, comicRes, aiRes]
+        let attempted = results.filter(\.attempted)
+        let succeededCount = results.filter(\.succeeded).count
+
+        let split = HomeFeedPolicy.interleaveMix622(
+            realItems: realRes.items,
+            comicItems: comicRes.items,
+            aiItems: aiRes.items,
+            maxOutput: Self.webFeedPageCount
+        )
+
+        lock.lock()
+        hotMixBuffers[Self.hotMixRealKey] = split.remReal
+        hotMixBuffers[Self.hotMixComicKey] = split.remComic
+        hotMixBuffers[Self.hotMixAiKey] = split.remAi
+        lock.unlock()
+
+        if split.merged.isEmpty && !attempted.isEmpty && succeededCount == 0 {
+            let rateLimits = attempted.compactMap { $0.error as? WebFeedRateLimitError }
+            if rateLimits.count == attempted.count, let firstRL = rateLimits.first {
+                throw firstRL
+            }
+            throw attempted.compactMap(\.error).last ?? PiguoError.message("官网推荐流暂不可用")
+        }
+
+        let overallHasMore = realRes.hasMore || comicRes.hasMore || aiRes.hasMore
+            || !split.remReal.isEmpty || !split.remComic.isEmpty || !split.remAi.isEmpty
+        return CatalogPageResult(
+            items: split.merged,
+            genres: [],
+            page: page,
+            hasMore: overallHasMore,
+            source: "web_feed"
+        )
+    }
+
+    private func fetchWebRecommendFeed(
+        channelKey: String,
+        page: Int,
+        forceRefresh: Bool,
+        explicitContentType: Int? = nil,
+        count: Int = HongguoApiClient.webFeedPageCount,
+        trackerChannelKey: String? = nil,
+        preResolvedCookie: (String, Bool)? = nil,
+        retried: Bool = false
+    ) async throws -> CatalogPageResult {
+        let resolved: (String, Bool)
+        if let preResolvedCookie {
+            resolved = preResolvedCookie
+        } else {
+            resolved = await resolveWebFeedCookieHeader()
+        }
+        let (cookieHeader, isLoggedIn) = resolved
+        let effectiveTrackerChannel = trackerChannelKey ?? channelKey
+
         lock.lock()
         let state = webFeedSessions[channelKey] ?? WebFeedSessionState()
         webFeedSessions[channelKey] = state
         let snapSid = state.sessionId
         let snapVer = state.identityVersion
-        let snapShown = Array(state.shownEntryIds.suffix(Self.maxWebShownIdsSent))
+        let snapShown = mergeShownEntryIdsLocked(channelShown: state.shownEntryIds)
         lock.unlock()
 
         let action: String
@@ -540,13 +815,15 @@ public final class HongguoApiClient {
         else if page <= 1 || snapSid.isEmpty { action = "initial" }
         else { action = "load_more" }
 
-        let ticket = consumptionTracker.peekPendingConsumed()
+        let ticket = consumptionTracker.peekPendingConsumed(channelKey: effectiveTrackerChannel)
         var bodyDict: [String: Any] = [
             "action": action,
             "request_id": UUID().uuidString.lowercased(),
-            "count": 10
+            "count": count
         ]
-        if let ctOpt = Self.webFeedContentTypes[channelKey], let ct = ctOpt {
+        if let ct = explicitContentType {
+            bodyDict["content_type"] = ct
+        } else if let ctOpt = Self.webFeedContentTypes[channelKey], let ct = ctOpt {
             bodyDict["content_type"] = ct
         }
         if !snapSid.isEmpty && action != "initial" { bodyDict["session_id"] = snapSid }
@@ -569,7 +846,7 @@ public final class HongguoApiClient {
             body: Array(JSONVal.encodeDict(bodyDict).utf8),
             timeoutSec: 10
         )
-        if !isLoggedIn { absorbWebSetCookies(resp.setCookies) }
+        absorbWebSetCookies(resp.setCookies, protectAuthKeys: isLoggedIn)
         let retryAfter = resp.header("Retry-After").flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }.map { min(max($0, 1), 60) } ?? 10
         if resp.statusCode == 429 {
             throw WebFeedRateLimitError(retryAfterSec: retryAfter, message: "推荐请求过于频繁，请 \(retryAfter) 秒后重试")
@@ -585,7 +862,16 @@ public final class HongguoApiClient {
         }
         if (errCode == "SESSION_EXPIRED" || errCode == "CURSOR_INVALID") && action != "initial" && !retried {
             lock.lock(); state.sessionId = ""; state.identityVersion = ""; state.hasMore = true; lock.unlock()
-            return try await fetchWebRecommendFeed(channelKey: channelKey, page: 1, forceRefresh: false, retried: true)
+            return try await fetchWebRecommendFeed(
+                channelKey: channelKey,
+                page: 1,
+                forceRefresh: false,
+                explicitContentType: explicitContentType,
+                count: count,
+                trackerChannelKey: trackerChannelKey,
+                preResolvedCookie: preResolvedCookie,
+                retried: true
+            )
         }
         if !errCode.isEmpty && errCode.uppercased() != "OK" {
             throw PiguoError.message("官网推荐流返回异常: \(errCode)")
@@ -599,48 +885,26 @@ public final class HongguoApiClient {
 
         if action == "load_more" && !snapVer.isEmpty && !respVer.isEmpty && snapVer != respVer && rawItems.isEmpty && !retried {
             lock.lock(); state.sessionId = ""; state.identityVersion = respVer; state.hasMore = true; lock.unlock()
-            return try await fetchWebRecommendFeed(channelKey: channelKey, page: 1, forceRefresh: false, retried: true)
+            return try await fetchWebRecommendFeed(
+                channelKey: channelKey,
+                page: 1,
+                forceRefresh: false,
+                explicitContentType: explicitContentType,
+                count: count,
+                trackerChannelKey: trackerChannelKey,
+                preResolvedCookie: preResolvedCookie,
+                retried: true
+            )
         }
 
         var seen = Set<String>()
         var items: [DramaSummary] = []
         let nowSec = ByteHelpers.nowSec()
         for itemObj in rawItems {
-            let entryId = itemObj.optString("entry_id").trimmingCharacters(in: .whitespaces)
-            let recInfo = itemObj.optString("recommend_info").trimmingCharacters(in: .whitespaces)
-            guard let det = itemObj.optObj("detail") else { continue }
-            let sid = det.optString("series_id").ifEmpty { det.optString("series_id_str") }.trimmingCharacters(in: .whitespaces)
-            let title = cleanTitle(det.optString("series_name").ifEmpty { det.optString("series_title").ifEmpty { det.optString("title") } })
-            guard sid.range(of: "^\\d{1,30}$", options: .regularExpression) != nil, !title.isEmpty, seen.insert(sid).inserted else { continue }
-            let tags = (det.optArr("tags") ?? []).prefix(6).map { cleanTitle($0.stringValue()) }.filter { !$0.isEmpty }
-            let catRaw = det.opt("category_schema")
-            let parsedCats = DramaTagger.parseCategoryNames(catRaw)
-            let catNames = parsedCats.isEmpty ? tags : parsedCats
-            let displayTags = DramaTagger.pickDisplayTags(catNames)
-            let cached = ratingCache.get(sid)
-            let parsedGender = DramaTagger.parseGender(catRaw)
-            let createSec = max(0, det.optLong("create_time"))
-            let isNew = createSec > 0 && (nowSec - createSec) >= 0 && (nowSec - createSec) <= 7 * 86400
-            let summary = DramaSummary(
-                seriesId: sid,
-                title: title,
-                cover: compatibleCover(det.optString("series_cover").ifEmpty { det.optString("cover") }),
-                episodeCount: max(0, det.optInt("episode_cnt")),
-                description: cleanTitle(det.optString("series_intro").ifEmpty { det.optString("intro") }),
-                tags: Array(tags.prefix(4)),
-                episodeLabel: cleanTitle(det.optString("episode_right_text")),
-                recommendInfo: recInfo,
-                categoryNames: catNames,
-                displayTags: displayTags,
-                gender: parsedGender >= 0 ? parsedGender : (cached?.gender ?? -1),
-                createTimeSec: createSec,
-                isNewTag: isNew,
-                officialRating: cached?.rating,
-                platformScore: cached?.platformScore,
-                feedEntryId: entryId
-            )
-            items.append(summary)
-            consumptionTracker.registerFeedItem(seriesId: sid, entryId: entryId)
+            if let summary = parseWebFeedItem(itemObj, seen: &seen, nowSec: nowSec) {
+                items.append(summary)
+                consumptionTracker.registerFeedItem(seriesId: summary.seriesId, entryId: summary.feedEntryId, channelKey: effectiveTrackerChannel)
+            }
         }
         lock.lock()
         state.sessionId = nextSid
@@ -652,10 +916,24 @@ public final class HongguoApiClient {
 
     private func fetchAppRecommendFeed(channelKey: String, selectedItem: String, page: Int) async throws -> CatalogPageResult {
         lock.lock()
-        let cursor = page <= 1 ? CursorState(offset: 0, sessionId: "") : (recommendCursors[channelKey]?[page] ?? CursorState(offset: 0, sessionId: ""))
+        let cursor = appFallbackCursors[channelKey] ?? CursorState(offset: 0, sessionId: "")
         var filterIds: [String] = []
-        for id in dislikedSeriesIdsForFallback.reversed().prefix(30) where !filterIds.contains(id) { filterIds.append(id) }
-        for id in (appFallbackSeenIds[channelKey] ?? []).reversed().prefix(40) where !filterIds.contains(id) { filterIds.append(id) }
+        for id in dislikedSeriesIdsForFallback.reversed().prefix(30) where !filterIds.contains(id) {
+            filterIds.append(id)
+        }
+        var seenAdded = 0
+        for id in (appFallbackSeenIds[channelKey] ?? []).reversed() where seenAdded < Self.maxFallbackSeenSent {
+            if !filterIds.contains(id) {
+                filterIds.append(id)
+                seenAdded += 1
+            }
+        }
+        for id in globalFallbackSeenIds.reversed() where seenAdded < Self.maxFallbackSeenSent {
+            if !filterIds.contains(id) {
+                filterIds.append(id)
+                seenAdded += 1
+            }
+        }
         lock.unlock()
         let filterStr = filterIds.prefix(60).joined(separator: ",")
 
@@ -705,14 +983,12 @@ public final class HongguoApiClient {
         let nextOffset = data.optInt("next_offset", view.optInt("next_offset", -1))
         let nextSid = data.optString("session_id", view.optString("session_id"))
         lock.lock()
-        var map = recommendCursors[channelKey] ?? [1: CursorState(offset: 0, sessionId: "")]
         if hasMore && (nextOffset > cursor.offset || (!nextSid.isEmpty && nextSid != cursor.sessionId)) {
-            map[page + 1] = CursorState(offset: max(0, nextOffset), sessionId: nextSid)
+            appFallbackCursors[channelKey] = CursorState(offset: max(0, nextOffset), sessionId: nextSid)
         } else {
-            map.removeValue(forKey: page + 1)
+            appFallbackCursors.removeValue(forKey: channelKey)
         }
-        let canContinue = hasMore && page < 50 && map[page + 1] != nil
-        recommendCursors[channelKey] = map
+        let canContinue = hasMore && page < 50 && appFallbackCursors[channelKey] != nil
         lock.unlock()
         ratingCache.saveIfDirty()
         return CatalogPageResult(items: items, genres: [], page: page, hasMore: canContinue, source: "app_fallback")
@@ -906,7 +1182,7 @@ public final class HongguoApiClient {
 
         let allowedTypes: Set<Int>
         switch category {
-        case .hotDrama: allowedTypes = [1, 1004]
+        case .hotDrama, .newDrama: allowedTypes = [1, 1004]
         case .realDrama, .hotReal: allowedTypes = [1]
         default: allowedTypes = [1004]
         }

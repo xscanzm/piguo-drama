@@ -34,6 +34,10 @@ final class AppContainer: ObservableObject {
             guestWebCookiesSaver: { [weak store] cookies in store?.saveGuestWebCookies(cookies) }
         )
         api.hydrateDislikedSeriesIds(store.feedPreferences.dislikedSeriesIds)
+        api.hydrateSeenState(
+            entryIds: store.recentSeenFeedEntryIds(),
+            seriesIds: store.recentSeenSeriesIds()
+        )
         self.localStore = store
         self.apiClient = api
         self.accountManager = AccountManager(httpClient: .shared, localStore: store, apiClient: api)
@@ -43,6 +47,7 @@ final class AppContainer: ObservableObject {
 
 @main
 struct PiguoDramaApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var container = AppContainer()
 
     init() {
@@ -63,6 +68,11 @@ struct PiguoDramaApp: App {
                 .environmentObject(container.accountManager)
                 .preferredColorScheme(.dark)
                 .tint(PiguoTheme.coralRed)
+                .onChange(of: scenePhase) { phase in
+                    if phase == .background {
+                        container.localStore.flushSeenFeed()
+                    }
+                }
         }
     }
 }

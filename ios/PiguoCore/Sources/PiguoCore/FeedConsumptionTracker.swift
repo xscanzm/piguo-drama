@@ -4,29 +4,49 @@ import Foundation
 public struct ConsumedEntryTicket: Equatable, Sendable {
     public let entryId: String
     public let revision: Int
+    public let channelKey: String
+
+    public init(entryId: String, revision: Int, channelKey: String = "") {
+        self.entryId = entryId
+        self.revision = revision
+        self.channelKey = channelKey
+    }
 }
 
 public final class FeedConsumptionTracker {
     public static let minConsumedMs: Int64 = 180_000
     public static let maxTickDeltaMs: Int64 = 10_000
+    public static let maxPendingQueue = 5
+
+    private struct FeedItemMeta {
+        let entryId: String
+        let channelKey: String
+    }
 
     private let lock = NSLock()
     private let thresholdMs: Int64
-    private var entryBySeries: [String: String] = [:]
+    private var entryBySeries: [String: FeedItemMeta] = [:]
     private var accumulatedMs: [String: Int64] = [:]
-    private var pendingEntryId: String = ""
-    private var pendingRevision: Int = 0
+    private var pendingQueue: [ConsumedEntryTicket] = []
+    private var nextRevision: Int = 0
 
     public init(thresholdMs: Int64 = minConsumedMs) {
         self.thresholdMs = thresholdMs
     }
 
-    public func registerFeedItem(seriesId: String, entryId: String) {
+    public func registerFeedItem(seriesId: String, entryId: String, channelKey: String = "") {
         let sid = seriesId.trimmingCharacters(in: .whitespaces)
         let eid = entryId.trimmingCharacters(in: .whitespaces)
+        let ck = channelKey.trimmingCharacters(in: .whitespaces)
         guard !sid.isEmpty && !eid.isEmpty else { return }
         lock.lock()
-        entryBySeries[sid] = eid
+        let resolvedChannel: String
+        if ck.isEmpty, let existing = entryBySeries[sid], existing.entryId == eid, !existing.channelKey.isEmpty {
+            resolvedChannel = existing.channelKey
+        } else {
+            resolvedChannel = ck
+        }
+        entryBySeries[sid] = FeedItemMeta(entryId: eid, channelKey: resolvedChannel)
         lock.unlock()
     }
 
@@ -38,26 +58,36 @@ public final class FeedConsumptionTracker {
         let prev = accumulatedMs[sid] ?? 0
         let next = prev + bounded
         accumulatedMs[sid] = next
-        let eid = entryBySeries[sid] ?? ""
-        if !eid.isEmpty && prev < thresholdMs && next >= thresholdMs {
-            pendingEntryId = eid
-            pendingRevision += 1
+        guard let meta = entryBySeries[sid] else {
+            lock.unlock()
+            return
+        }
+        if prev < thresholdMs && next >= thresholdMs {
+            if !pendingQueue.contains(where: { $0.entryId == meta.entryId }) {
+                nextRevision += 1
+                pendingQueue.append(ConsumedEntryTicket(entryId: meta.entryId, revision: nextRevision, channelKey: meta.channelKey))
+                while pendingQueue.count > Self.maxPendingQueue {
+                    pendingQueue.removeFirst()
+                }
+            }
         }
         lock.unlock()
     }
 
-    public func peekPendingConsumed() -> ConsumedEntryTicket? {
+    public func peekPendingConsumed(channelKey: String = "") -> ConsumedEntryTicket? {
+        let clean = channelKey.trimmingCharacters(in: .whitespaces)
         lock.lock()
         defer { lock.unlock() }
-        return pendingEntryId.isEmpty ? nil : ConsumedEntryTicket(entryId: pendingEntryId, revision: pendingRevision)
+        if clean.isEmpty {
+            return pendingQueue.first
+        }
+        return pendingQueue.first { $0.channelKey == clean || $0.channelKey.isEmpty }
     }
 
     public func acknowledgeConsumed(_ ticket: ConsumedEntryTicket?) {
         guard let ticket else { return }
         lock.lock()
-        if pendingRevision == ticket.revision && pendingEntryId == ticket.entryId {
-            pendingEntryId = ""
-        }
+        pendingQueue.removeAll { $0.revision == ticket.revision && $0.entryId == ticket.entryId }
         lock.unlock()
     }
 
@@ -65,8 +95,8 @@ public final class FeedConsumptionTracker {
         lock.lock()
         entryBySeries.removeAll()
         accumulatedMs.removeAll()
-        pendingEntryId = ""
-        pendingRevision += 1
+        pendingQueue.removeAll()
+        nextRevision += 1
         lock.unlock()
     }
 }

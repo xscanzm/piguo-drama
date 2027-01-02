@@ -3,6 +3,13 @@ import Combine
 import Foundation
 
 public final class LocalStore: ObservableObject {
+    public static let maxSeenFeedEntries = 5_000
+    public static let tierFlash = "flash"
+    public static let tierWatched = "watched"
+    public static let tierCompleted = "completed"
+    public static let flashWindowMs: Int64 = 5 * 86_400_000
+    public static let watchedWindowMs: Int64 = 30 * 86_400_000
+
     public let baseDirectory: URL
     private let useKeychain: Bool
     private let lock = NSLock()
@@ -17,15 +24,32 @@ public final class LocalStore: ObservableObject {
     @Published public private(set) var searchHistory: [String] = []
     @Published public private(set) var resumeState: ResumePlaybackState? = nil
     private var seenFeed: [SeenFeedEntry] = []
+    private var seenFeedFileURL: URL
+    private var seenFeedDirty = false
+    private var seenFeedFlushTask: Task<Void, Never>? = nil
 
     private let keychainSessionKey = "auth_session_json"
 
     public init(baseDirectory: URL, useKeychain: Bool = true) {
         self.baseDirectory = baseDirectory
         self.useKeychain = useKeychain
+        self.seenFeedFileURL = baseDirectory.appendingPathComponent("accounts/guest/seen_feed.json")
         try? FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
         loadGlobalState()
         loadAccountScopedState()
+    }
+
+    deinit {
+        seenFeedFlushTask?.cancel()
+        lock.lock()
+        let shouldWrite = seenFeedDirty
+        let snapshot = shouldWrite ? seenFeed : nil
+        let targetURL = seenFeedFileURL
+        seenFeedDirty = false
+        lock.unlock()
+        if let snapshot {
+            writeJSON(snapshot, to: targetURL)
+        }
     }
 
     public static func defaultAppDirectory() -> URL {
@@ -58,7 +82,7 @@ public final class LocalStore: ObservableObject {
     }
 
     private func writeJSON<T: Encodable>(_ value: T, to url: URL) {
-        guard let data = try? encoder.encode(value) else { return }
+        guard let data = try? JSONEncoder().encode(value) else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: url, options: .atomic)
     }
@@ -84,7 +108,49 @@ public final class LocalStore: ObservableObject {
         favorites = readJSON([FavoriteEntry].self, from: dir.appendingPathComponent("favorites.json")) ?? []
         feedPreferences = readJSON(FeedPreferences.self, from: dir.appendingPathComponent("feed_prefs.json")) ?? FeedPreferences()
         searchHistory = readJSON([String].self, from: dir.appendingPathComponent("search_history.json")) ?? []
-        seenFeed = readJSON([SeenFeedEntry].self, from: dir.appendingPathComponent("seen_feed.json")) ?? []
+        let targetSeenURL = dir.appendingPathComponent("seen_feed.json")
+        let rawSeen = readJSON([SeenFeedEntry].self, from: targetSeenURL) ?? []
+        var deduped: [SeenFeedEntry] = []
+        var indexById: [String: Int] = [:]
+        for entry in rawSeen.sorted(by: { $0.seenAt < $1.seenAt }) {
+            let sid = entry.seriesId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sid.isEmpty else { continue }
+            var normalized = entry
+            normalized.seriesId = sid
+            if let existingIdx = indexById[sid] {
+                let prev = deduped[existingIdx]
+                let prevTier = Self.normalizeTier(prev.tier)
+                let nextTier = Self.normalizeTier(normalized.tier)
+                if normalized.feedEntryId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    normalized.feedEntryId = prev.feedEntryId
+                }
+                if normalized.recFilterInfo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    normalized.recFilterInfo = prev.recFilterInfo
+                }
+                if Self.tierRank(prevTier) > Self.tierRank(nextTier) {
+                    normalized.tier = prevTier
+                    if prevTier == Self.tierCompleted {
+                        normalized.seenAt = max(prev.seenAt, normalized.seenAt)
+                    }
+                } else {
+                    normalized.tier = nextTier
+                }
+                deduped.remove(at: existingIdx)
+                indexById = Dictionary(uniqueKeysWithValues: deduped.enumerated().map { ($0.element.seriesId, $0.offset) })
+            }
+            indexById[sid] = deduped.count
+            deduped.append(normalized)
+        }
+        if deduped.count > Self.maxSeenFeedEntries {
+            deduped = Array(deduped.suffix(Self.maxSeenFeedEntries))
+        }
+        lock.lock()
+        seenFeedFlushTask?.cancel()
+        seenFeedFlushTask = nil
+        seenFeedFileURL = targetSeenURL
+        seenFeed = deduped
+        seenFeedDirty = false
+        lock.unlock()
         resumeState = readJSON(ResumePlaybackState.self, from: dir.appendingPathComponent("resume.json"))
     }
 
@@ -104,6 +170,7 @@ public final class LocalStore: ObservableObject {
     }
 
     public func saveAuthSession(_ session: AuthSession) {
+        flushSeenFeed()
         if useKeychain, let data = try? encoder.encode(session) {
             _ = KeychainStore.set(data, forKey: keychainSessionKey)
         } else {
@@ -117,6 +184,7 @@ public final class LocalStore: ObservableObject {
     }
 
     public func clearAuthSession() {
+        flushSeenFeed()
         if useKeychain {
             KeychainStore.remove(forKey: keychainSessionKey)
         } else {
@@ -212,25 +280,167 @@ public final class LocalStore: ObservableObject {
         publish { self.resumeState = state }
     }
 
-    public func markSeen(seriesId: String, recFilterInfo: String = "") {
-        let sid = seriesId.trimmingCharacters(in: .whitespaces)
-        guard !sid.isEmpty else { return }
-        lock.lock()
-        seenFeed.removeAll { $0.seriesId == sid }
-        seenFeed.append(SeenFeedEntry(seriesId: sid, recFilterInfo: recFilterInfo, seenAt: ByteHelpers.nowMs()))
-        let cutoff = ByteHelpers.nowMs() - Int64(HomeFeedPolicy.recentSeenWindowDays) * 86_400_000
-        seenFeed = seenFeed.filter { $0.seenAt >= cutoff }
-        if seenFeed.count > 600 { seenFeed = Array(seenFeed.suffix(600)) }
-        let snapshot = seenFeed
-        lock.unlock()
-        writeJSON(snapshot, to: accountDir.appendingPathComponent("seen_feed.json"))
+    private static func normalizeTier(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case tierFlash: return tierFlash
+        case tierCompleted: return tierCompleted
+        default: return tierWatched
+        }
     }
 
-    public func recentSeenIds() -> [String] {
-        let cutoff = ByteHelpers.nowMs() - Int64(HomeFeedPolicy.recentSeenWindowDays) * 86_400_000
+    private static func tierRank(_ tier: String) -> Int {
+        switch tier {
+        case tierFlash: return 1
+        case tierCompleted: return 3
+        default: return 2
+        }
+    }
+
+    private static func isSeenEntryActive(_ entry: SeenFeedEntry, nowMs: Int64) -> Bool {
+        switch normalizeTier(entry.tier) {
+        case tierCompleted:
+            return true
+        case tierFlash:
+            return entry.seenAt >= (nowMs - flashWindowMs)
+        default:
+            return entry.seenAt >= (nowMs - watchedWindowMs)
+        }
+    }
+
+    public func markSeen(
+        seriesId: String,
+        recFilterInfo: String = "",
+        feedEntryId: String = "",
+        tier: String = LocalStore.tierWatched,
+        nowMs: Int64 = ByteHelpers.nowMs()
+    ) {
+        markFeedSeen(seriesId: seriesId, recFilterInfo: recFilterInfo, feedEntryId: feedEntryId, tier: tier, nowMs: nowMs)
+    }
+
+    public func markFeedSeen(
+        seriesId: String,
+        recFilterInfo: String = "",
+        feedEntryId: String = "",
+        tier: String = LocalStore.tierWatched,
+        nowMs: Int64 = ByteHelpers.nowMs()
+    ) {
+        let sid = seriesId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty else { return }
+        let cleanFilter = recFilterInfo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEntryId = feedEntryId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let incomingTier = Self.normalizeTier(tier)
+
+        lock.lock()
+        var prev: SeenFeedEntry? = nil
+        if let idx = seenFeed.firstIndex(where: { $0.seriesId == sid }) {
+            prev = seenFeed.remove(at: idx)
+        }
+        let mergedFilter = cleanFilter.isEmpty ? (prev?.recFilterInfo ?? "") : cleanFilter
+        let mergedEntryId = cleanEntryId.isEmpty ? (prev?.feedEntryId ?? "") : cleanEntryId
+        let prevTier = prev.map { Self.normalizeTier($0.tier) }
+        let mergedTier: String
+        if let pt = prevTier, Self.tierRank(pt) > Self.tierRank(incomingTier) {
+            mergedTier = pt
+        } else {
+            mergedTier = incomingTier
+        }
+        let mergedSeenAt: Int64
+        if let p = prev, prevTier == Self.tierCompleted && incomingTier != Self.tierCompleted {
+            mergedSeenAt = max(p.seenAt, nowMs)
+        } else {
+            mergedSeenAt = nowMs
+        }
+        seenFeed.append(SeenFeedEntry(
+            seriesId: sid,
+            recFilterInfo: mergedFilter,
+            seenAt: mergedSeenAt,
+            feedEntryId: mergedEntryId,
+            tier: mergedTier
+        ))
+        if seenFeed.count > Self.maxSeenFeedEntries {
+            seenFeed = Array(seenFeed.suffix(Self.maxSeenFeedEntries))
+        }
+        seenFeedDirty = true
+        seenFeedFlushTask?.cancel()
+        seenFeedFlushTask = Task.detached(priority: .utility) { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.flushSeenFeed()
+        }
+        lock.unlock()
+    }
+
+    public func flushSeenFeed() {
+        lock.lock()
+        seenFeedFlushTask?.cancel()
+        seenFeedFlushTask = nil
+        guard seenFeedDirty else {
+            lock.unlock()
+            return
+        }
+        seenFeedDirty = false
+        let snapshot = seenFeed
+        let targetURL = seenFeedFileURL
+        lock.unlock()
+        writeJSON(snapshot, to: targetURL)
+    }
+
+    public func recentSeenIds(nowMs: Int64 = ByteHelpers.nowMs()) -> [String] {
         lock.lock()
         defer { lock.unlock() }
-        return seenFeed.filter { $0.seenAt >= cutoff }.map { $0.seriesId }
+        return seenFeed.filter { Self.isSeenEntryActive($0, nowMs: nowMs) }.map { $0.seriesId }
+    }
+
+    public func activeSeenCount(nowMs: Int64 = ByteHelpers.nowMs()) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return seenFeed.reduce(0) { count, entry in
+            count + (Self.isSeenEntryActive(entry, nowMs: nowMs) ? 1 : 0)
+        }
+    }
+
+    public func recentSeenFeedEntryIds(limit: Int = 100) -> [String] {
+        guard limit > 0 else { return [] }
+        lock.lock()
+        let ordered = seenFeed.sorted { $0.seenAt < $1.seenAt }
+        lock.unlock()
+        var out: [String] = []
+        var seen = Set<String>()
+        for entry in ordered.reversed() {
+            let eid = entry.feedEntryId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !eid.isEmpty && seen.insert(eid).inserted {
+                out.append(eid)
+                if out.count >= limit { break }
+            }
+        }
+        return out.reversed()
+    }
+
+    public func recentSeenSeriesIds(limit: Int = 120) -> [String] {
+        guard limit > 0 else { return [] }
+        lock.lock()
+        let ordered = seenFeed.sorted { $0.seenAt < $1.seenAt }
+        lock.unlock()
+        var out: [String] = []
+        var seen = Set<String>()
+        for entry in ordered.reversed() {
+            let sid = entry.seriesId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sid.isEmpty && seen.insert(sid).inserted {
+                out.append(sid)
+                if out.count >= limit { break }
+            }
+        }
+        return out.reversed()
+    }
+
+    public func clearSeenFeed() {
+        lock.lock()
+        seenFeedFlushTask?.cancel()
+        seenFeedFlushTask = nil
+        seenFeed.removeAll()
+        seenFeedDirty = true
+        lock.unlock()
+        flushSeenFeed()
     }
 
     public func addDislikedSeries(_ seriesId: String) {

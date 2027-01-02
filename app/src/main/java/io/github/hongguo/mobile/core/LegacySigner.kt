@@ -51,7 +51,8 @@ object LegacySigner {
         "api5-normal-sinfonlinec.fqnovel.com",
         "api5-normal-lf.fqnovel.com",
         "api5-normal-hl.fqnovel.com",
-        "api5-normal-lq.fqnovel.com"
+        "api5-normal-lq.fqnovel.com",
+        "api3-normal-hl.fqnovel.com"
     )
 
     val VIDEO_TAB_HOSTS = listOf(
@@ -901,8 +902,10 @@ object LegacySigner {
             "x-ss-req-ticket" to ticket.toString(),
             "x-tt-request-tag" to "t=0;n=0",
             "sdk-version" to "2",
-            "passport-sdk-version" to "50561",
+            "passport-sdk-version" to "6031190",
             "x-xs-from-web" to "0",
+            "x-tt-store-region" to "cn",
+            "x-tt-store-region-src" to "did",
             "x-khronos" to khronos.toString(),
             "x-ladon" to ByteHelpers.base64Encode(ByteHelpers.be32(khronos)),
             "x-argus" to ByteHelpers.base64Encode(ByteHelpers.le32(khronos)),

@@ -275,6 +275,8 @@ public final class AccountManager: ObservableObject {
                     await MainActor.run { self.sessionExpired = false }
                     apiClient.registrar.pinIdentity(identity)
                     apiClient.resetFeedStateForAccountChange()
+                    apiClient.hydrateDislikedSeriesIds(localStore.feedPreferences.dislikedSeriesIds)
+                    apiClient.hydrateSeenState(entryIds: localStore.recentSeenFeedEntryIds(), seriesIds: localStore.recentSeenSeriesIds())
                     lock.lock(); smsCookieMap.removeAll(); smsXTtToken = ""; lock.unlock()
                     Task { _ = await self.syncCloudLibrary() }
                     return .success(profile: profile)
@@ -318,6 +320,8 @@ public final class AccountManager: ObservableObject {
             await MainActor.run { self.sessionExpired = false }
             if let id = identity { apiClient.registrar.pinIdentity(id) }
             apiClient.resetFeedStateForAccountChange()
+            apiClient.hydrateDislikedSeriesIds(localStore.feedPreferences.dislikedSeriesIds)
+            apiClient.hydrateSeenState(entryIds: localStore.recentSeenFeedEntryIds(), seriesIds: localStore.recentSeenSeriesIds())
             Task { _ = await self.syncCloudLibrary() }
             return .success(profile: profile)
         } catch {
@@ -334,6 +338,8 @@ public final class AccountManager: ObservableObject {
         lastProgressUploadMs.removeAll()
         lock.unlock()
         apiClient.resetFeedStateForAccountChange()
+        apiClient.hydrateDislikedSeriesIds(localStore.feedPreferences.dislikedSeriesIds)
+        apiClient.hydrateSeenState(entryIds: localStore.recentSeenFeedEntryIds(), seriesIds: localStore.recentSeenSeriesIds())
     }
 
     @discardableResult
@@ -361,7 +367,7 @@ public final class AccountManager: ObservableObject {
                     "is_cancelled": !added,
                     "update_bookshelf_video_list": [["book_id": seriesId, "modify_time": nowSec, "video_shelf_operate_type": opType, "book_type": 2]]
                 ]).utf8)
-                for path in ["/reading/bookapi/bookshelf/video/update/v", "/reading/bookapi/bookshelf/video/update/v1/"] {
+                for path in ["/reading/bookapi/bookshelf/video/update/v1/", "/reading/bookapi/bookshelf/video/update/v"] {
                     let signed = try LegacySigner.signedAppRequest(apiPath: path, bodyBytes: body, identity: identity, host: "api5-normal-sinfonlineb.fqnovel.com", cookieHeader: session.cookieHeader, xTtToken: session.xTtToken.isEmpty ? nil : session.xTtToken)
                     let resp = try await httpClient.execute(url: signed.url, method: "POST", headers: signed.headers, body: body, timeoutSec: 8)
                     if resp.isSuccessful && !resp.text.isEmpty { break }
@@ -420,13 +426,20 @@ public final class AccountManager: ObservableObject {
             var seen = Set<String>()
             var offset = 0
             for _ in 0..<5 {
-                guard let signed = try? LegacySigner.signedAppRequest(
-                    apiPath: "/reading/bookapi/bookshelf/video/list/v",
-                    values: [("offset", String(offset)), ("limit", "50")],
-                    identity: identity, host: "api5-normal-sinfonlineb.fqnovel.com", cookieHeader: session.cookieHeader, xTtToken: session.xTtToken.isEmpty ? nil : session.xTtToken
-                ), let resp = try? await httpClient.execute(url: signed.url, headers: signed.headers, timeoutSec: 10),
-                   resp.isSuccessful, let json = JSONVal.parsePreservingLargeInts(resp.text, fieldNames: ["book_id", "series_id"]),
-                   json.optInt("code", -1) == 0, let d = json.optObj("data") else { break }
+                var listData: JSONVal? = nil
+                for path in ["/reading/bookapi/bookshelf/video/list/v1/", "/reading/bookapi/bookshelf/video/list/v"] {
+                    if let signed = try? LegacySigner.signedAppRequest(
+                        apiPath: path,
+                        values: [("offset", String(offset)), ("limit", "50")],
+                        identity: identity, host: "api5-normal-sinfonlineb.fqnovel.com", cookieHeader: session.cookieHeader, xTtToken: session.xTtToken.isEmpty ? nil : session.xTtToken
+                    ), let resp = try? await httpClient.execute(url: signed.url, headers: signed.headers, timeoutSec: 10),
+                       resp.isSuccessful, let json = JSONVal.parsePreservingLargeInts(resp.text, fieldNames: ["book_id", "series_id"]),
+                       json.optInt("code", -1) == 0, let d = json.optObj("data") {
+                        listData = d
+                        break
+                    }
+                }
+                guard let d = listData else { break }
                 let arr = d.optArr("video_list") ?? d.optArr("data_list") ?? d.optArr("books") ?? []
                 for row in arr {
                     let sid = row.optString("series_id").ifEmpty { row.optString("book_id_str").ifEmpty { row.optString("book_id") } }.trimmingCharacters(in: .whitespaces)

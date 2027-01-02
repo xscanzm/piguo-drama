@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -294,6 +295,7 @@ fun VerticalDramaPlayer(
     onFullscreenHudVisibleChange: ((Boolean) -> Unit)? = null,
     isFullscreenLocked: Boolean? = null,
     onFullscreenLockedChange: ((Boolean) -> Unit)? = null,
+    anySheetOpen: Boolean = false,
     onVideoAspectKnown: (width: Int, height: Int) -> Unit = { _, _ -> },
     onFlushProgress: () -> Unit = {},
     currentEpisodeIndex: Int = 1,
@@ -434,9 +436,10 @@ fun VerticalDramaPlayer(
         ui.isUserPaused,
         ui.isScrubbing,
         isScreenLocked,
+        anySheetOpen,
         ui.fullscreenHudPulse
     ) {
-        if (isActive && isFullscreen && effectiveFullscreenHudVisible && ui.isPlaying && !ui.isUserPaused && !ui.isScrubbing && !isScreenLocked) {
+        if (isActive && isFullscreen && effectiveFullscreenHudVisible && ui.isPlaying && !ui.isUserPaused && !ui.isScrubbing && !isScreenLocked && !anySheetOpen) {
             delay(3500L)
             updateFullscreenHudVisible(false)
         }
@@ -1142,6 +1145,7 @@ fun VerticalDramaPlayer(
                 onClick = { onToggleFullscreen(false) },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
+                    .displayCutoutPadding()
                     .padding(end = 18.dp, bottom = 34.dp)
                     .size(40.dp)
                     .background(Color.Black.copy(alpha = 0.5f), CircleShape)
@@ -1173,6 +1177,7 @@ fun VerticalDramaPlayer(
                 },
                 modifier = Modifier
                     .align(Alignment.CenterStart)
+                    .displayCutoutPadding()
                     .padding(start = 18.dp)
                     .size(42.dp)
                     .background(

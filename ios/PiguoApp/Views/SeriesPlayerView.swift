@@ -11,6 +11,7 @@ struct SeriesPlayerView: View {
     @EnvironmentObject private var accountManager: AccountManager
 
     @StateObject private var player = DramaPlayerController()
+    @StateObject private var batteryMonitor = BatteryStatusMonitor()
 
     @State private var currentSummary: DramaSummary
     @State private var detail: DramaDetail? = nil
@@ -23,12 +24,17 @@ struct SeriesPlayerView: View {
     @State private var showQualitySheet = false
     @State private var pipTrigger = 0
     @State private var hideTask: Task<Void, Never>? = nil
+    @State private var episodeBadgeTask: Task<Void, Never>? = nil
     @State private var episodeBadgeVisible = false
     @State private var endSuggestion: ResumePlaybackPolicy.SeriesEndSuggestion? = nil
-    @State private var isLongPressing3x = false
-    @State private var savedRateBefore3x: Float = 1.0
+    @State private var isLongPressingSpeed = false
+    @State private var activeLongPressRate: Float = 2.0
+    @State private var savedRateBeforeLongPress: Float = 1.0
+    @State private var wasPlayingBeforeLongPress = false
     @State private var draggingSeek = false
     @State private var seekSliderValue: Double = 0
+    @State private var lastSavedSecond: Int = -1
+    @State private var lastConsumeWallMs: Int64 = 0
 
     init(target: SeriesLaunchTarget, onClose: @escaping () -> Void) {
         self.target = target
@@ -42,13 +48,15 @@ struct SeriesPlayerView: View {
     var body: some View {
         GeometryReader { geo in
             let isWide = geo.size.width >= 820
+            let isFullscreenWindow = BatteryStatusMonitor.shouldShowFullscreenBatteryBadge(containerWidth: geo.size.width)
             ZStack {
                 Color.black.ignoresSafeArea()
                 HStack(spacing: 0) {
                     playerStage(
                         width: (isWide && showSideEpisodes) ? max(420, geo.size.width - 330) : geo.size.width,
                         height: geo.size.height,
-                        isWide: isWide
+                        isWide: isWide,
+                        isFullscreenWindow: isFullscreenWindow
                     )
                     if isWide && showSideEpisodes {
                         Divider().overlay(Color.white.opacity(0.08))
@@ -59,6 +67,8 @@ struct SeriesPlayerView: View {
                 }
             }
         }
+        .statusBarHidden(true)
+        .persistentSystemOverlays(showControls ? .automatic : .hidden)
         .sheet(isPresented: $showEpisodeSheet) {
             NavigationStack {
                 episodeGridContent
@@ -79,6 +89,36 @@ struct SeriesPlayerView: View {
                 }
             }
         }
+        .onAppear {
+            batteryMonitor.start()
+        }
+        .onChange(of: player.isPlaying) { playing in
+            if playing {
+                lastConsumeWallMs = ByteHelpers.nowMs()
+                if showControls { scheduleAutoHide() }
+            } else {
+                lastConsumeWallMs = 0
+                hideTask?.cancel()
+            }
+        }
+        .onChange(of: showEpisodeSheet) { open in
+            if open { hideTask?.cancel() } else if showControls { scheduleAutoHide() }
+        }
+        .onChange(of: showQualitySheet) { open in
+            if open { hideTask?.cancel() } else if showControls { scheduleAutoHide() }
+        }
+        .onChange(of: player.errorText) { err in
+            if err != nil {
+                hideTask?.cancel()
+                showControls = true
+            }
+        }
+        .onChange(of: endSuggestion != nil) { showing in
+            if showing {
+                hideTask?.cancel()
+                showControls = true
+            }
+        }
         .task {
             player.attach(localStore: localStore, apiClient: container.apiClient, accountManager: accountManager)
             player.onEpisodeFinished = { handleEpisodeFinished() }
@@ -86,8 +126,25 @@ struct SeriesPlayerView: View {
             player.onRemotePrev = { goPrevEpisode() }
             player.onProgressTick = { pos, _ in
                 if !draggingSeek { seekSliderValue = Double(pos) }
-                if pos > 0 && Int(pos / 1000) % 5 == 0 {
+                let sec = Int(pos / 1000)
+                if pos > 0 && sec % 5 == 0 && sec != lastSavedSecond {
+                    lastSavedSecond = sec
                     player.persistCurrentProgress()
+                }
+                if player.isPlaying && !draggingSeek {
+                    let now = ByteHelpers.nowMs()
+                    let delta: Int64
+                    if lastConsumeWallMs > 0 {
+                        delta = min(max(0, now - lastConsumeWallMs), FeedConsumptionTracker.maxTickDeltaMs)
+                    } else {
+                        delta = 400
+                    }
+                    lastConsumeWallMs = now
+                    if delta > 0 {
+                        container.apiClient.consumptionTracker.recordPlaybackDelta(seriesId: currentSummary.seriesId, deltaMs: delta)
+                    }
+                } else {
+                    lastConsumeWallMs = 0
                 }
             }
             await loadSeries(target.summary, startEp: target.startEpisodeIndex, startPosMs: target.startPositionMs)
@@ -95,13 +152,16 @@ struct SeriesPlayerView: View {
         }
         .onDisappear {
             hideTask?.cancel()
+            episodeBadgeTask?.cancel()
+            batteryMonitor.stop()
             player.persistCurrentProgress()
-            player.stop()
+            localStore.flushSeenFeed()
+            player.cleanup()
         }
     }
 
     @ViewBuilder
-    private func playerStage(width: CGFloat, height: CGFloat, isWide: Bool) -> some View {
+    private func playerStage(width: CGFloat, height: CGFloat, isWide: Bool, isFullscreenWindow: Bool) -> some View {
         ZStack {
             VideoSurfaceView(
                 player: player.player,
@@ -117,12 +177,19 @@ struct SeriesPlayerView: View {
             }
             .onLongPressGesture(minimumDuration: 0.35, pressing: { pressing in
                 if pressing {
-                    savedRateBefore3x = player.playbackRate
-                    isLongPressing3x = true
-                    player.player.rate = 3.0
-                } else if isLongPressing3x {
-                    isLongPressing3x = false
-                    if player.isPlaying { player.player.rate = savedRateBefore3x }
+                    guard !isLongPressingSpeed else { return }
+                    savedRateBeforeLongPress = player.playbackRate
+                    wasPlayingBeforeLongPress = player.isPlaying
+                    activeLongPressRate = player.playbackRate >= 2.0 ? 3.0 : 2.0
+                    isLongPressingSpeed = true
+                    player.player.rate = activeLongPressRate
+                } else if isLongPressingSpeed {
+                    isLongPressingSpeed = false
+                    if wasPlayingBeforeLongPress {
+                        player.player.rate = savedRateBeforeLongPress
+                    } else {
+                        player.player.pause()
+                    }
                 }
             }, perform: {})
             .gesture(
@@ -133,10 +200,10 @@ struct SeriesPlayerView: View {
                     }
             )
 
-            // 3x speed indicator
-            if isLongPressing3x {
+            // Long-press speed indicator
+            if isLongPressingSpeed {
                 VStack {
-                    Text("3.0x 倍速快进中")
+                    Text(String(format: "%.0fx 倍速快进中", activeLongPressRate))
                         .font(.caption.bold())
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
@@ -173,7 +240,13 @@ struct SeriesPlayerView: View {
             if let err = player.errorText {
                 VStack(spacing: 12) {
                     Text(err).foregroundStyle(.white).multilineTextAlignment(.center)
-                    Button("重试本集") { playEpisode(index: currentEpisodeIndex, startMs: player.currentTimeMs) }
+                    Button("重试本集") {
+                        if episodes.isEmpty {
+                            Task { await loadSeries(currentSummary, startEp: currentEpisodeIndex, startPosMs: target.startPositionMs) }
+                        } else {
+                            playEpisode(index: currentEpisodeIndex, startMs: player.currentTimeMs)
+                        }
+                    }
                         .buttonStyle(.borderedProminent)
                         .tint(PiguoTheme.coralRed)
                 }
@@ -279,6 +352,10 @@ struct SeriesPlayerView: View {
                                     .background(Color.black.opacity(0.45), in: Circle())
                             }
                             .buttonStyle(.plain)
+                        }
+
+                        if isFullscreenWindow {
+                            FullscreenBatteryTimeBadge(monitor: batteryMonitor)
                         }
                     }
                     .padding()
@@ -501,6 +578,7 @@ struct SeriesPlayerView: View {
         endSuggestion = nil
         detail = nil
         related = nil
+        player.errorText = nil
         do {
             let d = try await container.apiClient.fetchSeriesDetail(seriesId: summary.seriesId)
             detail = d
@@ -518,6 +596,8 @@ struct SeriesPlayerView: View {
         guard let ep = episodes.first(where: { $0.index == index }) else { return }
         currentEpisodeIndex = index
         endSuggestion = nil
+        lastSavedSecond = -1
+        lastConsumeWallMs = 0
         player.loadEpisode(
             seriesId: currentSummary.seriesId,
             title: currentSummary.title,
@@ -525,17 +605,29 @@ struct SeriesPlayerView: View {
             vid: ep.vid,
             episodeIndex: ep.index,
             totalEpisodes: episodes.count,
-            startPositionMs: startMs
+            startPositionMs: startMs,
+            feedEntryId: currentSummary.feedEntryId
         )
+        episodeBadgeTask?.cancel()
         episodeBadgeVisible = true
-        Task {
+        episodeBadgeTask = Task {
             try? await Task.sleep(nanoseconds: 6_000_000_000)
-            episodeBadgeVisible = false
+            guard !Task.isCancelled else { return }
+            await MainActor.run { episodeBadgeVisible = false }
         }
         scheduleAutoHide()
     }
 
     private func handleEpisodeFinished() {
+        let isLastEpisode = !episodes.isEmpty && currentEpisodeIndex >= episodes.count
+        if isLastEpisode {
+            localStore.markFeedSeen(
+                seriesId: currentSummary.seriesId,
+                recFilterInfo: currentSummary.recFilterInfo,
+                feedEntryId: currentSummary.feedEntryId,
+                tier: LocalStore.tierCompleted
+            )
+        }
         guard localStore.settings.autoPlayNext else { return }
         if currentEpisodeIndex < episodes.count {
             playEpisode(index: currentEpisodeIndex + 1, startMs: 0)
@@ -561,10 +653,24 @@ struct SeriesPlayerView: View {
 
     private func scheduleAutoHide() {
         hideTask?.cancel()
-        guard localStore.settings.autoCleanFullSeriesPlayer else { return }
+        guard localStore.settings.autoCleanFullSeriesPlayer,
+              player.isPlaying,
+              !draggingSeek,
+              !isLongPressingSpeed,
+              !showEpisodeSheet,
+              !showQualitySheet,
+              player.errorText == nil,
+              endSuggestion == nil else { return }
         hideTask = Task {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
-            guard !Task.isCancelled, !draggingSeek else { return }
+            guard !Task.isCancelled,
+                  player.isPlaying,
+                  !draggingSeek,
+                  !isLongPressingSpeed,
+                  !showEpisodeSheet,
+                  !showQualitySheet,
+                  player.errorText == nil,
+                  endSuggestion == nil else { return }
             await MainActor.run {
                 withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
             }

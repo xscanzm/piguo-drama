@@ -12,20 +12,36 @@ struct HomeFeedView: View {
 
     @StateObject private var player = DramaPlayerController()
 
+    private struct ChannelFeedSession {
+        var items: [DramaSummary] = []
+        var currentIndex: Int = 0
+        var currentPage: Int = 0
+        var hasMore: Bool = true
+    }
+
     @State private var channel: String = "hot-drama"
+    @State private var channelSessions: [String: ChannelFeedSession] = [:]
     @State private var items: [DramaSummary] = []
     @State private var currentIndex: Int = 0
     @State private var currentPage: Int = 0
     @State private var hasMore: Bool = true
     @State private var loading: Bool = false
+    @State private var isLoadingMore: Bool = false
     @State private var errorMsg: String? = nil
     @State private var activeDetail: DramaDetail? = nil
     @State private var showDetailSheet = false
     @State private var showQualitySheet = false
     @State private var undoDisliked: DramaSummary? = nil
-    @State private var showControls = true
     @State private var showSidePanel = true
     @State private var pipTrigger = 0
+    @State private var loadTask: Task<Void, Never>? = nil
+    @State private var detailTask: Task<Void, Never>? = nil
+    @State private var watchedPromotionTask: Task<Void, Never>? = nil
+    @State private var loadSeq: Int = 0
+    @State private var currentExposedDrama: DramaSummary? = nil
+    @State private var currentItemShownAtMs: Int64 = 0
+    @State private var currentExposedHadError: Bool = false
+    @State private var lastConsumeWallMs: Int64 = 0
 
     private let channels: [(String, String)] = [
         ("hot-drama", "推荐"),
@@ -77,8 +93,7 @@ struct HomeFeedView: View {
                                 ForEach(channels, id: \.0) { key, label in
                                     Button {
                                         guard channel != key else { return }
-                                        channel = key
-                                        Task { await reloadFeed(force: true) }
+                                        switchChannel(to: key)
                                     } label: {
                                         Text(label)
                                             .font(.system(size: 15, weight: channel == key ? .bold : .medium))
@@ -96,7 +111,8 @@ struct HomeFeedView: View {
                             ForEach(qualityFilters, id: \.0) { key, label in
                                 Button {
                                     localStore.updateSettings { $0.feedQualityFilter = key }
-                                    Task { await reloadFeed(force: true) }
+                                    channelSessions.removeAll()
+                                    startReload(force: true)
                                 } label: {
                                     HStack {
                                         Text(label)
@@ -180,22 +196,56 @@ struct HomeFeedView: View {
             player.onRemotePrev = { goPrev() }
             player.onProgressTick = { _, _ in
                 if let d = currentDrama, player.isPlaying {
-                    container.apiClient.consumptionTracker.recordPlaybackDelta(seriesId: d.seriesId, deltaMs: 400)
+                    let now = ByteHelpers.nowMs()
+                    let delta: Int64
+                    if lastConsumeWallMs > 0 {
+                        delta = min(max(0, now - lastConsumeWallMs), FeedConsumptionTracker.maxTickDeltaMs)
+                    } else {
+                        delta = 400
+                    }
+                    lastConsumeWallMs = now
+                    if delta > 0 {
+                        container.apiClient.consumptionTracker.recordPlaybackDelta(seriesId: d.seriesId, deltaMs: delta)
+                    }
+                } else {
+                    lastConsumeWallMs = 0
                 }
             }
             if items.isEmpty {
-                await reloadFeed(force: false)
+                startReload(force: false)
+            }
+        }
+        .onChange(of: player.errorText) { err in
+            if err != nil {
+                currentExposedHadError = true
+                watchedPromotionTask?.cancel()
             }
         }
         .onChange(of: isVisible) { visible in
             if visible {
-                if currentDrama != nil { player.play() }
+                if let drama = currentDrama {
+                    if currentExposedDrama?.seriesId != drama.seriesId {
+                        beginExposure(for: drama, channelKey: channel)
+                    }
+                    player.play()
+                }
             } else {
+                commitCurrentExposure(isLeaving: true)
+                watchedPromotionTask?.cancel()
+                lastConsumeWallMs = 0
                 player.pause()
+                player.deactivateRemoteCommands()
             }
         }
         .onDisappear {
+            commitCurrentExposure(isLeaving: true)
+            watchedPromotionTask?.cancel()
+            detailTask?.cancel()
+            loadTask?.cancel()
+            saveCurrentSession()
+            localStore.flushSeenFeed()
             player.pause()
+            player.deactivateRemoteCommands()
         }
     }
 
@@ -234,7 +284,6 @@ struct HomeFeedView: View {
                     .contentShape(Rectangle())
                     .onTapGesture {
                         player.togglePlayPause()
-                        withAnimation(.easeInOut(duration: 0.15)) { showControls = true }
                     }
                     .gesture(
                         DragGesture(minimumDistance: 36)
@@ -363,11 +412,24 @@ struct HomeFeedView: View {
                     .foregroundStyle(PiguoTheme.textSecondary)
             } else if let err = errorMsg {
                 VStack(spacing: 12) {
-                    Text(err).foregroundStyle(PiguoTheme.textSecondary)
-                    Button("重新加载") { Task { await reloadFeed(force: true) } }
-                        .buttonStyle(.borderedProminent)
-                        .tint(PiguoTheme.coralRed)
+                    Text(err)
+                        .foregroundStyle(PiguoTheme.textSecondary)
+                        .multilineTextAlignment(.center)
+                    HStack(spacing: 12) {
+                        Button("换一批") { startReload(force: true) }
+                            .buttonStyle(.borderedProminent)
+                            .tint(PiguoTheme.coralRed)
+                        if localStore.settings.feedQualityFilter != "all" {
+                            Button("切回全部") {
+                                localStore.updateSettings { $0.feedQualityFilter = "all" }
+                                channelSessions.removeAll()
+                                startReload(force: true)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
                 }
+                .padding(.horizontal, 24)
             }
         }
         .frame(width: width, height: height)
@@ -531,60 +593,280 @@ struct HomeFeedView: View {
         .buttonStyle(.plain)
     }
 
-    private func reloadFeed(force: Bool) async {
+    private func saveCurrentSession() {
+        channelSessions[channel] = ChannelFeedSession(
+            items: items,
+            currentIndex: currentIndex,
+            currentPage: currentPage,
+            hasMore: hasMore
+        )
+    }
+
+    private func switchChannel(to nextChannel: String) {
+        commitCurrentExposure(isLeaving: true)
+        watchedPromotionTask?.cancel()
+        detailTask?.cancel()
+        loadTask?.cancel()
+        loadSeq += 1
+        saveCurrentSession()
+
+        channel = nextChannel
+        activeDetail = nil
+        errorMsg = nil
+        isLoadingMore = false
+        player.stop()
+
+        if let saved = channelSessions[nextChannel], !saved.items.isEmpty {
+            items = saved.items
+            currentIndex = min(max(0, saved.currentIndex), saved.items.count - 1)
+            currentPage = saved.currentPage
+            hasMore = saved.hasMore
+            loading = false
+            if isVisible {
+                playCurrentItem()
+            }
+        } else {
+            items = []
+            currentIndex = 0
+            currentPage = 0
+            hasMore = true
+            startReload(force: false)
+        }
+    }
+
+    private func beginExposure(for drama: DramaSummary, channelKey: String) {
+        currentExposedDrama = drama
+        currentItemShownAtMs = ByteHelpers.nowMs()
+        currentExposedHadError = false
+        watchedPromotionTask?.cancel()
+        watchedPromotionTask = Task {
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard isVisible,
+                      currentExposedDrama?.seriesId == drama.seriesId,
+                      !currentExposedHadError,
+                      player.errorText == nil else { return }
+                localStore.markFeedSeen(
+                    seriesId: drama.seriesId,
+                    recFilterInfo: drama.recFilterInfo,
+                    feedEntryId: drama.feedEntryId,
+                    tier: LocalStore.tierWatched
+                )
+            }
+        }
+    }
+
+    private func commitCurrentExposure(isLeaving: Bool) {
+        guard let drama = currentExposedDrama, currentItemShownAtMs > 0 else { return }
+        let dwellMs = max(0, ByteHelpers.nowMs() - currentItemShownAtMs)
+        if dwellMs < 1_500 {
+            if !currentExposedHadError && player.errorText == nil {
+                localStore.markFeedSeen(
+                    seriesId: drama.seriesId,
+                    recFilterInfo: drama.recFilterInfo,
+                    feedEntryId: drama.feedEntryId,
+                    tier: LocalStore.tierFlash
+                )
+            }
+        } else {
+            localStore.markFeedSeen(
+                seriesId: drama.seriesId,
+                recFilterInfo: drama.recFilterInfo,
+                feedEntryId: drama.feedEntryId,
+                tier: LocalStore.tierWatched
+            )
+        }
+        if isLeaving {
+            watchedPromotionTask?.cancel()
+            currentExposedDrama = nil
+            currentItemShownAtMs = 0
+            currentExposedHadError = false
+        }
+    }
+
+    private func startReload(force: Bool) {
+        commitCurrentExposure(isLeaving: true)
+        watchedPromotionTask?.cancel()
+        detailTask?.cancel()
+        loadTask?.cancel()
+        loadSeq += 1
+        let seq = loadSeq
+        let reqChannel = channel
+
         loading = true
+        isLoadingMore = false
         errorMsg = nil
         currentPage = 0
         hasMore = true
         if force {
             items = []
             currentIndex = 0
+            activeDetail = nil
             player.stop()
+            channelSessions.removeValue(forKey: reqChannel)
         }
-        await loadNextPage(forceRefresh: force)
-        loading = false
-        if !items.isEmpty && isVisible {
-            playCurrentItem()
+
+        loadTask = Task {
+            await loadNextPage(forceRefresh: force, expectedSeq: seq, reqChannel: reqChannel, advanceAfterLoad: false)
+            guard !Task.isCancelled, seq == loadSeq, channel == reqChannel else { return }
+            loading = false
+            saveCurrentSession()
+            if !items.isEmpty && isVisible {
+                playCurrentItem()
+            }
         }
     }
 
-    private func loadNextPage(forceRefresh: Bool = false) async {
+    private func startLoadNextPage(advanceAfterLoad: Bool = false) {
+        guard hasMore, !isLoadingMore else { return }
+        loadTask?.cancel()
+        loadSeq += 1
+        let seq = loadSeq
+        let reqChannel = channel
+        isLoadingMore = true
+        loadTask = Task {
+            await loadNextPage(forceRefresh: false, expectedSeq: seq, reqChannel: reqChannel, advanceAfterLoad: advanceAfterLoad)
+            guard !Task.isCancelled, seq == loadSeq, channel == reqChannel else { return }
+            isLoadingMore = false
+            saveCurrentSession()
+        }
+    }
+
+    private func enrichItemsForQualityFilter(_ batch: [DramaSummary]) async -> [DramaSummary] {
+        guard !batch.isEmpty else { return [] }
+        let api = container.apiClient
+        var indexed: [(Int, DramaSummary)] = []
+        indexed.reserveCapacity(batch.count)
+        let maxConcurrency = 4
+        await withTaskGroup(of: (Int, DramaSummary).self) { group in
+            for (idx, item) in batch.enumerated() {
+                if Task.isCancelled { break }
+                if idx >= maxConcurrency, let res = await group.next() {
+                    indexed.append(res)
+                }
+                group.addTask {
+                    if item.quality != nil && !item.initialVid.isEmpty {
+                        return (idx, item)
+                    }
+                    if let peeked = api.peekSeriesDetail(item.seriesId) {
+                        return (idx, HomeFeedPolicy.mergeDetailIntoSummary(item, detail: peeked))
+                    }
+                    if let fetched = try? await api.fetchSeriesDetail(seriesId: item.seriesId, anonymous: true) {
+                        return (idx, HomeFeedPolicy.mergeDetailIntoSummary(item, detail: fetched))
+                    }
+                    return (idx, item)
+                }
+            }
+            for await res in group {
+                indexed.append(res)
+            }
+        }
+        return indexed.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+
+    private func loadNextPage(forceRefresh: Bool = false, expectedSeq: Int, reqChannel: String, advanceAfterLoad: Bool) async {
         guard hasMore else { return }
-        let nextPage = currentPage + 1
-        do {
-            let res = try await container.apiClient.fetchRecommendFeed(channelKey: channel, page: nextPage, forceRefresh: forceRefresh)
-            let excluded = HomeFeedPolicy.buildFeedExclusionSet(
-                dislikedSeriesIds: localStore.feedPreferences.dislikedSeriesIds,
-                favoriteIds: localStore.favorites.map(\.seriesId),
-                historyIds: localStore.history.map(\.seriesId),
-                recentSeenIds: localStore.recentSeenIds(),
-                sessionExcludedIds: Set(items.map(\.seriesId))
-            )
-            let filtered = HomeFeedPolicy.filterRecommendedItems(
-                items: res.items,
-                excludedIds: excluded,
-                dislikedTags: Set(localStore.feedPreferences.dislikedTags),
-                qualityFilter: localStore.settings.feedQualityFilter
-            )
-            items.append(contentsOf: filtered.isEmpty ? res.items.filter { s in !items.contains(where: { $0.seriesId == s.seriesId }) } : filtered)
-            currentPage = res.page
-            hasMore = res.hasMore
-            if items.isEmpty { errorMsg = "暂无符合筛选条件的剧集，试试切到「全部」" }
-        } catch {
-            if items.isEmpty { errorMsg = ErrorMessages.friendly(error) }
+        let qualityFilter = localStore.settings.feedQualityFilter
+        let dislikedTags = Set(localStore.feedPreferences.dislikedTags)
+        let baseExcluded = HomeFeedPolicy.buildFeedExclusionSet(
+            dislikedSeriesIds: localStore.feedPreferences.dislikedSeriesIds,
+            favoriteIds: localStore.favorites.map(\.seriesId),
+            historyIds: localStore.history.map(\.seriesId),
+            recentSeenIds: localStore.recentSeenIds(),
+            sessionExcludedIds: Set(items.map(\.seriesId))
+        )
+
+        var targetPage = currentPage + 1
+        var localHasMore = true
+        var lastPage = currentPage
+        var freshFiltered: [DramaSummary] = []
+        var seenFreshIds = Set<String>()
+        var lastError: Error? = nil
+        let maxAttempts = 1 + HomeFeedPolicy.maxQualityExtraPages
+
+        for attempt in 0..<maxAttempts {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+            guard !Task.isCancelled, expectedSeq == loadSeq, channel == reqChannel else { return }
+            do {
+                let res = try await container.apiClient.fetchRecommendFeed(
+                    channelKey: reqChannel,
+                    page: targetPage,
+                    forceRefresh: forceRefresh && attempt == 0
+                )
+                guard !Task.isCancelled, expectedSeq == loadSeq, channel == reqChannel else { return }
+                lastPage = res.page
+                localHasMore = res.hasMore
+
+                let uniqueBatch = res.items.filter { seenFreshIds.insert($0.seriesId).inserted }
+                let preparedBatch: [DramaSummary]
+                if qualityFilter != "all" && !uniqueBatch.isEmpty {
+                    preparedBatch = await enrichItemsForQualityFilter(uniqueBatch)
+                    guard !Task.isCancelled, expectedSeq == loadSeq, channel == reqChannel else { return }
+                } else {
+                    preparedBatch = uniqueBatch
+                }
+
+                let excludedWithBatch = baseExcluded.union(freshFiltered.map(\.seriesId))
+                let matched = HomeFeedPolicy.filterRecommendedItems(
+                    items: preparedBatch,
+                    excludedIds: excludedWithBatch,
+                    dislikedTags: dislikedTags,
+                    qualityFilter: qualityFilter
+                )
+                freshFiltered.append(contentsOf: matched)
+
+                let enough = qualityFilter != "all" ? freshFiltered.count >= 3 : !freshFiltered.isEmpty
+                if enough || !localHasMore {
+                    break
+                }
+                targetPage = res.page + 1
+            } catch {
+                lastError = error
+                break
+            }
+        }
+
+        guard !Task.isCancelled, expectedSeq == loadSeq, channel == reqChannel else { return }
+
+        if !freshFiltered.isEmpty {
+            let recentTags = items.suffix(4).map { HomeFeedPolicy.primaryDiversityKey($0) }.filter { !$0.isEmpty }
+            let reranked = HomeFeedPolicy.rerankForDiversity(items: freshFiltered, recentPrimaryTags: recentTags)
+            items.append(contentsOf: reranked)
+        }
+        if lastPage > currentPage {
+            currentPage = lastPage
+        }
+        hasMore = localHasMore
+        if items.isEmpty {
+            if let err = lastError {
+                errorMsg = ErrorMessages.friendly(err)
+            } else {
+                errorMsg = "暂无符合筛选条件的剧集，试试换一批或切回全部"
+            }
+        } else if advanceAfterLoad && currentIndex + 1 < items.count {
+            commitCurrentExposure(isLeaving: true)
+            currentIndex += 1
+            playCurrentItem()
         }
     }
 
     private func playCurrentItem() {
         guard items.indices.contains(currentIndex) else { return }
         let drama = items[currentIndex]
+        let activeChannel = channel
         activeDetail = nil
-        localStore.markSeen(seriesId: drama.seriesId, recFilterInfo: drama.recFilterInfo)
-        container.apiClient.recordFeedExposure(channelKey: channel, entryId: drama.feedEntryId, seriesId: drama.seriesId)
+        lastConsumeWallMs = 0
+        beginExposure(for: drama, channelKey: activeChannel)
+        container.apiClient.recordFeedExposure(channelKey: activeChannel, entryId: drama.feedEntryId, seriesId: drama.seriesId)
+        container.apiClient.consumptionTracker.registerFeedItem(seriesId: drama.seriesId, entryId: drama.feedEntryId, channelKey: activeChannel)
 
-        Task {
-            let detail = try? await container.apiClient.fetchSeriesDetail(seriesId: drama.seriesId)
-            guard currentDrama?.seriesId == drama.seriesId else { return }
+        detailTask?.cancel()
+        detailTask = Task {
+            let detail = try? await container.apiClient.fetchSeriesDetail(seriesId: drama.seriesId, anonymous: true)
+            guard !Task.isCancelled, currentDrama?.seriesId == drama.seriesId, channel == activeChannel else { return }
             if let d = detail {
                 activeDetail = d
                 let merged = HomeFeedPolicy.mergeDetailIntoSummary(drama, detail: d)
@@ -594,6 +876,8 @@ struct HomeFeedView: View {
             }
             let vid = drama.initialVid.isEmpty ? (detail?.episodes.first?.vid ?? "") : drama.initialVid
             guard !vid.isEmpty else {
+                currentExposedHadError = true
+                watchedPromotionTask?.cancel()
                 player.errorText = "未获取到本集播放编号，请下滑切换下一部"
                 player.isBuffering = false
                 return
@@ -604,42 +888,47 @@ struct HomeFeedView: View {
                 cover: drama.cover,
                 vid: vid,
                 episodeIndex: max(1, drama.initialEpisodeIndex),
-                totalEpisodes: detail?.episodes.count ?? drama.episodeCount
+                totalEpisodes: detail?.episodes.count ?? drama.episodeCount,
+                feedEntryId: drama.feedEntryId,
+                channelKey: activeChannel
             )
         }
-        if currentIndex >= items.count - 3 && hasMore {
-            Task { await loadNextPage() }
+        if currentIndex >= items.count - 3 && hasMore && !isLoadingMore {
+            startLoadNextPage(advanceAfterLoad: false)
         }
     }
 
     private func goNext() {
         if currentIndex + 1 < items.count {
+            commitCurrentExposure(isLeaving: true)
             currentIndex += 1
+            saveCurrentSession()
             playCurrentItem()
         } else if hasMore {
-            Task {
-                await loadNextPage()
-                if currentIndex + 1 < items.count {
-                    currentIndex += 1
-                    playCurrentItem()
-                }
-            }
+            startLoadNextPage(advanceAfterLoad: true)
         }
     }
 
     private func goPrev() {
         guard currentIndex > 0 else { return }
+        commitCurrentExposure(isLeaving: true)
         currentIndex -= 1
+        saveCurrentSession()
         playCurrentItem()
     }
 
     private func dislikeCurrent() {
         guard items.indices.contains(currentIndex) else { return }
+        watchedPromotionTask?.cancel()
+        currentExposedDrama = nil
+        currentItemShownAtMs = 0
+        currentExposedHadError = false
         let target = items.remove(at: currentIndex)
         undoDisliked = target
         localStore.addDislikedSeries(target.seriesId)
         Task { await container.apiClient.submitFeedDislike(target, channelKey: channel) }
         if currentIndex >= items.count { currentIndex = max(0, items.count - 1) }
+        saveCurrentSession()
         if !items.isEmpty { playCurrentItem() }
         let capturedId = target.seriesId
         Task {

@@ -20,7 +20,10 @@ import io.github.hongguo.mobile.player.MediaCacheManager
 import io.github.hongguo.mobile.player.PlaybackControlBus
 import io.github.hongguo.mobile.player.ScreenWakeController
 import io.github.hongguo.mobile.player.SleepTimerManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.io.File
@@ -68,6 +71,12 @@ class AppContainer(app: Application) {
 
     init {
         apiClient.hydrateDislikedSeriesIds(localStore.feedPreferences.value.dislikedSeriesIds)
+        CoroutineScope(Dispatchers.IO).launch {
+            apiClient.hydrateSeenState(
+                entryIds = localStore.recentSeenFeedEntryIds(),
+                seriesIds = localStore.recentSeenSeriesIds()
+            )
+        }
         networkMonitor.addOnWifiRestoredListener {
             mediaCache.resumeRollingPrecacheIfEligible()
         }

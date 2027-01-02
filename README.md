@@ -70,7 +70,7 @@
 
 <div align="center">
   <img src="docs/images/wechat-group-qr.png" width="260" alt="边coding边看剧微信交流群二维码" />
-  <p><em>微信扫一扫加入「边coding边看剧」交流群（二维码 7 天内即 11 月 27 日前有效，如过期可在 <a href="https://github.com/xscanzm/piguo-drama/issues">Issues</a> 留言更新）</em></p>
+  <p><em>微信扫一扫加入「边coding边看剧」交流群（如二维码已过期，可在 <a href="https://github.com/xscanzm/piguo-drama/issues">Issues</a> 留言更新）</em></p>
 </div>
 
 ---

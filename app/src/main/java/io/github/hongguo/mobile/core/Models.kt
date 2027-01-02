@@ -5,6 +5,7 @@ import kotlinx.serialization.Serializable
 
 enum class CatalogCategory(val key: String, val label: String, val isRanking: Boolean) {
     HOT_DRAMA("hot-drama", "热播总榜", true),
+    NEW_DRAMA("new-drama-rank", "新剧榜", true),
     REAL_DRAMA("real-drama", "短剧", false),
     COMIC_DRAMA("comic-drama", "漫剧", false),
     AI_DRAMA("ai-drama", "AI剧", false),
@@ -88,7 +89,9 @@ data class DramaSummary(
     val isNewTag: Boolean = false,
     val officialRating: Float? = null,
     val platformScore: Float? = null,
-    val feedEntryId: String = ""
+    val feedEntryId: String = "",
+    val genreCode: Int = 0,
+    val artStyle: String = ""
 )
 
 data class GenreItem(
@@ -268,7 +271,9 @@ data class FeedPreferences(
 data class SeenFeedEntry(
     val seriesId: String,
     val recFilterInfo: String = "",
-    val seenAt: Long = System.currentTimeMillis()
+    val seenAt: Long = System.currentTimeMillis(),
+    val feedEntryId: String = "",
+    val tier: String = ""
 )
 
 @Serializable

@@ -17,6 +17,7 @@ struct BackupDocument: FileDocument {
 }
 
 struct ProfileView: View {
+    @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var localStore: LocalStore
     @EnvironmentObject private var accountManager: AccountManager
 
@@ -28,6 +29,7 @@ struct ProfileView: View {
     @State private var exportDoc = BackupDocument(text: "{}")
     @State private var alertMsg: String? = nil
     @State private var cacheBytes: Int64 = 0
+    @State private var activeSeenCount: Int = 0
     @State private var latestUpdate: AppUpdateInfo? = nil
     @State private var checkingUpdate = false
 
@@ -139,6 +141,18 @@ struct ProfileView: View {
                                 .foregroundStyle(PiguoTheme.textSecondary)
                         }
                     }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("已记录去重 \(activeSeenCount) 部剧集（闪过5天/看过30天/看完永久）")
+                            .font(.caption)
+                            .foregroundStyle(PiguoTheme.textSecondary)
+                        Button("清空已刷", role: .destructive) {
+                            localStore.clearSeenFeed()
+                            container.apiClient.resetFeedStateForAccountChange()
+                            container.apiClient.hydrateDislikedSeriesIds(localStore.feedPreferences.dislikedSeriesIds)
+                            activeSeenCount = localStore.activeSeenCount()
+                            alertMsg = "已清空推荐去重记录"
+                        }
+                    }
                 }
 
                 // Version & Update
@@ -177,6 +191,7 @@ struct ProfileView: View {
             .navigationTitle("我的")
             .onAppear {
                 cacheBytes = DramaPlayerController.tempCacheSizeBytes()
+                activeSeenCount = localStore.activeSeenCount()
             }
             .sheet(isPresented: $showQrLogin) { QrLoginSheet() }
             .sheet(isPresented: $showSmsLogin) { SmsLoginSheet() }

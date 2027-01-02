@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -81,6 +82,7 @@ import io.github.hongguo.mobile.core.QualityPreference
 import io.github.hongguo.mobile.core.RelatedDramaBundle
 import io.github.hongguo.mobile.core.ResumePlaybackState
 import io.github.hongguo.mobile.core.SeriesSeasonMatcher
+import io.github.hongguo.mobile.core.SeenFeedStore
 import io.github.hongguo.mobile.core.WatchHistoryEntry
 import io.github.hongguo.mobile.core.friendlyErrorMessage
 import io.github.hongguo.mobile.core.isHistoryCompleted
@@ -97,6 +99,7 @@ import io.github.hongguo.mobile.player.isForegroundSafeToPreload
 import io.github.hongguo.mobile.ui.components.DramaDetailSheet
 import io.github.hongguo.mobile.ui.components.DramaQualitySheet
 import io.github.hongguo.mobile.ui.components.EpisodePickerSheet
+import io.github.hongguo.mobile.ui.components.FullscreenBatteryTimeBadge
 import io.github.hongguo.mobile.ui.components.LandscapeFullscreenEffect
 import io.github.hongguo.mobile.ui.components.SpeedQualitySheet
 import io.github.hongguo.mobile.ui.components.VerticalDramaPlayer
@@ -735,6 +738,7 @@ fun DramaSeriesPlayerScreen(
                             navigateToEpisodePage(page + 1)
                         } else if (page + 1 >= loadedDetail.episodes.size && isActive) {
                             container.localStore.clearResumePlayback()
+                            container.localStore.markFeedSeen(loadedDetail.seriesId, tier = SeenFeedStore.TIER_COMPLETED)
                             container.feedSessionStore.markTailSoftRefreshForAll()
                             if (!isBackgroundOrPip) {
                                 if (relatedBundle == null && !relatedLoading) {
@@ -759,6 +763,9 @@ fun DramaSeriesPlayerScreen(
                             curPositionMs = pos
                             if (dur > 0L) curDurationMs = dur
                             if (ep.index < 2 || isSeriesCompleted(ep.index, loadedDetail.episodes.size, pos, dur)) {
+                                if (isSeriesCompleted(ep.index, loadedDetail.episodes.size, pos, dur)) {
+                                    container.localStore.markFeedSeen(loadedDetail.seriesId, tier = SeenFeedStore.TIER_COMPLETED)
+                                }
                                 container.localStore.clearResumePlayback()
                             } else {
                                 container.localStore.saveResumePlayback(
@@ -805,6 +812,7 @@ fun DramaSeriesPlayerScreen(
                     onFullscreenHudVisibleChange = { fullscreenHudVisible = it },
                     isFullscreenLocked = isFullscreenLocked,
                     onFullscreenLockedChange = { isFullscreenLocked = it },
+                    anySheetOpen = anySheetOpen,
                     onVideoAspectKnown = { w, h ->
                         if (isActive) {
                             curVideoW = w
@@ -839,6 +847,7 @@ fun DramaSeriesPlayerScreen(
                     onRevealHudTransient = {
                         isInitialAutoCleanPending = false
                         autoCleanHidden = false
+                        cleanMode = false
                     },
                     showSeekBar = !effectiveCleanMode,
                     showFullscreenHint = !effectiveCleanMode,
@@ -992,7 +1001,9 @@ fun DramaSeriesPlayerScreen(
                 .align(Alignment.TopCenter)
                 .onSizeChanged { topBarHeightPx = it.height }
                 .fillMaxWidth()
-                .statusBarsPadding()
+                .then(
+                    if (isFullscreen) Modifier.displayCutoutPadding() else Modifier.statusBarsPadding()
+                )
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         )
 
@@ -1002,8 +1013,8 @@ fun DramaSeriesPlayerScreen(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = if (effectiveCleanMode) 16.dp else 56.dp)
+                .then(if (isFullscreen) Modifier.displayCutoutPadding() else Modifier.statusBarsPadding())
+                .padding(top = if (effectiveCleanMode || (isFullscreen && !topBarVisible)) 16.dp else 56.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1227,6 +1238,7 @@ fun DramaSeriesPlayerScreen(
             skipEndingSec = settings.skipEndingSec,
             onToggleSkipEnding = { sec -> container.localStore.updateSettings { it.copy(skipEndingSec = sec) } },
             onEnterPip = {
+                isFullscreen = false
                 context.enterPipMode(
                     videoWidth = curVideoW,
                     videoHeight = curVideoH,
@@ -1320,7 +1332,7 @@ private fun DramaSeriesTopBar(
             }
             if (isFullscreen) {
                 Spacer(Modifier.width(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(14.dp))
@@ -1359,6 +1371,7 @@ private fun DramaSeriesTopBar(
                             Text("下一集", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
+                    FullscreenBatteryTimeBadge(enabled = true)
                 }
             }
         }

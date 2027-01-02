@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.hongguo.mobile.ui.components
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -331,7 +348,9 @@ internal fun PlayerEpisodeSwitchBadge(
         enter = fadeIn(tween(220)),
         exit = fadeOut(tween(450)),
         modifier = modifier
-            .then(if (!isFullscreen) Modifier.statusBarsPadding() else Modifier)
+            .then(
+                if (isFullscreen) Modifier.displayCutoutPadding() else Modifier.statusBarsPadding()
+            )
             .padding(
                 start = if (isFullscreen) 24.dp else 14.dp,
                 top = if (isFullscreen) 14.dp else 12.dp
@@ -381,6 +400,162 @@ internal fun PlayerAutoCleanProgressLine(
                 .height(1.5.dp)
                 .background(CoralRed.copy(alpha = 0.72f))
         )
+    }
+}
+
+internal data class FullscreenBatteryTimeStatus(
+    val timeText: String,
+    val batteryPercent: Int?,
+    val isCharging: Boolean
+)
+
+private fun readBatteryStatusFromIntent(intent: Intent?): Pair<Int?, Boolean> {
+    if (intent == null) return null to false
+    val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+    val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+    val pct = if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt().coerceIn(0, 100) else null
+    val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+    val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+    val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+        status == BatteryManager.BATTERY_STATUS_FULL ||
+        plugged != 0
+    return pct to charging
+}
+
+private fun formatCurrentTimeHHmm(): String =
+    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+
+@Composable
+internal fun rememberFullscreenBatteryTimeStatus(enabled: Boolean): FullscreenBatteryTimeStatus {
+    val context = LocalContext.current
+    val state = remember {
+        mutableStateOf(
+            FullscreenBatteryTimeStatus(
+                timeText = formatCurrentTimeHHmm(),
+                batteryPercent = null,
+                isCharging = false
+            )
+        )
+    }
+    DisposableEffect(context, enabled) {
+        if (!enabled) return@DisposableEffect onDispose {}
+        val batteryFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        val timeFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_TICK)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_BATTERY_CHANGED -> {
+                        val (pct, charging) = readBatteryStatusFromIntent(intent)
+                        state.value = state.value.copy(batteryPercent = pct, isCharging = charging)
+                    }
+                    Intent.ACTION_TIME_TICK,
+                    Intent.ACTION_TIME_CHANGED,
+                    Intent.ACTION_TIMEZONE_CHANGED -> {
+                        state.value = state.value.copy(timeText = formatCurrentTimeHHmm())
+                    }
+                }
+            }
+        }
+        val sticky = runCatching {
+            ContextCompat.registerReceiver(context, receiver, batteryFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        }.getOrNull()
+        val (initPct, initCharging) = readBatteryStatusFromIntent(sticky)
+        state.value = FullscreenBatteryTimeStatus(
+            timeText = formatCurrentTimeHHmm(),
+            batteryPercent = initPct,
+            isCharging = initCharging
+        )
+        runCatching {
+            ContextCompat.registerReceiver(context, receiver, timeFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        }
+        onDispose {
+            runCatching { context.unregisterReceiver(receiver) }
+        }
+    }
+    return state.value
+}
+
+@Composable
+internal fun FullscreenBatteryTimeBadge(
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    if (!enabled) return
+    val status = rememberFullscreenBatteryTimeStatus(enabled = true)
+    val pct = status.batteryPercent
+    val accent = when {
+        status.isCharging -> Color(0xFF4ADE80)
+        pct != null && pct <= 10 -> CoralRed
+        pct != null && pct <= 20 -> Color(0xFFFFB84D)
+        else -> Color.White.copy(alpha = 0.88f)
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.Black.copy(alpha = 0.42f))
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+    ) {
+        Text(
+            text = status.timeText,
+            style = TextStyle(
+                color = Color.White.copy(alpha = 0.86f),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                fontFeatureSettings = "tnum"
+            ),
+            maxLines = 1,
+            softWrap = false
+        )
+        if (pct != null) {
+            Canvas(modifier = Modifier.size(width = 18.dp, height = 10.dp)) {
+                val stroke = 1.2.dp.toPx()
+                val capW = 2.dp.toPx()
+                val bodyW = size.width - capW - 1.dp.toPx()
+                val bodyH = size.height - stroke
+                val topY = stroke / 2f
+                drawRoundRect(
+                    color = accent.copy(alpha = 0.85f),
+                    topLeft = Offset(stroke / 2f, topY),
+                    size = Size(bodyW, bodyH),
+                    cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+                    style = Stroke(width = stroke)
+                )
+                drawRoundRect(
+                    color = accent.copy(alpha = 0.72f),
+                    topLeft = Offset(bodyW + stroke + 0.8.dp.toPx(), size.height * 0.28f),
+                    size = Size(capW, size.height * 0.44f),
+                    cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
+                )
+                val innerPad = stroke + 1.dp.toPx()
+                val maxFillW = (bodyW - innerPad * 2f).coerceAtLeast(0f)
+                val fillW = maxFillW * (pct / 100f)
+                if (fillW > 0.5f) {
+                    drawRoundRect(
+                        color = accent,
+                        topLeft = Offset(innerPad, innerPad),
+                        size = Size(fillW, (size.height - innerPad * 2f).coerceAtLeast(0f)),
+                        cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
+                    )
+                }
+            }
+            Text(
+                text = if (status.isCharging) "⚡$pct%" else "$pct%",
+                style = TextStyle(
+                    color = accent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = "tnum"
+                ),
+                maxLines = 1,
+                softWrap = false
+            )
+        }
     }
 }
 

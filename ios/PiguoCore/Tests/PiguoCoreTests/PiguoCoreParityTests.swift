@@ -225,4 +225,138 @@ final class PiguoCoreParityTests: XCTestCase {
         XCTAssertEqual(store.settings.quality, "720p")
         XCTAssertEqual(store.settings.playbackSpeed, 1.5, accuracy: 0.01)
     }
+
+    func testNewDramaCategoryAndSearchHeaders() throws {
+        XCTAssertEqual(CatalogCategory.newDrama.rawValue, "new-drama-rank")
+        XCTAssertEqual(CatalogCategory.newDrama.label, "新剧榜")
+        XCTAssertTrue(CatalogCategory.newDrama.isRanking)
+        XCTAssertTrue(LegacySigner.playbackHosts.contains("api3-normal-hl.fqnovel.com"))
+
+        let identity = DeviceIdentity(deviceId: "9876543210", iid: "1234567890", cdid: "11111111-1111-4111-8111-111111111111")
+        let search = try LegacySigner.signedSearchRequest(keyword: "测试", page: 1, identity: identity)
+        XCTAssertEqual(search.headers["passport-sdk-version"], "6031190")
+        XCTAssertEqual(search.headers["x-tt-store-region"], "cn")
+        XCTAssertEqual(search.headers["x-tt-store-region-src"], "did")
+    }
+
+    func testTieredSeenFeedAndLegacyJsonCompatibility() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("piguo_seen_test_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LocalStore(baseDirectory: dir, useKeychain: false)
+
+        let baseMs: Int64 = 1_750_000_000_000
+        let dayMs: Int64 = 86_400_000
+
+        store.markFeedSeen(seriesId: "s_flash", feedEntryId: "e1", tier: LocalStore.tierFlash, nowMs: baseMs)
+        store.markFeedSeen(seriesId: "s_watched", feedEntryId: "e2", tier: LocalStore.tierWatched, nowMs: baseMs)
+        store.markFeedSeen(seriesId: "s_empty_tier", feedEntryId: "e3", tier: "", nowMs: baseMs)
+        store.markFeedSeen(seriesId: "s_done", feedEntryId: "e4", tier: LocalStore.tierCompleted, nowMs: baseMs)
+
+        // Upgrade-only: completed must not downgrade to flash, empty feedEntryId keeps previous value
+        store.markFeedSeen(seriesId: "s_done", feedEntryId: "", tier: LocalStore.tierFlash, nowMs: baseMs + dayMs)
+        store.markFeedSeen(seriesId: "s_watched", feedEntryId: "e2_new", tier: LocalStore.tierFlash, nowMs: baseMs + dayMs)
+
+        // At +4d: all 4 active
+        let at4d = Set(store.recentSeenIds(nowMs: baseMs + 4 * dayMs))
+        XCTAssertEqual(at4d, Set(["s_flash", "s_watched", "s_empty_tier", "s_done"]))
+        XCTAssertEqual(store.activeSeenCount(nowMs: baseMs + 4 * dayMs), 4)
+
+        // At +6d: flash expired, watched / empty / completed remain active
+        let at6d = Set(store.recentSeenIds(nowMs: baseMs + 6 * dayMs))
+        XCTAssertEqual(at6d, Set(["s_watched", "s_empty_tier", "s_done"]))
+
+        // At +31d: watched and empty expired, completed remains active permanently
+        let at31d = Set(store.recentSeenIds(nowMs: baseMs + 31 * dayMs))
+        XCTAssertEqual(at31d, Set(["s_done"]))
+
+        // At +365d: completed still active
+        let at365d = Set(store.recentSeenIds(nowMs: baseMs + 365 * dayMs))
+        XCTAssertEqual(at365d, Set(["s_done"]))
+
+        // feedEntryIds ascending order with overwritten e2_new and preserved e4
+        let entryIds = store.recentSeenFeedEntryIds(limit: 10)
+        XCTAssertEqual(entryIds, ["e1", "e3", "e2_new", "e4"])
+        XCTAssertEqual(store.recentSeenFeedEntryIds(limit: 2), ["e2_new", "e4"])
+        XCTAssertEqual(store.recentSeenSeriesIds(limit: 2), ["s_watched", "s_done"])
+
+        store.flushSeenFeed()
+        store.clearSeenFeed()
+        XCTAssertEqual(store.activeSeenCount(nowMs: baseMs), 0)
+
+        // Legacy JSON decoding without new fields
+        let oldSeenJson = """
+        {"seriesId":"legacy_1","recFilterInfo":"rf","seenAt":1700000000000}
+        """
+        let oldSeen = try JSONDecoder().decode(SeenFeedEntry.self, from: Data(oldSeenJson.utf8))
+        XCTAssertEqual(oldSeen.feedEntryId, "")
+        XCTAssertEqual(oldSeen.tier, "")
+
+        let oldDramaJson = """
+        {"seriesId":"legacy_2","title":"旧版剧"}
+        """
+        let oldDrama = try JSONDecoder().decode(DramaSummary.self, from: Data(oldDramaJson.utf8))
+        XCTAssertEqual(oldDrama.genreCode, 0)
+        XCTAssertEqual(oldDrama.artStyle, "")
+    }
+
+    func testInterleaveMix622AndBuffers() {
+        let reals = (1...14).map { DramaSummary(seriesId: "r\($0)", title: "真人\($0)") }
+        let comics = (1...6).map { DramaSummary(seriesId: "c\($0)", title: "漫剧\($0)") }
+        let ais = (1...6).map { DramaSummary(seriesId: "a\($0)", title: "AI\($0)") }
+        let split = HomeFeedPolicy.interleaveMix622(realItems: reals, comicItems: comics, aiItems: ais, maxOutput: 20)
+        XCTAssertEqual(split.merged.count, 20)
+        let prefix10 = split.merged.prefix(10).map { String($0.seriesId.prefix(1)) }
+        XCTAssertEqual(prefix10, ["r", "r", "c", "r", "r", "a", "r", "r", "c", "a"])
+        XCTAssertEqual(split.remReal.count, 2)
+        XCTAssertEqual(split.remComic.count, 2)
+        XCTAssertEqual(split.remAi.count, 2)
+
+        let shortSplit = HomeFeedPolicy.interleaveMix622(
+            realItems: Array(reals.prefix(1)),
+            comicItems: Array(comics.prefix(2)),
+            aiItems: [],
+            maxOutput: 10
+        )
+        XCTAssertEqual(shortSplit.merged.count, 3)
+        XCTAssertTrue(shortSplit.remReal.isEmpty)
+        XCTAssertTrue(shortSplit.remComic.isEmpty)
+        XCTAssertTrue(shortSplit.remAi.isEmpty)
+    }
+
+    func testRerankForDiversityAndDislikedTagMatching() {
+        let batch = [
+            DramaSummary(seriesId: "1", title: "霸总爱上我第一季", displayTags: ["甜宠"]),
+            DramaSummary(seriesId: "2", title: "霸总爱上我第二季", displayTags: ["甜宠"]),
+            DramaSummary(seriesId: "3", title: "甜妻归来", displayTags: ["甜宠"]),
+            DramaSummary(seriesId: "4", title: "仙帝重生", displayTags: ["玄幻"]),
+            DramaSummary(seriesId: "5", title: "无标签漫剧", genreCode: 3, artStyle: "2d")
+        ]
+        let reranked = HomeFeedPolicy.rerankForDiversity(items: batch, recentPrimaryTags: ["甜宠"])
+        // Same-series duplicate season suppressed
+        XCTAssertEqual(reranked.count, 4)
+        XCTAssertFalse(reranked.contains(where: { $0.seriesId == "2" }))
+        // Should not start with previous primary tag "甜宠"
+        XCTAssertNotEqual(reranked.first?.displayTags.first, "甜宠")
+
+        // Public matchesAnyDislikedTag checks tags, displayTags, categoryNames case-insensitively with trim
+        let sample = DramaSummary(seriesId: "9", title: "测试", tags: [" Romance "], displayTags: ["甜宠"], categoryNames: ["都市"])
+        XCTAssertTrue(HomeFeedPolicy.matchesAnyDislikedTag(sample, Set(["romance"])))
+        XCTAssertTrue(HomeFeedPolicy.matchesAnyDislikedTag(sample, Set([" 甜宠 "])))
+        XCTAssertTrue(HomeFeedPolicy.matchesAnyDislikedTag(sample, Set(["都市"])))
+        XCTAssertFalse(HomeFeedPolicy.matchesAnyDislikedTag(sample, Set(["悬疑"])))
+    }
+
+    func testFeedConsumptionTrackerFifoAndChannelScope() {
+        let tracker = FeedConsumptionTracker(thresholdMs: 1_000)
+        for i in 1...6 {
+            tracker.registerFeedItem(seriesId: "s\(i)", entryId: "e\(i)", channelKey: i <= 2 ? "real-drama" : "comic-drama")
+            tracker.recordPlaybackDelta(seriesId: "s\(i)", deltaMs: 1_000)
+        }
+        // Queue bounded to 5, so e1 was evicted and e2..e6 remain
+        let firstComic = tracker.peekPendingConsumed(channelKey: "comic-drama")
+        XCTAssertEqual(firstComic?.entryId, "e3")
+        XCTAssertEqual(tracker.peekPendingConsumed(channelKey: "real-drama")?.entryId, "e2")
+        tracker.acknowledgeConsumed(firstComic)
+        XCTAssertEqual(tracker.peekPendingConsumed(channelKey: "comic-drama")?.entryId, "e4")
+    }
 }

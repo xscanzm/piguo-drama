@@ -97,6 +97,12 @@ class ProtocolParityTest {
         )
         assertTrue(search.url.contains("query=%E6%80%BB%E8%A3%81"))
         assertTrue(search.headers["x-gorgon"]?.startsWith("8404") == true)
+        assertEquals("6031190", search.headers["passport-sdk-version"])
+        assertEquals("cn", search.headers["x-tt-store-region"])
+        assertEquals("did", search.headers["x-tt-store-region-src"])
+        assertTrue(LegacySigner.PLAYBACK_HOSTS.contains("api3-normal-hl.fqnovel.com"))
+        assertEquals("new-drama-rank", CatalogCategory.NEW_DRAMA.key)
+        assertTrue(CatalogCategory.NEW_DRAMA.isRanking)
     }
 
     private fun box(typ: String, body: ByteArray): ByteArray {

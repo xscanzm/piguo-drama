@@ -189,8 +189,21 @@ class HongguoApiClient(
         private const val FEED_RECOMMEND_API = "/reading/bookapi/bookmall/cell/change/v1/"
         private const val FEEDBACK_API = "/reading/playlet/shortbuy_api/feedback/v1/"
         private const val FEED_RECOMMEND_CELL_ID = "6952850996422770718"
+        private const val WEB_FEED_COUNT = 20
         private const val MAX_WEB_SHOWN_IDS_SENT = 100
         private const val MAX_WEB_SHOWN_IDS_KEPT = 200
+        private const val HOT_MIX_REAL_KEY = "hot-mix-real"
+        private const val HOT_MIX_COMIC_KEY = "hot-mix-comic"
+        private const val HOT_MIX_AI_KEY = "hot-mix-ai"
+        private val PROTECTED_AUTH_COOKIE_NAMES = setOf(
+            "sessionid",
+            "sessionid_ss",
+            "sid_guard",
+            "sid_tt",
+            "uid_tt",
+            "uid_tt_ss",
+            "odin_tt"
+        )
 
         private val CATEGORIES = mapOf(
             "real-drama" to ("default" to "short_play"),
@@ -199,6 +212,7 @@ class HongguoApiClient(
         )
         private val RANKS = mapOf(
             "hot-drama" to ("all" to "ranklist_hot_play_sc"),
+            "new-drama-rank" to ("all" to "ranklist_new_rank_sc"),
             "hot-real-drama" to ("human" to "human_hot_play"),
             "hot-comic-drama" to ("comic_series_rank" to "comic_series_hot_play"),
             "hot-ai-drama" to ("ai_playlet" to "ai_playlet_hot_play")
@@ -256,11 +270,22 @@ class HongguoApiClient(
         val shownEntryIds: LinkedHashSet<String> = LinkedHashSet()
     )
 
+    private data class HotMixBuffer(
+        var real: List<DramaSummary> = emptyList(),
+        var comic: List<DramaSummary> = emptyList(),
+        var ai: List<DramaSummary> = emptyList()
+    )
+
     private val catalogCursors = ConcurrentHashMap<String, MutableMap<Int, CursorState>>()
     private val recommendCursors = ConcurrentHashMap<String, MutableMap<Int, CursorState>>()
+    private val appFallbackNextCursor = ConcurrentHashMap<String, CursorState>()
     private val webFeedSessions = ConcurrentHashMap<String, WebFeedSessionState>()
+    private val globalShownEntryIds = LinkedHashSet<String>()
+    private val globalFallbackSeenIds = LinkedHashSet<String>()
     private val appFallbackSeenIds = ConcurrentHashMap<String, LinkedHashSet<String>>()
     private val dislikedSeriesIdsForFallback = LinkedHashSet<String>()
+    private val hotMixBufferLock = Any()
+    private val hotMixBuffer = HotMixBuffer()
     private val guestWebCookieJar = ConcurrentHashMap<String, String>()
     @Volatile
     private var guestCookiesLoaded = false
@@ -473,13 +498,25 @@ class HongguoApiClient(
     ): CatalogPageResult = withContext(Dispatchers.IO) {
         if (forceRefresh && page == 1) {
             recommendCursors.remove(channelKey)
+            appFallbackNextCursor.remove(channelKey)
+            if (channelKey == "hot-drama") {
+                synchronized(hotMixBufferLock) {
+                    hotMixBuffer.real = emptyList()
+                    hotMixBuffer.comic = emptyList()
+                    hotMixBuffer.ai = emptyList()
+                }
+            }
         }
         try {
-            val webResult = fetchWebRecommendFeed(
-                channelKey = channelKey,
-                page = page,
-                forceRefresh = forceRefresh
-            )
+            val webResult = if (channelKey == "hot-drama") {
+                fetchHotMixRecommendFeed(page = page, forceRefresh = forceRefresh)
+            } else {
+                fetchWebRecommendFeed(
+                    channelKey = channelKey,
+                    page = page,
+                    forceRefresh = forceRefresh
+                )
+            }
             if (webResult.items.isNotEmpty() || !webResult.hasMore) {
                 return@withContext webResult
             }
@@ -489,32 +526,209 @@ class HongguoApiClient(
             // Fall through only to App recommend endpoint with filter_ids (never static rankings)
         }
         val selected = FEED_SELECTORS[channelKey] ?: "all"
-        fetchAppRecommendFeed(channelKey, selected, page).copy(source = "app_fallback")
+        fetchAppRecommendFeed(channelKey, selected, page, forceRefresh).copy(source = "app_fallback")
+    }
+
+    private suspend fun fetchHotMixRecommendFeed(
+        page: Int,
+        forceRefresh: Boolean
+    ): CatalogPageResult = coroutineScope {
+        val (snapReal, snapComic, snapAi) = synchronized(hotMixBufferLock) {
+            Triple(hotMixBuffer.real, hotMixBuffer.comic, hotMixBuffer.ai)
+        }
+        val needReal = forceRefresh || page <= 1 || snapReal.size < 12
+        val needComic = forceRefresh || page <= 1 || snapComic.size < 4
+        val needAi = forceRefresh || page <= 1 || snapAi.size < 4
+
+        val realState = webFeedSessions[HOT_MIX_REAL_KEY]
+        val comicState = webFeedSessions[HOT_MIX_COMIC_KEY]
+        val aiState = webFeedSessions[HOT_MIX_AI_KEY]
+        val realHasMore = forceRefresh || page <= 1 || (realState?.hasMore ?: true)
+        val comicHasMore = forceRefresh || page <= 1 || (comicState?.hasMore ?: true)
+        val aiHasMore = forceRefresh || page <= 1 || (aiState?.hasMore ?: true)
+
+        val realJob = if (needReal && realHasMore) {
+            async {
+                runCatching {
+                    fetchWebRecommendFeed(
+                        channelKey = HOT_MIX_REAL_KEY,
+                        page = page,
+                        forceRefresh = forceRefresh,
+                        contentTypeOverride = 1,
+                        requestCount = 12,
+                        exposureChannelKey = "hot-drama"
+                    )
+                }
+            }
+        } else null
+        val comicJob = if (needComic && comicHasMore) {
+            async {
+                runCatching {
+                    fetchWebRecommendFeed(
+                        channelKey = HOT_MIX_COMIC_KEY,
+                        page = page,
+                        forceRefresh = forceRefresh,
+                        contentTypeOverride = 3,
+                        requestCount = 10,
+                        exposureChannelKey = "hot-drama"
+                    )
+                }
+            }
+        } else null
+        val aiJob = if (needAi && aiHasMore) {
+            async {
+                runCatching {
+                    fetchWebRecommendFeed(
+                        channelKey = HOT_MIX_AI_KEY,
+                        page = page,
+                        forceRefresh = forceRefresh,
+                        contentTypeOverride = 4,
+                        requestCount = 10,
+                        exposureChannelKey = "hot-drama"
+                    )
+                }
+            }
+        } else null
+
+        val realRes = realJob?.await()
+        val comicRes = comicJob?.await()
+        val aiRes = aiJob?.await()
+        val results = listOfNotNull(realRes, comicRes, aiRes)
+        if (results.isNotEmpty() && results.all { it.isFailure }) {
+            val rateErr = results.firstNotNullOfOrNull { it.exceptionOrNull() as? WebFeedRateLimitException }
+            if (rateErr != null && snapReal.isEmpty() && snapComic.isEmpty() && snapAi.isEmpty()) {
+                throw rateErr
+            }
+            if (snapReal.isEmpty() && snapComic.isEmpty() && snapAi.isEmpty()) {
+                throw (results.firstNotNullOfOrNull { it.exceptionOrNull() as? Exception }
+                    ?: IllegalStateException("官网推荐流暂不可用"))
+            }
+        }
+
+        val combinedReal = ArrayList<DramaSummary>(snapReal.size + 12).apply {
+            addAll(snapReal)
+            realRes?.getOrNull()?.items?.let { addAll(it) }
+        }
+        val combinedComic = ArrayList<DramaSummary>(snapComic.size + 10).apply {
+            addAll(snapComic)
+            comicRes?.getOrNull()?.items?.let { addAll(it) }
+        }
+        val combinedAi = ArrayList<DramaSummary>(snapAi.size + 10).apply {
+            addAll(snapAi)
+            aiRes?.getOrNull()?.items?.let { addAll(it) }
+        }
+        val split = HomeFeedPolicy.interleaveMix622(
+            realItems = combinedReal,
+            comicItems = combinedComic,
+            aiItems = combinedAi,
+            maxOutput = WEB_FEED_COUNT
+        )
+        synchronized(hotMixBufferLock) {
+            hotMixBuffer.real = split.remainingReal
+            hotMixBuffer.comic = split.remainingComic
+            hotMixBuffer.ai = split.remainingAi
+        }
+        val anyRemaining = split.remainingReal.isNotEmpty() || split.remainingComic.isNotEmpty() || split.remainingAi.isNotEmpty()
+        val anyServerHasMore = listOf(HOT_MIX_REAL_KEY, HOT_MIX_COMIC_KEY, HOT_MIX_AI_KEY).any { key ->
+            val st = webFeedSessions[key]
+            st == null || (st.hasMore && st.sessionId.isNotEmpty())
+        }
+        CatalogPageResult(
+            items = split.merged,
+            genres = emptyList(),
+            page = page,
+            hasMore = anyRemaining || anyServerHasMore,
+            source = "web_feed_mix"
+        )
     }
 
     fun recordFeedExposure(channelKey: String, entryId: String, seriesId: String = "") {
         val cleanEntry = entryId.trim()
         if (cleanEntry.isNotEmpty()) {
-            val state = webFeedSessions.getOrPut(channelKey) { WebFeedSessionState() }
-            synchronized(state) {
-                state.shownEntryIds.remove(cleanEntry)
-                state.shownEntryIds.add(cleanEntry)
-                while (state.shownEntryIds.size > MAX_WEB_SHOWN_IDS_KEPT) {
-                    val it = state.shownEntryIds.iterator()
+            synchronized(globalShownEntryIds) {
+                globalShownEntryIds.remove(cleanEntry)
+                globalShownEntryIds.add(cleanEntry)
+                while (globalShownEntryIds.size > MAX_WEB_SHOWN_IDS_KEPT) {
+                    val it = globalShownEntryIds.iterator()
                     if (!it.hasNext()) break
                     it.next()
                     it.remove()
                 }
             }
+            val targetKeys = if (channelKey == "hot-drama") {
+                listOf(channelKey, HOT_MIX_REAL_KEY, HOT_MIX_COMIC_KEY, HOT_MIX_AI_KEY)
+            } else {
+                listOf(channelKey)
+            }
+            for (tk in targetKeys) {
+                val state = webFeedSessions.getOrPut(tk) { WebFeedSessionState() }
+                synchronized(state) {
+                    state.shownEntryIds.remove(cleanEntry)
+                    state.shownEntryIds.add(cleanEntry)
+                    while (state.shownEntryIds.size > MAX_WEB_SHOWN_IDS_KEPT) {
+                        val it = state.shownEntryIds.iterator()
+                        if (!it.hasNext()) break
+                        it.next()
+                        it.remove()
+                    }
+                }
+            }
         }
         val cleanSeries = seriesId.trim()
         if (cleanSeries.isNotEmpty()) {
+            synchronized(globalFallbackSeenIds) {
+                globalFallbackSeenIds.remove(cleanSeries)
+                globalFallbackSeenIds.add(cleanSeries)
+                while (globalFallbackSeenIds.size > 120) {
+                    val it = globalFallbackSeenIds.iterator()
+                    if (!it.hasNext()) break
+                    it.next()
+                    it.remove()
+                }
+            }
             val fallbackSet = appFallbackSeenIds.getOrPut(channelKey) { LinkedHashSet() }
             synchronized(fallbackSet) {
                 fallbackSet.remove(cleanSeries)
                 fallbackSet.add(cleanSeries)
                 while (fallbackSet.size > 120) {
                     val it = fallbackSet.iterator()
+                    if (!it.hasNext()) break
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+    }
+
+    fun hydrateSeenState(entryIds: Collection<String>, seriesIds: Collection<String>) {
+        if (entryIds.isNotEmpty()) {
+            synchronized(globalShownEntryIds) {
+                for (raw in entryIds) {
+                    val clean = raw.trim()
+                    if (clean.isNotEmpty()) {
+                        globalShownEntryIds.remove(clean)
+                        globalShownEntryIds.add(clean)
+                    }
+                }
+                while (globalShownEntryIds.size > MAX_WEB_SHOWN_IDS_KEPT) {
+                    val it = globalShownEntryIds.iterator()
+                    if (!it.hasNext()) break
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+        if (seriesIds.isNotEmpty()) {
+            synchronized(globalFallbackSeenIds) {
+                for (raw in seriesIds) {
+                    val clean = raw.trim()
+                    if (clean.isNotEmpty()) {
+                        globalFallbackSeenIds.remove(clean)
+                        globalFallbackSeenIds.add(clean)
+                    }
+                }
+                while (globalFallbackSeenIds.size > 120) {
+                    val it = globalFallbackSeenIds.iterator()
                     if (!it.hasNext()) break
                     it.next()
                     it.remove()
@@ -578,7 +792,16 @@ class HongguoApiClient(
     fun resetFeedStateForAccountChange() {
         webFeedSessions.clear()
         recommendCursors.clear()
+        appFallbackNextCursor.clear()
         appFallbackSeenIds.clear()
+        synchronized(globalShownEntryIds) { globalShownEntryIds.clear() }
+        synchronized(globalFallbackSeenIds) { globalFallbackSeenIds.clear() }
+        synchronized(dislikedSeriesIdsForFallback) { dislikedSeriesIdsForFallback.clear() }
+        synchronized(hotMixBufferLock) {
+            hotMixBuffer.real = emptyList()
+            hotMixBuffer.comic = emptyList()
+            hotMixBuffer.ai = emptyList()
+        }
         consumptionTracker.reset()
     }
 
@@ -623,7 +846,7 @@ class HongguoApiClient(
         }
     }
 
-    private fun absorbWebSetCookies(headers: List<String>): Boolean {
+    private fun absorbWebSetCookies(headers: List<String>, preserveAuthCookies: Boolean = false): Boolean {
         var changed = false
         for (raw in headers) {
             val firstPair = raw.substringBefore(';').trim()
@@ -632,6 +855,7 @@ class HongguoApiClient(
             val name = firstPair.substring(0, eq).trim()
             val value = firstPair.substring(eq + 1).trim()
             if (name.isEmpty()) continue
+            if (preserveAuthCookies && name.lowercase() in PROTECTED_AUTH_COOKIE_NAMES) continue
             if (value.isEmpty() || value.equals("deleted", ignoreCase = true)) {
                 if (guestWebCookieJar.remove(name) != null) changed = true
             } else if (guestWebCookieJar.put(name, value) != value) {
@@ -645,11 +869,18 @@ class HongguoApiClient(
     }
 
     private suspend fun resolveWebFeedCookieHeader(): Pair<String, Boolean> {
+        ensureGuestWebCookiesLoaded()
         val loggedCookie = currentCookieHeader()
         if (!loggedCookie.isNullOrBlank()) {
+            val hasTtwid = Regex("(^|;\\s*)ttwid=").containsMatchIn(loggedCookie)
+            if (!hasTtwid) {
+                val guestTtwid = guestWebCookieJar["ttwid"]?.takeIf { it.isNotBlank() }
+                if (guestTtwid != null) {
+                    return "$loggedCookie; ttwid=$guestTtwid" to true
+                }
+            }
             return loggedCookie to true
         }
-        ensureGuestWebCookiesLoaded()
         if (!guestWebCookieJar.containsKey("ttwid")) {
             webBootstrapMutex.withLock {
                 if (!guestWebCookieJar.containsKey("ttwid")) {
@@ -676,33 +907,39 @@ class HongguoApiClient(
         channelKey: String,
         page: Int,
         forceRefresh: Boolean,
-        retriedAfterReset: Boolean = false
+        retriedAfterReset: Boolean = false,
+        contentTypeOverride: Int? = null,
+        requestCount: Int = WEB_FEED_COUNT,
+        exposureChannelKey: String = channelKey
     ): CatalogPageResult {
         val (cookieHeader, isLoggedIn) = resolveWebFeedCookieHeader()
         val state = webFeedSessions.getOrPut(channelKey) { WebFeedSessionState() }
-        val (snapSessionId, snapIdentityVer, snapShown) = synchronized(state) {
-            Triple(
-                state.sessionId,
-                state.identityVersion,
-                state.shownEntryIds.toList().takeLast(MAX_WEB_SHOWN_IDS_SENT)
-            )
+        val channelShown = synchronized(state) { state.shownEntryIds.toList() }
+        val globalShown = synchronized(globalShownEntryIds) { globalShownEntryIds.toList() }
+        val mergedShown = LinkedHashSet<String>().apply {
+            addAll(globalShown)
+            addAll(channelShown)
+        }.toList().takeLast(MAX_WEB_SHOWN_IDS_SENT)
+        val (snapSessionId, snapIdentityVer) = synchronized(state) {
+            state.sessionId to state.identityVersion
         }
         val action = when {
             forceRefresh && snapSessionId.isNotEmpty() -> "refresh"
             page <= 1 || snapSessionId.isEmpty() -> "initial"
             else -> "load_more"
         }
-        val consumedTicket = consumptionTracker.peekPendingConsumed()
+        val consumedTicket = consumptionTracker.peekPendingConsumed(exposureChannelKey)
+        val resolvedContentType = contentTypeOverride ?: WEB_FEED_CONTENT_TYPES[channelKey]
         val bodyObj = JSONObject().apply {
             put("action", action)
             put("request_id", UUID.randomUUID().toString())
-            put("count", 10)
-            WEB_FEED_CONTENT_TYPES[channelKey]?.let { ct -> put("content_type", ct) }
+            put("count", requestCount.coerceIn(10, 30))
+            resolvedContentType?.let { ct -> put("content_type", ct) }
             if (snapSessionId.isNotEmpty() && action != "initial") {
                 put("session_id", snapSessionId)
             }
-            if (snapShown.isNotEmpty()) {
-                put("shown_entry_ids", JSONArray(snapShown))
+            if (mergedShown.isNotEmpty()) {
+                put("shown_entry_ids", JSONArray(mergedShown))
             }
             if (consumedTicket != null) {
                 put("immersive_consumed_entry_id", consumedTicket.entryId)
@@ -723,9 +960,7 @@ class HongguoApiClient(
             .callTimeout(10_000L, TimeUnit.MILLISECONDS)
             .build()
         val json = client.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!isLoggedIn) {
-                absorbWebSetCookies(resp.headers("Set-Cookie"))
-            }
+            absorbWebSetCookies(resp.headers("Set-Cookie"), preserveAuthCookies = isLoggedIn)
             var raw = resp.body?.string().orEmpty()
             val retryAfterSec = resp.header("Retry-After")?.trim()?.toIntOrNull()?.coerceIn(1, 60) ?: 10
             if (resp.code == 429) {
@@ -753,7 +988,15 @@ class HongguoApiClient(
                 state.identityVersion = ""
                 state.hasMore = true
             }
-            return fetchWebRecommendFeed(channelKey, page = 1, forceRefresh = false, retriedAfterReset = true)
+            return fetchWebRecommendFeed(
+                channelKey = channelKey,
+                page = 1,
+                forceRefresh = false,
+                retriedAfterReset = true,
+                contentTypeOverride = contentTypeOverride,
+                requestCount = requestCount,
+                exposureChannelKey = exposureChannelKey
+            )
         }
         if (errCode.isNotEmpty() && !errCode.equals("OK", ignoreCase = true)) {
             error("官网推荐流返回异常: $errCode")
@@ -778,7 +1021,15 @@ class HongguoApiClient(
                 state.identityVersion = respIdentityVersion
                 state.hasMore = true
             }
-            return fetchWebRecommendFeed(channelKey, page = 1, forceRefresh = false, retriedAfterReset = true)
+            return fetchWebRecommendFeed(
+                channelKey = channelKey,
+                page = 1,
+                forceRefresh = false,
+                retriedAfterReset = true,
+                contentTypeOverride = contentTypeOverride,
+                requestCount = requestCount,
+                exposureChannelKey = exposureChannelKey
+            )
         }
 
         val seenInBatch = HashSet<String>(rawItems.length())
@@ -787,7 +1038,7 @@ class HongguoApiClient(
             val itemObj = rawItems.optJSONObject(i) ?: continue
             parseWebFeedItem(itemObj, seenInBatch)?.let { summary ->
                 items.add(summary)
-                consumptionTracker.registerFeedItem(summary.seriesId, summary.feedEntryId)
+                consumptionTracker.registerFeedItem(summary.seriesId, summary.feedEntryId, exposureChannelKey)
             }
         }
 
@@ -810,6 +1061,8 @@ class HongguoApiClient(
     private fun parseWebFeedItem(itemObj: JSONObject, seen: MutableSet<String>): DramaSummary? {
         val entryId = itemObj.optString("entry_id", "").trim()
         val recommendInfo = itemObj.optString("recommend_info", "").trim()
+        val genreCode = itemObj.optInt("genre", 0).coerceAtLeast(0)
+        val artStyle = itemObj.optString("motion_comic_art_style", "").trim()
         val detail = itemObj.optJSONObject("detail") ?: return null
         val sid = detail.optString("series_id", "")
             .ifEmpty { detail.optString("series_id_str") }
@@ -864,7 +1117,9 @@ class HongguoApiClient(
             isNewTag = isNewTag,
             officialRating = cachedRating?.rating,
             platformScore = cachedRating?.platformScore,
-            feedEntryId = entryId
+            feedEntryId = entryId,
+            genreCode = genreCode,
+            artStyle = artStyle
         )
     }
 
@@ -873,10 +1128,14 @@ class HongguoApiClient(
         synchronized(dislikedSeriesIdsForFallback) {
             dislikedSeriesIdsForFallback.toList().asReversed().take(30).forEach { merged.add(it) }
         }
-        appFallbackSeenIds[channelKey]?.let { seenSet ->
-            synchronized(seenSet) {
-                seenSet.toList().asReversed().take(40).forEach { merged.add(it) }
-            }
+        val channelSeen = appFallbackSeenIds[channelKey]?.let { seenSet ->
+            synchronized(seenSet) { seenSet.toList().asReversed() }
+        }.orEmpty()
+        val globalSeen = synchronized(globalFallbackSeenIds) {
+            globalFallbackSeenIds.toList().asReversed()
+        }
+        (channelSeen + globalSeen).forEach {
+            if (merged.size < 60) merged.add(it)
         }
         return merged.take(60).joinToString(",")
     }
@@ -1098,12 +1357,14 @@ class HongguoApiClient(
     private suspend fun fetchAppRecommendFeed(
         channelKey: String,
         selectedItem: String,
-        page: Int
+        page: Int,
+        forceRefresh: Boolean = false
     ): CatalogPageResult {
-        val cursors = recommendCursors.getOrPut(channelKey) {
-            mutableMapOf(1 to CursorState(0, ""))
+        val cursor = if (forceRefresh && page <= 1) {
+            CursorState(0, "")
+        } else {
+            appFallbackNextCursor[channelKey] ?: CursorState(0, "")
         }
-        val cursor = if (page <= 1) CursorState(0, "") else (cursors[page] ?: CursorState(0, ""))
         var identity = activeIdentity()
         val cookie = currentCookieHeader()
         val filterIds = buildAppFallbackFilterIds(channelKey)
@@ -1178,10 +1439,11 @@ class HongguoApiClient(
         val hasMore = data.optBoolean("has_more", view.optBoolean("has_more", false))
         val nextOffset = data.optInt("next_offset", view.optInt("next_offset", -1))
         val nextSessionId = data.optString("session_id", view.optString("session_id", ""))
-        if (hasMore && (nextOffset > cursor.offset || (nextSessionId.isNotBlank() && nextSessionId != cursor.sessionId))) {
-            cursors[page + 1] = CursorState(nextOffset.coerceAtLeast(0), nextSessionId)
+        val canAdvance = hasMore && (nextOffset > cursor.offset || (nextSessionId.isNotBlank() && nextSessionId != cursor.sessionId))
+        if (canAdvance) {
+            appFallbackNextCursor[channelKey] = CursorState(nextOffset.coerceAtLeast(0), nextSessionId)
         } else {
-            cursors.remove(page + 1)
+            appFallbackNextCursor.remove(channelKey)
         }
         ratingCache.saveIfDirty()
 
@@ -1189,7 +1451,7 @@ class HongguoApiClient(
             items = items,
             genres = emptyList(),
             page = page,
-            hasMore = hasMore && page < 50 && cursors.containsKey(page + 1),
+            hasMore = canAdvance && page < 50,
             source = "app_fallback"
         )
     }
@@ -1356,7 +1618,7 @@ class HongguoApiClient(
         val data = payload.optJSONObject("data") ?: error("App 目录缺少数据")
 
         val allowedTypes = when (category) {
-            CatalogCategory.HOT_DRAMA -> setOf(1, 1004)
+            CatalogCategory.HOT_DRAMA, CatalogCategory.NEW_DRAMA -> setOf(1, 1004)
             CatalogCategory.REAL_DRAMA, CatalogCategory.HOT_REAL -> setOf(1)
             else -> setOf(1004)
         }

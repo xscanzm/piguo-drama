@@ -65,8 +65,11 @@ struct TheaterView: View {
                                     guard category != cat else { return }
                                     category = cat
                                     selectedGenre = ""
+                                    selectedSort = "hot_score"
                                     selectedGender = ""
                                     selectedStatus = ""
+                                    filterGroups = []
+                                    showFilters = false
                                     Task { await reload(force: true) }
                                 } label: {
                                     Text(cat.label)

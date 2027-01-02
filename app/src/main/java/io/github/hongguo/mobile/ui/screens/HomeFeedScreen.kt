@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -62,6 +63,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,6 +96,7 @@ import io.github.hongguo.mobile.core.HongguoApiClient
 import io.github.hongguo.mobile.core.NetworkStatus
 import io.github.hongguo.mobile.core.QualityPreference
 import io.github.hongguo.mobile.core.RelatedDramaBundle
+import io.github.hongguo.mobile.core.SeenFeedStore
 import io.github.hongguo.mobile.core.SeriesSeasonMatcher
 import io.github.hongguo.mobile.core.UserSettings
 import io.github.hongguo.mobile.core.WatchHistoryEntry
@@ -117,6 +120,7 @@ import io.github.hongguo.mobile.ui.components.DramaDetailSheet
 import io.github.hongguo.mobile.ui.components.DramaQualityBadge
 import io.github.hongguo.mobile.ui.components.DramaQualitySheet
 import io.github.hongguo.mobile.ui.components.EpisodePickerSheet
+import io.github.hongguo.mobile.ui.components.FullscreenBatteryTimeBadge
 import io.github.hongguo.mobile.ui.components.LandscapeFullscreenEffect
 import io.github.hongguo.mobile.ui.components.SpeedQualitySheet
 import io.github.hongguo.mobile.ui.components.VerticalDramaPlayer
@@ -218,11 +222,7 @@ private suspend fun fetchFeedBatchStrict(
     val effectiveExcluded = excludedIds + keptIds
 
     var targetPage = if (reset || replaceTailAfterCurrent) 1 else startApiPage.coerceAtLeast(1)
-    val maxPagesToFetch = if (qualityFilter != "all") {
-        1 + HomeFeedPolicy.MAX_QUALITY_EXTRA_PAGES
-    } else {
-        1 + HomeFeedPolicy.MAX_QUALITY_EXTRA_PAGES
-    }
+    val maxPagesToFetch = 1 + HomeFeedPolicy.MAX_QUALITY_EXTRA_PAGES
 
     val freshRaw = ArrayList<DramaSummary>()
     val freshFiltered = ArrayList<DramaSummary>()
@@ -310,6 +310,10 @@ private suspend fun fetchFeedBatchStrict(
         targetPage = res.page + 1
     }
 
+    val diversifiedFresh = HomeFeedPolicy.rerankForDiversity(
+        items = freshFiltered,
+        recentPrimaryTags = keptFiltered.takeLast(3).map { HomeFeedPolicy.primaryDiversityKey(it) }
+    )
     val mergedRaw = if (replaceTailAfterCurrent) {
         HomeFeedPolicy.mergeLiveFirstPageAfterWarmStart(keptRaw, currentPage, freshRaw)
     } else {
@@ -317,10 +321,10 @@ private suspend fun fetchFeedBatchStrict(
         keptRaw + freshRaw.filter { seenOut.add(it.seriesId) }
     }
     val mergedFiltered = if (replaceTailAfterCurrent) {
-        HomeFeedPolicy.mergeLiveFirstPageAfterWarmStart(keptFiltered, currentPage, freshFiltered)
+        HomeFeedPolicy.mergeLiveFirstPageAfterWarmStart(keptFiltered, currentPage, diversifiedFresh)
     } else {
         val seenOut = keptFiltered.mapTo(HashSet()) { it.seriesId }
-        keptFiltered + freshFiltered.filter { seenOut.add(it.seriesId) }
+        keptFiltered + diversifiedFresh.filter { seenOut.add(it.seriesId) }
     }
 
     return FeedBatchResult(
@@ -469,18 +473,20 @@ private fun launchHomeFeedLoad(
         state.feedLoading = true
         state.feedError = null
         try {
+            val latestExcluded = HomeFeedPolicy.buildFeedExclusionSet(
+                dislikedSeriesIds = container.localStore.feedPreferences.value.dislikedSeriesIds,
+                favoriteIds = container.localStore.favorites.value.map { it.seriesId },
+                historyIds = container.localStore.history.value.map { it.seriesId },
+                recentSeenIds = container.localStore.activeSeenIds()
+            )
             val activeExcluded = if (reset) {
-                val snapshot = HomeFeedPolicy.buildFeedExclusionSet(
-                    dislikedSeriesIds = feedPrefs.dislikedSeriesIds,
-                    favoriteIds = container.localStore.favorites.value.map { it.seriesId },
-                    historyIds = container.localStore.history.value.map { it.seriesId },
-                    recentSeenIds = container.localStore.recentSeenSeriesIdsWithinDays(HomeFeedPolicy.RECENT_SEEN_WINDOW_DAYS)
-                )
-                state.sessionExcludedIds = snapshot
+                state.sessionExcludedIds = latestExcluded
                 state.preloadedNextEpisodeSeries.clear()
-                snapshot
+                latestExcluded
             } else {
-                state.sessionExcludedIds
+                val merged = state.sessionExcludedIds + latestExcluded
+                state.sessionExcludedIds = merged
+                merged
             }
 
             val prevFilteredSize = if (reset) 0 else state.feedItems.size
@@ -958,7 +964,9 @@ fun HomeFeedScreen(
                 .align(Alignment.TopCenter)
                 .onSizeChanged { overlay.topBarHeightPx = it.height }
                 .fillMaxWidth()
-                .statusBarsPadding()
+                .then(
+                    if (overlay.isFullscreen) Modifier.displayCutoutPadding() else Modifier.statusBarsPadding()
+                )
                 .padding(horizontal = 14.dp, vertical = 8.dp)
         )
 
@@ -1002,11 +1010,12 @@ fun HomeFeedScreen(
             },
             onDislikeTag = { tag ->
                 container.localStore.dislikeTag(tag)
+                val latestPrefs = container.localStore.feedPreferences.value
                 state.feedItems = filterHomeFeedList(
                     list = state.feedItems,
                     qualityFilter = settings.feedQualityFilter,
                     excludedIds = state.sessionExcludedIds,
-                    feedPrefs = feedPrefs
+                    feedPrefs = latestPrefs
                 )
                 overlay.lastDisliked = null
             },
@@ -1130,18 +1139,21 @@ private fun HomeFeedSessionEffects(
             container.feedSessionStore.selectedChannelIdx = state.selectedChannelIdx
             val cached = container.feedSessionStore.sessionFor(state.selectedChannelIdx)
             val blockedIds = feedPrefs.dislikedSeriesIds.toHashSet()
-            val blockedTags = feedPrefs.dislikedTags.toHashSet()
+            val blockedTags = feedPrefs.dislikedTags.asSequence()
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .toHashSet()
             val histAndFav = buildSet {
                 for (h in history) add(h.seriesId)
                 for (f in favorites) add(f.seriesId)
             }
+            val latestSeenIds = container.localStore.activeSeenIds()
             val restoredFiltered = cached?.feedItems?.filterIndexed { idx, item ->
                 val allowCurrentWatched = idx == cached.currentPage
-                val allTags = item.tags + item.categoryNames
-                val tagOk = blockedTags.isEmpty() || allTags.none { it in blockedTags }
+                val tagOk = blockedTags.isEmpty() || !HomeFeedPolicy.matchesAnyDislikedTag(item, blockedTags)
                 val qualityOk = HomeFeedPolicy.matchesQualityFilter(item.quality, settings.feedQualityFilter)
                 item.seriesId !in blockedIds &&
-                    (allowCurrentWatched || item.seriesId !in histAndFav) &&
+                    (allowCurrentWatched || (item.seriesId !in histAndFav && item.seriesId !in latestSeenIds)) &&
                     tagOk &&
                     qualityOk
             }.orEmpty()
@@ -1172,16 +1184,12 @@ private fun HomeFeedSessionEffects(
                     }
                 }
                 val restoredIds = restoredFiltered.mapTo(HashSet()) { it.seriesId }
-                val baseExcluded = if (cached.sessionExcludedIds.isNotEmpty()) {
-                    cached.sessionExcludedIds
-                } else {
-                    HomeFeedPolicy.buildFeedExclusionSet(
-                        dislikedSeriesIds = blockedIds,
-                        favoriteIds = favorites.map { it.seriesId },
-                        historyIds = history.map { it.seriesId },
-                        recentSeenIds = container.localStore.recentSeenSeriesIdsWithinDays(HomeFeedPolicy.RECENT_SEEN_WINDOW_DAYS)
-                    )
-                }
+                val baseExcluded = cached.sessionExcludedIds + HomeFeedPolicy.buildFeedExclusionSet(
+                    dislikedSeriesIds = blockedIds,
+                    favoriteIds = favorites.map { it.seriesId },
+                    historyIds = history.map { it.seriesId },
+                    recentSeenIds = latestSeenIds
+                )
                 state.sessionExcludedIds = baseExcluded - restoredIds
                 state.rawFeedItems = cached.feedItems
                 state.feedItems = restoredFiltered
@@ -1386,13 +1394,37 @@ private fun HomeFeedPlaybackEffects(
         }
     }
 
+    val latestRouteVisible by rememberUpdatedState(isRouteVisible)
     LaunchedEffect(curFeedItem?.seriesId, curFeedPlayableReady, isRouteVisible, state.selectedChannelIdx) {
         if (!isRouteVisible || !curFeedPlayableReady) return@LaunchedEffect
         val cur = curFeedItem ?: return@LaunchedEffect
         val channelKey = channels[state.selectedChannelIdx].first.key
         delay(1500L)
-        container.localStore.markFeedSeen(cur.seriesId, cur.recFilterInfo)
+        container.localStore.markFeedSeen(
+            seriesId = cur.seriesId,
+            recFilterInfo = cur.recFilterInfo,
+            feedEntryId = cur.feedEntryId,
+            tier = SeenFeedStore.TIER_WATCHED
+        )
         container.apiClient.recordFeedExposure(channelKey, cur.feedEntryId, cur.seriesId)
+    }
+    DisposableEffect(curFeedItem?.seriesId, state.selectedChannelIdx) {
+        val item = curFeedItem ?: return@DisposableEffect onDispose {}
+        val channelKey = channels[state.selectedChannelIdx].first.key
+        val enteredAtMs = System.currentTimeMillis()
+        onDispose {
+            val stillCurrent = state.feedItems.getOrNull(pagerState.currentPage)?.seriesId == item.seriesId
+            val dweltMs = System.currentTimeMillis() - enteredAtMs
+            if (latestRouteVisible && !stillCurrent && dweltMs in 80L..1_500L && state.episodeStates[item.seriesId]?.error == null) {
+                container.localStore.markFeedSeen(
+                    seriesId = item.seriesId,
+                    recFilterInfo = item.recFilterInfo,
+                    feedEntryId = item.feedEntryId,
+                    tier = SeenFeedStore.TIER_FLASH
+                )
+                container.apiClient.recordFeedExposure(channelKey, item.feedEntryId, item.seriesId)
+            }
+        }
     }
 
     val curPageSeriesId = state.feedItems.getOrNull(pagerState.currentPage)?.seriesId
@@ -1806,6 +1838,8 @@ private fun HomeFeedPagerPage(
             onFullscreenHudVisibleChange = { overlay.fullscreenHudVisible = it },
             isFullscreenLocked = overlay.isFullscreenLocked,
             onFullscreenLockedChange = { overlay.isFullscreenLocked = it },
+            anySheetOpen = overlay.showSpeedSheet || overlay.showEpisodeSheetFor != null ||
+                overlay.showDetailSheetFor != null || overlay.showQualitySheetFor != null,
             onVideoAspectKnown = { w, h ->
                 if (isPageActive) {
                     overlay.curVideoW = w
@@ -2111,7 +2145,7 @@ private fun buildInitialFeedBoot(
         dislikedSeriesIds = blockedIds,
         favoriteIds = container.localStore.favorites.value.map { it.seriesId },
         historyIds = container.localStore.history.value.map { it.seriesId },
-        recentSeenIds = container.localStore.recentSeenSeriesIdsWithinDays(HomeFeedPolicy.RECENT_SEEN_WINDOW_DAYS)
+        recentSeenIds = container.localStore.activeSeenIds()
     )
     if (container.feedSessionStore.sessionFor(selectedChannelIdx) != null &&
         container.feedSessionStore.lastAuthUserId != currentAuthUserId
@@ -2120,11 +2154,15 @@ private fun buildInitialFeedBoot(
     }
     container.feedSessionStore.lastAuthUserId = currentAuthUserId
 
+    val lowerBlockedTags = blockedTags.asSequence()
+        .map { it.trim().lowercase() }
+        .filter { it.isNotEmpty() }
+        .toHashSet()
+    val latestSeenForRestore = container.localStore.activeSeenIds()
     fun passesUserFilters(summary: DramaSummary, checkHistFav: Boolean): Boolean {
         if (summary.seriesId in blockedIds) return false
-        if (checkHistFav && summary.seriesId in histAndFavIds) return false
-        val allTags = summary.tags + summary.categoryNames
-        val tagOk = blockedTags.isEmpty() || allTags.none { it in blockedTags }
+        if (checkHistFav && (summary.seriesId in histAndFavIds || summary.seriesId in latestSeenForRestore)) return false
+        val tagOk = lowerBlockedTags.isEmpty() || !HomeFeedPolicy.matchesAnyDislikedTag(summary, lowerBlockedTags)
         val qualityOk = HomeFeedPolicy.matchesQualityFilter(summary.quality, curSettings.feedQualityFilter)
         return tagOk && qualityOk
     }
@@ -2306,7 +2344,25 @@ private fun HomeFeedTopBar(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (sleepState.mode != SleepTimerMode.OFF) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(CoralRed.copy(alpha = 0.28f))
+                                .clickable { overlay.showSpeedSheet = true }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = SleepTimerManager.formatRemaining(sleepState),
+                                color = Color(0xFFFFD0D8),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(14.dp))
@@ -2336,6 +2392,7 @@ private fun HomeFeedTopBar(
                             Text("看全集", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
+                    FullscreenBatteryTimeBadge(enabled = true)
                 }
             }
         } else {
@@ -2771,6 +2828,7 @@ private fun HomeFeedModalSheets(
             skipEndingSec = settings.skipEndingSec,
             onToggleSkipEnding = { sec -> container.localStore.updateSettings { it.copy(skipEndingSec = sec) } },
             onEnterPip = {
+                overlay.updateFullscreen(false)
                 context.enterPipMode(
                     videoWidth = overlay.curVideoW,
                     videoHeight = overlay.curVideoH,

@@ -472,8 +472,8 @@ fun SpeedQualitySheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) {
-        onToggleBackgroundAudio(true)
+    ) { granted ->
+        if (granted) onToggleBackgroundAudio(true)
     }
     ModalBottomSheet(
         onDismissRequest = onDismiss,

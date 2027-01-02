@@ -105,7 +105,7 @@ class LocalStore(private val dir: File) {
     init {
         ioScope.launch {
             seenFeedStore.ensureLoaded()
-            _seenFeedCount.value = seenFeedStore.countWithin()
+            _seenFeedCount.value = seenFeedStore.countActive()
         }
     }
 
@@ -257,7 +257,7 @@ class LocalStore(private val dir: File) {
         _offlinePins.value = loadList(offlinePinsFile)
         seenFeedStore.switchFile(File(accountDir, "seen_feed.json"))
         warmFeedStore.switchFile(File(accountDir, "warm_feed_cache.json"))
-        _seenFeedCount.value = seenFeedStore.countWithin()
+        _seenFeedCount.value = seenFeedStore.countActive()
         _warmFeedCount.value = warmFeedStore.size()
     }
 
@@ -489,12 +489,22 @@ class LocalStore(private val dir: File) {
         persistLatestAsync(targetFile) { json.encodeToString(_feedPreferences.value) }
     }
 
-    fun markFeedSeen(seriesId: String, recFilterInfo: String = "") {
-        seenFeedStore.markSeen(seriesId, recFilterInfo)
-        _seenFeedCount.value = seenFeedStore.countWithin()
+    fun markFeedSeen(
+        seriesId: String,
+        recFilterInfo: String = "",
+        feedEntryId: String = "",
+        tier: String = SeenFeedStore.TIER_WATCHED
+    ) {
+        seenFeedStore.markSeen(
+            seriesId = seriesId,
+            recFilterInfo = recFilterInfo,
+            feedEntryId = feedEntryId,
+            tier = tier
+        )
+        _seenFeedCount.value = seenFeedStore.countActive()
         seenWriteJob?.cancel()
         seenWriteJob = ioScope.launch {
-            delay(5_000L)
+            delay(1_000L)
             seenFeedStore.flush()
         }
         removeWarmFeedEntry(seriesId)
@@ -663,21 +673,27 @@ class LocalStore(private val dir: File) {
 
     fun seenSeriesIdsSnapshot(): Set<String> = seenFeedStore.seenIdsSnapshot()
 
+    fun activeSeenIds(nowMs: Long = System.currentTimeMillis()): Set<String> =
+        seenFeedStore.seenIdsForExclusion(nowMs)
+
+    fun activeSeenCount(nowMs: Long = System.currentTimeMillis()): Int =
+        seenFeedStore.countActive(nowMs)
+
+    fun recentSeenFeedEntryIds(limit: Int = 100): List<String> =
+        seenFeedStore.recentFeedEntryIds(limit)
+
+    fun recentSeenSeriesIds(limit: Int = 120): List<String> =
+        seenFeedStore.recentSeriesIds(limit)
+
     fun recentSeenSeriesIdsWithinDays(
         days: Int = 7,
         nowMs: Long = System.currentTimeMillis()
-    ): Set<String> = seenFeedStore.seenIdsWithin(
-        windowMs = days.coerceAtLeast(1) * 24L * 60L * 60L * 1000L,
-        nowMs = nowMs
-    )
+    ): Set<String> = seenFeedStore.seenIdsForExclusion(nowMs)
 
     fun recentSeenCountWithinDays(
         days: Int = 7,
         nowMs: Long = System.currentTimeMillis()
-    ): Int = seenFeedStore.countWithin(
-        windowMs = days.coerceAtLeast(1) * 24L * 60L * 60L * 1000L,
-        nowMs = nowMs
-    )
+    ): Int = seenFeedStore.countActive(nowMs)
 
     fun recentSeenSeriesIdsSnapshot(limit: Int = 120): Set<String> = seenFeedStore.recentSeenIdsSnapshot(limit)
 

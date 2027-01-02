@@ -26,6 +26,7 @@ import io.github.hongguo.mobile.core.CencStreamEngine
 import io.github.hongguo.mobile.core.DramaDetail
 import io.github.hongguo.mobile.core.DramaSummary
 import io.github.hongguo.mobile.core.EpisodeItem
+import io.github.hongguo.mobile.core.HomeFeedPolicy
 import io.github.hongguo.mobile.core.HongguoApiClient
 import io.github.hongguo.mobile.core.LocalStore
 import io.github.hongguo.mobile.core.Mp4CencDecryptor
@@ -1378,11 +1379,13 @@ class MediaCacheManager(
         }
         val sid = cand.seriesId
         val prefs = plan.localStore.feedPreferences.value
-        val blockedTags = prefs.dislikedTags.toHashSet()
-        val allTags = cand.tags + cand.categoryNames
-        if (sid in plan.localStore.recentSeenSeriesIdsWithinDays(7) ||
+        val blockedTags = prefs.dislikedTags.asSequence()
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .toHashSet()
+        if (sid in plan.localStore.activeSeenIds() ||
             sid in prefs.dislikedSeriesIds ||
-            (blockedTags.isNotEmpty() && allTags.any { it in blockedTags }) ||
+            (blockedTags.isNotEmpty() && HomeFeedPolicy.matchesAnyDislikedTag(cand, blockedTags)) ||
             plan.localStore.history.value.any { it.seriesId == sid } ||
             plan.localStore.favorites.value.any { it.seriesId == sid }
         ) {
@@ -1487,7 +1490,7 @@ class MediaCacheManager(
             if (activePlan.persistWarmStore && System.currentTimeMillis() - lastPruneAtMs > 5_000L) {
                 lastPruneAtMs = System.currentTimeMillis()
                 val pruneExcluded = buildSet {
-                    addAll(activePlan.localStore.recentSeenSeriesIdsWithinDays(7))
+                    addAll(activePlan.localStore.activeSeenIds())
                     addAll(activePlan.localStore.feedPreferences.value.dislikedSeriesIds)
                     for (h in activePlan.localStore.history.value) add(h.seriesId)
                     for (f in activePlan.localStore.favorites.value) add(f.seriesId)

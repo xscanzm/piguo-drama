@@ -163,6 +163,38 @@ class FeedAndHistoryTest {
     }
 
     @Test
+    fun seenFeedStoreTieredWindowsUpgradeOnlyAndPersistFeedEntryId() {
+        val dir = Files.createTempDirectory("seen_feed_tiered_test").toFile()
+        try {
+            val file = dir.resolve("seen_feed.json")
+            // Legacy JSON without feedEntryId/tier should decode cleanly and behave as watched (30d)
+            val now = 1_800_000_000_000L
+            val dayMs = 24L * 60L * 60L * 1000L
+            file.writeText(
+                """[{"seriesId":"legacy_fresh","seenAt":${now - 20L * dayMs}},{"seriesId":"legacy_old","seenAt":${now - 35L * dayMs}}]""",
+                StandardCharsets.UTF_8
+            )
+            val store = SeenFeedStore(file, maxEntries = 100)
+            store.markSeen("flash_in", feedEntryId = "ef1", tier = SeenFeedStore.TIER_FLASH, nowMs = now - 4L * dayMs)
+            store.markSeen("flash_out", feedEntryId = "ef2", tier = SeenFeedStore.TIER_FLASH, nowMs = now - 6L * dayMs)
+            store.markSeen("watched_in", feedEntryId = "ew1", tier = SeenFeedStore.TIER_WATCHED, nowMs = now - 25L * dayMs)
+            store.markSeen("completed_old", feedEntryId = "ec1", tier = SeenFeedStore.TIER_COMPLETED, nowMs = now - 90L * dayMs)
+            // Attempt downgrade completed -> flash must be ignored
+            store.markSeen("completed_old", feedEntryId = "", tier = SeenFeedStore.TIER_FLASH, nowMs = now - 10L * dayMs)
+            store.flush()
+
+            val reloaded = SeenFeedStore(file, maxEntries = 100)
+            val active = reloaded.seenIdsForExclusion(nowMs = now)
+            assertEquals(setOf("legacy_fresh", "flash_in", "watched_in", "completed_old"), active)
+            assertEquals(4, reloaded.countActive(nowMs = now))
+            assertTrue(reloaded.recentFeedEntryIds(10).containsAll(listOf("ef1", "ew1", "ec1")))
+            assertTrue(reloaded.recentSeriesIds(10).contains("completed_old"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun videoViewportPreservesAspectRatioInFitAndCropModes() {
         // 9:16 portrait video (1080x1920) inside 20:9 phone container (1440x2950)
         val fitPortrait = computeVideoViewportSize(

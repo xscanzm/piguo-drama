@@ -138,15 +138,15 @@ class WebFeedRecommendationTest {
         )
 
         runBlocking {
-            // 1. Guest initial request bootstraps ttwid and uses Chrome UA + proper headers
-            val page1 = api.fetchRecommendFeed("hot-drama", page = 1, forceRefresh = false)
+            // 1. Guest initial request on real-drama bootstraps ttwid and uses Chrome UA + count=20
+            val page1 = api.fetchRecommendFeed("real-drama", page = 1, forceRefresh = false)
             assertEquals("web_feed", page1.source)
             assertEquals(1, bootstrapHits)
             assertEquals("guest_ttwid_abc", savedCookies["ttwid"])
             assertEquals(1, page1.items.size)
             val firstItem = page1.items.first()
-            assertEquals("740000000000000001", firstItem.seriesId)
-            assertEquals("entry_0_1", firstItem.feedEntryId)
+            assertEquals("740000000000000011", firstItem.seriesId)
+            assertEquals("entry_1_1", firstItem.feedEntryId)
             assertEquals("", firstItem.initialVid)
 
             val (req1, body1) = feedRequests[0]
@@ -155,52 +155,118 @@ class WebFeedRecommendationTest {
             assertEquals("https://hongguoduanju.com/?tab=feed", req1.header("Referer"))
             assertTrue(req1.header("Cookie").orEmpty().contains("ttwid=guest_ttwid_abc"))
             assertEquals("initial", body1.getString("action"))
-            assertFalse(body1.has("content_type"))
+            assertEquals(20, body1.getInt("count"))
+            assertEquals(1, body1.getInt("content_type"))
             assertFalse(body1.has("shown_entry_ids"))
 
             // 2. Fetching alone must NOT mark shown_entry_ids; dwelling >= 1.5s does via recordFeedExposure
-            val page2BeforeExpose = api.fetchRecommendFeed("hot-drama", page = 2, forceRefresh = false)
+            val page2BeforeExpose = api.fetchRecommendFeed("real-drama", page = 2, forceRefresh = false)
             assertEquals(1, page2BeforeExpose.items.size)
             assertEquals(1, bootstrapHits) // ttwid cached, not re-bootstrapped
             val (_, body2) = feedRequests[1]
             assertEquals("load_more", body2.getString("action"))
-            assertEquals("sess_0_1", body2.getString("session_id"))
+            assertEquals("sess_1_1", body2.getString("session_id"))
             assertFalse(body2.has("shown_entry_ids"))
 
             // Record exposure and accumulate >= 180s playback (plus oversized seek ignored/clamped)
-            api.recordFeedExposure("hot-drama", firstItem.feedEntryId, firstItem.seriesId)
+            api.recordFeedExposure("real-drama", firstItem.feedEntryId, firstItem.seriesId)
             api.consumptionTracker.recordPlaybackDelta(firstItem.seriesId, 60_000L) // clamped to 10s
-            assertEquals(null, api.consumptionTracker.peekPendingConsumed())
+            assertEquals(null, api.consumptionTracker.peekPendingConsumed("real-drama"))
             repeat(17) {
                 api.consumptionTracker.recordPlaybackDelta(firstItem.seriesId, 10_000L)
             }
-            assertNotNull(api.consumptionTracker.peekPendingConsumed())
+            assertNotNull(api.consumptionTracker.peekPendingConsumed("real-drama"))
 
             // 3. Refresh sends shown_entry_ids + immersive_consumed_entry_id and clears consumed after OK
-            api.fetchRecommendFeed("hot-drama", page = 1, forceRefresh = true)
+            api.fetchRecommendFeed("real-drama", page = 1, forceRefresh = true)
             val (_, body3) = feedRequests[2]
             assertEquals("refresh", body3.getString("action"))
-            assertEquals("entry_0_1", body3.getJSONArray("shown_entry_ids").getString(0))
-            assertEquals("entry_0_1", body3.getString("immersive_consumed_entry_id"))
-            assertEquals(null, api.consumptionTracker.peekPendingConsumed())
+            assertEquals("entry_1_1", body3.getJSONArray("shown_entry_ids").getString(0))
+            assertEquals("entry_1_1", body3.getString("immersive_consumed_entry_id"))
+            assertEquals(null, api.consumptionTracker.peekPendingConsumed("real-drama"))
 
             // 4. Subsequent request does NOT repeat already-acknowledged immersive_consumed_entry_id
-            api.fetchRecommendFeed("hot-drama", page = 2, forceRefresh = false)
+            api.fetchRecommendFeed("real-drama", page = 2, forceRefresh = false)
             assertFalse(feedRequests[3].second.has("immersive_consumed_entry_id"))
 
-            // 5. Channel content_type mapping + logged-in Cookie override
+            // 5. Logged-in Cookie retains sessionid and appends cached ttwid when missing; cross-channel shares shown_entry_ids
             authSession = AuthSession(
                 cookieHeader = "sessionid=logged_sess_999",
                 profile = AccountProfile(userId = "u999", nickname = "周一")
             )
-            api.fetchRecommendFeed("real-drama", page = 1)
             api.fetchRecommendFeed("comic-drama", page = 1)
             api.fetchRecommendFeed("ai-drama", page = 1)
 
-            assertEquals(1, feedRequests[4].second.getInt("content_type"))
-            assertTrue(feedRequests[4].first.header("Cookie").orEmpty().contains("sessionid=logged_sess_999"))
-            assertEquals(3, feedRequests[5].second.getInt("content_type"))
-            assertEquals(4, feedRequests[6].second.getInt("content_type"))
+            val comicReq = feedRequests[4]
+            assertEquals(3, comicReq.second.getInt("content_type"))
+            assertTrue(comicReq.first.header("Cookie").orEmpty().contains("sessionid=logged_sess_999"))
+            assertTrue(comicReq.first.header("Cookie").orEmpty().contains("ttwid=guest_ttwid_abc"))
+            assertEquals("entry_1_1", comicReq.second.getJSONArray("shown_entry_ids").getString(0))
+            assertEquals(4, feedRequests[5].second.getInt("content_type"))
+        }
+    }
+
+    @Test
+    fun hotDramaMix622InterleavesBuffersLeftoversAndParsesGenreArtStyle() {
+        val callCounts = mutableMapOf<Int, Int>()
+        val client = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val payload = JSONObject(readRequestBody(req))
+                val ct = payload.getInt("content_type")
+                val callNum = (callCounts[ct] ?: 0) + 1
+                callCounts[ct] = callNum
+                val itemCount = if (ct == 1) 12 else 10
+                val arr = JSONArray()
+                for (i in 1..itemCount) {
+                    arr.put(
+                        JSONObject().apply {
+                            put("entry_id", "e_${ct}_${callNum}_$i")
+                            put("genre", if (ct == 1) 203 else 205)
+                            put("motion_comic_art_style", if (ct == 4) "1" else if (ct == 3) "0" else "")
+                            put(
+                                "detail",
+                                JSONObject().apply {
+                                    put("series_id", "8${ct}${callNum}${i.toString().padStart(2, '0')}")
+                                    put("series_name", "混排剧_${ct}_${callNum}_$i")
+                                    put("tags", JSONArray().put(if (ct == 1) "都市" else if (ct == 3) "玄幻" else "科幻"))
+                                }
+                            )
+                        }
+                    )
+                }
+                val resp = JSONObject().apply {
+                    put("error_code", "OK")
+                    put("session_id", "mix_sess")
+                    put("has_more", true)
+                    put("items", arr)
+                }.toString()
+                jsonResponse(req, 200, resp)
+            })
+            .build()
+
+        val api = HongguoApiClient(
+            httpClient = client,
+            guestWebCookiesLoader = { mapOf("ttwid" to "cached_ttwid") }
+        )
+
+        runBlocking {
+            val p1 = api.fetchRecommendFeed("hot-drama", page = 1, forceRefresh = true)
+            assertEquals("web_feed_mix", p1.source)
+            assertEquals(20, p1.items.size)
+            assertEquals(12, p1.items.count { it.genreCode == 203 })
+            assertEquals(4, p1.items.count { it.genreCode == 205 && it.artStyle == "0" })
+            assertEquals(4, p1.items.count { it.genreCode == 205 && it.artStyle == "1" })
+            assertEquals(1, callCounts[1])
+            assertEquals(1, callCounts[3])
+            assertEquals(1, callCounts[4])
+
+            // Page 2 should reuse buffered comic/ai items without re-fetching ct=3 or ct=4
+            val p2 = api.fetchRecommendFeed("hot-drama", page = 2, forceRefresh = false)
+            assertEquals(20, p2.items.size)
+            assertEquals(2, callCounts[1])
+            assertEquals(1, callCounts[3])
+            assertEquals(1, callCounts[4])
         }
     }
 
@@ -258,16 +324,16 @@ class WebFeedRecommendationTest {
         )
 
         runBlocking {
-            val p1 = api.fetchRecommendFeed("hot-drama", page = 1)
+            val p1 = api.fetchRecommendFeed("real-drama", page = 1)
             assertEquals(1, p1.items.size)
-            val p2Recovered = api.fetchRecommendFeed("hot-drama", page = 2)
+            val p2Recovered = api.fetchRecommendFeed("real-drama", page = 2)
             assertEquals(1, p2Recovered.items.size)
             assertEquals(listOf("initial", "load_more", "initial"), actionsSeen)
 
             mode = "rate_limit"
             var caught: WebFeedRateLimitException? = null
             try {
-                api.fetchRecommendFeed("hot-drama", page = 2)
+                api.fetchRecommendFeed("hot-drama", page = 1, forceRefresh = true)
             } catch (e: WebFeedRateLimitException) {
                 caught = e
             }
@@ -351,7 +417,8 @@ class WebFeedRecommendationTest {
     fun homeFeedPolicyAndSessionStoreTtlBehaveDeterministically() {
         assertEquals(1, HomeFeedPolicy.MAX_WARM_START_ITEMS)
         assertEquals(2, HomeFeedPolicy.MAX_QUALITY_EXTRA_PAGES)
-        assertEquals(7, HomeFeedPolicy.RECENT_SEEN_WINDOW_DAYS)
+        assertEquals(30, HomeFeedPolicy.RECENT_SEEN_WINDOW_DAYS)
+        assertEquals(5, HomeFeedPolicy.FLASH_SEEN_WINDOW_DAYS)
 
         val qualityC = DramaQualityReport(
             score = 52f,
@@ -392,6 +459,44 @@ class WebFeedRecommendationTest {
         store.updateChannel(0, baseSession)
         store.markTailSoftRefreshForAll()
         assertTrue(shouldSoftRefreshFeedSession(store.sessionFor(0)!!, nowMs = System.currentTimeMillis()))
+    }
+
+    @Test
+    fun homeFeedPolicyDiversityRerankDedupsSeasonsAndRotatesPrimaryTags() {
+        val candidates = listOf(
+            DramaSummary("1", "流放边关第二季", displayTags = listOf("古装")),
+            DramaSummary("2", "流放边关第三季", displayTags = listOf("古装")),
+            DramaSummary("3", "霸总甜宠A", displayTags = listOf("甜宠")),
+            DramaSummary("4", "霸总甜宠B", displayTags = listOf("甜宠")),
+            DramaSummary("5", "玄幻修仙", displayTags = listOf("玄幻"))
+        )
+        val reranked = HomeFeedPolicy.rerankForDiversity(candidates, recentPrimaryTags = listOf("古装"))
+        assertEquals(4, reranked.size) // Season 3 suppressed in same batch
+        assertEquals(1, reranked.count { it.title.startsWith("流放边关") })
+        // Must not start with recent tag "古装" or have adjacent identical primary tags
+        assertFalse(HomeFeedPolicy.primaryDiversityKey(reranked.first()) == "古装")
+        for (i in 0 until reranked.lastIndex) {
+            val k1 = HomeFeedPolicy.primaryDiversityKey(reranked[i])
+            val k2 = HomeFeedPolicy.primaryDiversityKey(reranked[i + 1])
+            assertFalse("Adjacent duplicate tag $k1 at index $i", k1.isNotEmpty() && k1 == k2)
+        }
+    }
+
+    @Test
+    fun consumptionTrackerQueuesMultipleEntriesScopedByChannel() {
+        val tracker = FeedConsumptionTracker(thresholdMs = 10_000L)
+        tracker.registerFeedItem("s1", "e1", "real-drama")
+        tracker.registerFeedItem("s2", "e2", "comic-drama")
+        tracker.recordPlaybackDelta("s1", 10_000L)
+        tracker.recordPlaybackDelta("s2", 10_000L)
+
+        val tReal = tracker.peekPendingConsumed("real-drama")
+        val tComic = tracker.peekPendingConsumed("comic-drama")
+        assertEquals("e1", tReal?.entryId)
+        assertEquals("e2", tComic?.entryId)
+        tracker.acknowledgeConsumed(tReal)
+        assertEquals(null, tracker.peekPendingConsumed("real-drama"))
+        assertEquals("e2", tracker.peekPendingConsumed("comic-drama")?.entryId)
     }
 
     @Test

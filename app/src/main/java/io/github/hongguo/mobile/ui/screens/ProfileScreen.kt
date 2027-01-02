@@ -543,6 +543,10 @@ fun ProfileScreen(container: AppContainer) {
                             onClick = {
                                 container.localStore.clearDislikes()
                                 container.apiClient.resetFeedStateForAccountChange()
+                                container.apiClient.hydrateSeenState(
+                                    entryIds = container.localStore.recentSeenFeedEntryIds(),
+                                    seriesIds = container.localStore.recentSeenSeriesIds()
+                                )
                                 container.feedSessionStore.invalidateAll()
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated)
@@ -558,7 +562,7 @@ fun ProfileScreen(container: AppContainer) {
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            "近 7 天已刷去重 $seenFeedCount 部剧集",
+                            "已记录去重 $seenFeedCount 部剧集（闪过5天/看过30天/看完永久）",
                             color = TextSecondary,
                             fontSize = 12.sp,
                             modifier = Modifier.weight(1f)
@@ -567,6 +571,9 @@ fun ProfileScreen(container: AppContainer) {
                             onClick = {
                                 container.localStore.clearSeenFeed()
                                 container.apiClient.resetFeedStateForAccountChange()
+                                container.apiClient.hydrateDislikedSeriesIds(
+                                    container.localStore.feedPreferences.value.dislikedSeriesIds
+                                )
                                 container.feedSessionStore.invalidateAll()
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated)

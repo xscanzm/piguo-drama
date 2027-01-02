@@ -306,7 +306,7 @@ class AccountManager(
                         localStore.saveAuthSession(session)
                         _sessionExpired.value = false
                         apiClient.registrar.pinIdentity(identity)
-                        apiClient.resetFeedStateForAccountChange()
+                        rehydrateFeedState()
                         smsCookieMap.clear()
                         smsXTtToken = ""
                         launchInitialCloudSync()
@@ -378,7 +378,7 @@ class AccountManager(
             localStore.saveAuthSession(session)
             _sessionExpired.value = false
             if (identity != null) apiClient.registrar.pinIdentity(identity)
-            apiClient.resetFeedStateForAccountChange()
+            rehydrateFeedState()
             launchInitialCloudSync()
             LoginResult.Success(profile)
         } catch (e: Exception) {
@@ -602,8 +602,8 @@ class AccountManager(
                 }.toString().toByteArray(StandardCharsets.UTF_8)
 
                 for (path in listOf(
-                    "/reading/bookapi/bookshelf/video/update/v",
-                    "/reading/bookapi/bookshelf/video/update/v1/"
+                    "/reading/bookapi/bookshelf/video/update/v1/",
+                    "/reading/bookapi/bookshelf/video/update/v"
                 )) {
                     val signed = LegacySigner.signedAppRequest(
                         apiPath = path,
@@ -637,13 +637,22 @@ class AccountManager(
         qrXTtToken = ""
         lastProgressUploadMs.clear()
         initialSyncDeferred = null
-        apiClient.resetFeedStateForAccountChange()
+        rehydrateFeedState()
         withContext(Dispatchers.Main) {
             runCatching {
                 CookieManager.getInstance().removeAllCookies(null)
                 CookieManager.getInstance().flush()
             }
         }
+    }
+
+    private fun rehydrateFeedState() {
+        apiClient.resetFeedStateForAccountChange()
+        apiClient.hydrateDislikedSeriesIds(localStore.feedPreferences.value.dislikedSeriesIds)
+        apiClient.hydrateSeenState(
+            entryIds = localStore.recentSeenFeedEntryIds(),
+            seriesIds = localStore.recentSeenSeriesIds()
+        )
     }
 
     fun launchInitialCloudSync() {
@@ -742,54 +751,61 @@ class AccountManager(
                 val seenSids = HashSet<String>()
                 var offset = 0
                 repeat(5) {
-                    val signed = LegacySigner.signedAppRequest(
-                        apiPath = "/reading/bookapi/bookshelf/video/list/v",
-                        values = linkedMapOf("offset" to offset.toString(), "limit" to "50"),
-                        identity = identity,
-                        host = "api5-normal-sinfonlineb.fqnovel.com",
-                        cookieHeader = session.cookieHeader,
-                        xTtToken = session.xTtToken.takeIf { it.isNotBlank() }
-                    )
-                    val req = Request.Builder().url(signed.url).apply {
-                        signed.headers.forEach { (k, v) -> header(k, v) }
-                        get()
-                    }.build()
                     var pageCount = 0
-                    httpClient.newCall(req).execute().use { resp ->
-                        val raw = resp.body?.string().orEmpty()
-                        if (resp.isSuccessful && raw.isNotBlank()) {
-                            val json = JSONObject(raw)
-                            if (json.optInt("code", -1) == 0) {
-                                val d = json.optJSONObject("data")
-                                val arr = d?.optJSONArray("video_list")
-                                    ?: d?.optJSONArray("data_list")
-                                    ?: d?.optJSONArray("books")
-                                    ?: JSONArray()
-                                pageCount = arr.length()
-                                for (i in 0 until arr.length()) {
-                                    val row = arr.optJSONObject(i) ?: continue
-                                    val sid = row.optString("series_id")
-                                        .ifEmpty { row.optString("book_id_str") }
-                                        .ifEmpty { row.opt("book_id")?.toString().orEmpty() }
-                                        .trim()
-                                    if (!Regex("^\\d{1,30}$").matches(sid) || !seenSids.add(sid)) continue
-                                    val title = row.optString("series_title")
-                                        .ifEmpty { row.optString("series_name") }
-                                        .ifEmpty { row.optString("book_name") }
-                                        .ifEmpty { row.optString("title") }
-                                    if (title.isBlank()) continue
-                                    allFavs.add(
-                                        FavoriteEntry(
-                                            seriesId = sid,
-                                            title = title,
-                                            cover = row.optString("series_cover").ifEmpty { row.optString("cover") },
-                                            totalEpisodes = row.optInt("episode_cnt", 0),
-                                            description = row.optString("series_intro", "")
+                    for (listPath in listOf(
+                        "/reading/bookapi/bookshelf/video/list/v1/",
+                        "/reading/bookapi/bookshelf/video/list/v"
+                    )) {
+                        val signed = LegacySigner.signedAppRequest(
+                            apiPath = listPath,
+                            values = linkedMapOf("offset" to offset.toString(), "limit" to "50"),
+                            identity = identity,
+                            host = "api5-normal-sinfonlineb.fqnovel.com",
+                            cookieHeader = session.cookieHeader,
+                            xTtToken = session.xTtToken.takeIf { it.isNotBlank() }
+                        )
+                        val req = Request.Builder().url(signed.url).apply {
+                            signed.headers.forEach { (k, v) -> header(k, v) }
+                            get()
+                        }.build()
+                        val handled = httpClient.newCall(req).execute().use { resp ->
+                            val raw = resp.body?.string().orEmpty()
+                            if (resp.isSuccessful && raw.isNotBlank()) {
+                                val json = JSONObject(raw)
+                                if (json.optInt("code", -1) == 0) {
+                                    val d = json.optJSONObject("data")
+                                    val arr = d?.optJSONArray("video_list")
+                                        ?: d?.optJSONArray("data_list")
+                                        ?: d?.optJSONArray("books")
+                                        ?: JSONArray()
+                                    pageCount = arr.length()
+                                    for (i in 0 until arr.length()) {
+                                        val row = arr.optJSONObject(i) ?: continue
+                                        val sid = row.optString("series_id")
+                                            .ifEmpty { row.optString("book_id_str") }
+                                            .ifEmpty { row.opt("book_id")?.toString().orEmpty() }
+                                            .trim()
+                                        if (!Regex("^\\d{1,30}$").matches(sid) || !seenSids.add(sid)) continue
+                                        val title = row.optString("series_title")
+                                            .ifEmpty { row.optString("series_name") }
+                                            .ifEmpty { row.optString("book_name") }
+                                            .ifEmpty { row.optString("title") }
+                                        if (title.isBlank()) continue
+                                        allFavs.add(
+                                            FavoriteEntry(
+                                                seriesId = sid,
+                                                title = title,
+                                                cover = row.optString("series_cover").ifEmpty { row.optString("cover") },
+                                                totalEpisodes = row.optInt("episode_cnt", 0),
+                                                description = row.optString("series_intro", "")
+                                            )
                                         )
-                                    )
-                                }
-                            }
+                                    }
+                                    true
+                                } else false
+                            } else false
                         }
+                        if (handled) break
                     }
                     if (pageCount < 50) return@repeat
                     offset += pageCount
